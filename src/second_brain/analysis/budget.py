@@ -30,6 +30,16 @@ class Reservation:
     warn: bool
 
 
+def remaining(
+    db: Session, workspace_id: UUID, day: date, *, limit: int, background: bool,
+) -> int:
+    usage = db.get(AnalysisBudget, (workspace_id, day))
+    available = limit - (usage.total if usage is not None else 0)
+    if background:
+        available = min(available, limit * 4 // 5 - (usage.background if usage is not None else 0))
+    return max(0, available)
+
+
 def reserve(
     db: Session, workspace_id: UUID, day: date, *, tokens: int, limit: int, background: bool,
 ) -> Reservation | None:

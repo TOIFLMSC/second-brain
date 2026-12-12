@@ -7,10 +7,11 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from second_brain.analysis.budget import record_usage, reserve
+from second_brain.analysis.budget import record_usage, remaining, reserve
 from second_brain.analysis.extract import (
     SCHEMA_VERSION,
     AnalysisInput,
+    AnalysisInvalid,
     GroundedProposal,
     ProjectContext,
     source_fragments,
@@ -19,7 +20,7 @@ from second_brain.analysis.extract import (
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
 from second_brain.capture_models import Capture, Job, Revision, Source
 from second_brain.db import Project, ProjectSnapshot
-from second_brain.decision_models import Idea, Proposal, ProposalFragment
+from second_brain.decision_models import Idea, Proposal, ProposalDocument, ProposalFragment
 from second_brain.jobs import Lease, complete, owns_lease, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.proposal_store import ProposalText, current_evidence, write_proposal
@@ -66,7 +67,7 @@ def manual_selection(db: Session, lease: Lease) -> bool:
 
 def store_grounded(
     db: Session, revision: Revision, drafts: tuple[GroundedProposal, ...],
-    runtime: AnalysisRuntime, result: ProviderResult,
+    runtime: AnalysisRuntime, result: ProviderResult, request: AnalysisInput,
 ) -> None:
     for candidate in drafts:
         draft = candidate.proposal
@@ -99,9 +100,23 @@ def store_grounded(
             ),
         )
         db.flush()
+        document_ordinals = sorted({
+            evidence.document for evidence in candidate.fragments if evidence.document is not None
+        })
+        for ordinal in document_ordinals:
+            snapshot = request.documents[ordinal - 1].snapshot
+            db.add(ProposalDocument(
+                workspace_id=idea.workspace_id, idea_id=idea.id, version=version, ordinal=ordinal,
+                requested_url=snapshot.requested_url, final_url=snapshot.final_url,
+                media_type=snapshot.media_type, fetched_at=snapshot.fetched_at,
+                text=snapshot.text, digest=snapshot.digest,
+            ))
+        if document_ordinals:
+            db.flush()
         db.add_all(ProposalFragment(
             workspace_id=idea.workspace_id, idea_id=idea.id, version=version, ordinal=index,
             start=evidence.start, end=evidence.end, quote=evidence.quote,
+            document_ordinal=evidence.document,
         ) for index, evidence in enumerate(candidate.fragments, 1))
 
 
@@ -112,6 +127,7 @@ def analyze_lease(
     evidence = EvidenceRef(scope, lease.revision_id)
     revision_key = (lease.workspace_id, lease.source_id, lease.revision_id)
     reservation = None
+    fetch_documents = runtime.fetcher is not None
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
@@ -130,13 +146,53 @@ def analyze_lease(
         if not projects:
             settle(db, lease, state="ready", reason="project_unconfirmed", delay=timedelta(minutes=1), refund_attempt=True)
             return
-        request = AnalysisInput(revision.origin, fragments, projects)
+        inline = AnalysisInput(revision.origin, fragments, projects)
+        body = revision.body
+        if fetch_documents and runtime.daily_token_limit is not None:
+            fetch_documents = remaining(
+                db, lease.workspace_id, datetime.now(UTC).date(), limit=runtime.daily_token_limit,
+                background=not manual_selection(db, lease),
+            ) >= runtime.provider.estimate(inline)
+
+    request = inline
+    if fetch_documents and runtime.fetcher is not None:
+        def capture_still_readable() -> bool:
+            with factory.begin() as db:
+                if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+                    return False
+                current = db.get(Revision, revision_key)
+                return current is not None and eligible_revision(db, current) and owns_lease(db, lease)
+
+        request = request.with_documents(runtime.fetcher.collect(body, capture_still_readable))
+
+    with factory.begin() as db:
+        if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+            settle(db, lease, state="failed", reason="grant_unavailable")
+            return
+        revision = db.get(Revision, revision_key)
+        if revision is None or not eligible_revision(db, revision):
+            complete(db, lease)
+            return
         if runtime.daily_token_limit is not None:
             now = datetime.now(UTC)
+            background = not manual_selection(db, lease)
+            try:
+                estimate = runtime.provider.estimate(request)
+            except AnalysisInvalid:
+                if not request.documents:
+                    raise
+                request = inline
+                estimate = runtime.provider.estimate(inline)
             reservation = reserve(
-                db, lease.workspace_id, now.date(), tokens=runtime.provider.estimate(request),
-                limit=runtime.daily_token_limit, background=not manual_selection(db, lease),
+                db, lease.workspace_id, now.date(), tokens=estimate,
+                limit=runtime.daily_token_limit, background=background,
             )
+            if reservation is None and request.documents:
+                request = inline
+                reservation = reserve(
+                    db, lease.workspace_id, now.date(), tokens=runtime.provider.estimate(inline),
+                    limit=runtime.daily_token_limit, background=background,
+                )
             if reservation is None:
                 tomorrow = datetime.combine(now.date() + timedelta(days=1), time.min, tzinfo=UTC)
                 settle(db, lease, state="ready", reason="analysis_budget", delay=tomorrow-now, refund_attempt=True)
@@ -182,4 +238,4 @@ def analyze_lease(
             settle(db, lease, state="ready", reason="project_changed", delay=timedelta(seconds=5), refund_attempt=True)
             return
         if complete(db, lease):
-            store_grounded(db, revision, drafts, runtime, result)
+            store_grounded(db, revision, drafts, runtime, result, request)

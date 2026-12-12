@@ -1,4 +1,4 @@
-# Grounded text analysis
+# Grounded analysis of notes and linked text
 
 The capture worker can match a permitted text revision against the confirmed project snapshots in the same workspace. It stores a hypothesis only after checking its quoted fragments against the source text. The result appears in the existing idea and inbox API. A source revocation or publication deletion removes the quotation fragments together with the proposal content.
 
@@ -11,11 +11,20 @@ The worker's ordinary local preparation remains available with no provider confi
 | `SECOND_BRAIN_OPENAI_MODEL` | Model available to that API project with Structured Outputs |
 | `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` | Comma-separated Second Brain source UUIDs approved for hosted processing |
 | `SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT` | Positive daily token allocation per workspace in UTC |
+| `SECOND_BRAIN_DOCUMENT_HOSTS` | Optional comma-separated exact hostnames of sites approved for anonymous retrieval and hosted analysis |
 
 Enabling the provider authorizes transmission of approved source text and the current confirmed project names, questions, goals and constraints. The worker also requires a current analyze grant. It keeps the origin URL local and masks links and detected credentials in the submitted text. The API request uses `store=false` and supplies no tools. [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
 The local allocation reserves twenty percent for manually selected captures from manual sources. The worker reserves an estimate before each request and reconciles it with reported usage when available. It retains the reservation if the outcome is unknown. This allocation tracks tokens locally. API billing follows the provider's [pricing](https://openai.com/api/pricing/).
 
-Run `uv run --frozen python -m second_brain.worker` to process the queue or add `--once` to process one available job. Previously completed preparation jobs do not replay automatically after enabling analysis. The text stage uses the saved revision. Media download, OCR, fetching linked documents and reconsidering earlier refusal reasons are separate stages.
+Run `uv run --frozen python -m second_brain.worker` to process the queue or add `--once` to process one available job. Previously completed preparation jobs do not replay automatically after enabling analysis.
 
-Tests use a local provider fixture and an HTTP transport double. They do not require a key or send a request to an external model.
+## Linked text
+
+Leave the document host list empty to analyze captured text alone. Populate it with hosts serving content whose public retrieval and processing you have approved. The worker considers up to two explicit links in a permitted note. Links and redirects use HTTPS on port 443, match an approved hostname exactly, and carry no query, credentials or cookies. It checks all resolved addresses and connects directly to a checked public address with TLS verification for the approved hostname. Every redirect repeats the checks. The worker uses at most two redirects per document and an eight-second total network deadline. [HTTPX connection extensions](https://www.python-httpx.org/advanced/extensions/)
+
+The worker accepts uncompressed UTF-8 HTML, plain text and Markdown, up to 128 KiB per response and 16,000 extracted characters. If the note alone exceeds the available daily budget, the worker skips retrieval. If the full request exceeds capacity after retrieval, it falls back to the note when the note fits. Link URLs remain local and the same model input masking applies to extracted text.
+
+The worker saves the extracted text only when a published proposal cites that document. Each citation's offsets identify positions in the note or, when `document_ordinal` is set, in the snapshot returned by `GET /ideas/{idea_id}/documents/{ordinal}?version={version}`. The owner must have access to the proposal. Each snapshot includes its final URL, retrieval time and SHA-256 digest of the stored UTF-8 text. Revoking or deleting the underlying capture also deletes its snapshots. A schema downgrade is blocked while document evidence exists.
+
+Media download, OCR, PDF extraction, detecting subsequent changes to a web page and reconsidering earlier refusals remain separate stages. Tests use synthetic documents and a local provider fixture or HTTP transport double.

@@ -4,14 +4,18 @@ from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
 from conftest import seeded_capture
 from sqlalchemy import create_engine, text
+from test_analysis import BODY, LinkedFixtureProvider, enqueue, process, seed_projects
+from test_analysis_fetch import fixture_text, public_dns
 from test_capture import send
 from test_reader import FEED, apply, event, register
 
+from second_brain.analysis.fetch import DocumentFetcher
 from second_brain.backup import (
     BackupError,
     Manifest,
@@ -82,7 +86,7 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication"])
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
@@ -129,6 +133,17 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 ), VerifiedRange(10, 14), closed_albums={71})
                 assert result.accepted == 1
                 source_id = album_source[1]
+            elif kind == "linked":
+                seed_projects(context)
+                enqueue(context, body="Synthetic note https://docs.example.test/restore")
+                fetcher = DocumentFetcher(
+                    frozenset({"docs.example.test"}), resolver=public_dns,
+                    transport=httpx.MockTransport(lambda req: fixture_text(BODY)),
+                )
+                assert process(context, LinkedFixtureProvider(), fetcher=fetcher)
+                with source_engine.connect() as conn:
+                    assert conn.scalar(text("SELECT count(*) FROM proposal_documents")) == 1
+                source_id = context[3]["source_id"]
             else:
                 assert send(context, note="synthetic restore body").status_code == 201
                 source_id = context[3]["source_id"]
@@ -188,7 +203,10 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 == expected_epoch
             )
             with target_engine.connect() as conn:
-                for table in ("capture_revisions", "capture_jobs", "captures", "telegram_album_parts", "owner_sessions"):
+                for table in (
+                    "capture_revisions", "capture_jobs", "captures", "telegram_album_parts",
+                    "owner_sessions", "proposal_fragments", "proposal_documents",
+                ):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1
                 table = "publication_deletion_receipts" if kind == "album_publication" else "revocation_receipts"

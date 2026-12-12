@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -91,6 +92,29 @@ class ProposalContent(Base):
     uncertainty: Mapped[str | None] = mapped_column(String(2000))
 
 
+class ProposalDocument(Base):
+    __tablename__ = "proposal_documents"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("ordinal > 0", name="proposal_document_positive_ordinal"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    ordinal: Mapped[int] = mapped_column(primary_key=True)
+    requested_url: Mapped[str] = mapped_column(String(2048))
+    final_url: Mapped[str] = mapped_column(String(2048))
+    media_type: Mapped[str] = mapped_column(String(32))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    text: Mapped[str] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
+
+
 class ProposalFragment(Base):
     __tablename__ = "proposal_fragments"
     __table_args__ = (
@@ -99,6 +123,12 @@ class ProposalFragment(Base):
             ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version"],
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version", "document_ordinal"],
+            ["proposal_documents.workspace_id", "proposal_documents.idea_id",
+             "proposal_documents.version", "proposal_documents.ordinal"],
+            name="fk_fragment_document", ondelete="CASCADE",
+        ),
         CheckConstraint("ordinal > 0 AND start >= 0 AND \"end\" > start", name="proposal_fragment_range"),
     )
 
@@ -106,6 +136,7 @@ class ProposalFragment(Base):
     idea_id: Mapped[UUID] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True)
     ordinal: Mapped[int] = mapped_column(primary_key=True)
+    document_ordinal: Mapped[int | None]
     start: Mapped[int]
     end: Mapped[int]
     quote: Mapped[str] = mapped_column(String(600))

@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Annotated, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
@@ -10,7 +10,14 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
-from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent, ProposalFragment
+from second_brain.decision_models import (
+    Decision,
+    Idea,
+    Proposal,
+    ProposalContent,
+    ProposalDocument,
+    ProposalFragment,
+)
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project, require_active_project
 from second_brain.proposal_store import ProposalText, current_grounded_proposal, write_proposal
@@ -63,6 +70,20 @@ class FragmentView(BaseModel):
     start: int
     end: int
     quote: str
+    document_ordinal: int | None = None
+
+
+class DocumentView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    version: int
+    ordinal: int
+    requested_url: str
+    final_url: str
+    media_type: str
+    fetched_at: AwareDatetime
+    text: str
+    digest: str
 
 
 class SyntheticProposal(BaseModel):
@@ -136,6 +157,7 @@ def idea_view(
     decision = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
     fragments = db.execute(select(
         ProposalFragment.start, ProposalFragment.end, ProposalFragment.quote,
+        ProposalFragment.document_ordinal,
     ).where(
         ProposalFragment.workspace_id == idea.workspace_id, ProposalFragment.idea_id == idea.id,
         ProposalFragment.version == proposal.version,
@@ -171,7 +193,9 @@ def idea_view(
         analysis_provider=content.analysis_provider,
         analysis_model=content.analysis_model,
         analysis_schema=content.analysis_schema,
-        fragments=[FragmentView(start=row.start, end=row.end, quote=row.quote) for row in fragments],
+        fragments=[FragmentView(
+            start=row.start, end=row.end, quote=row.quote, document_ordinal=row.document_ordinal,
+        ) for row in fragments],
     )
 
 
@@ -204,6 +228,24 @@ def get_idea(
         raise HTTPException(404, "Idea unavailable")
     response.headers["Cache-Control"] = "no-store"
     return idea_view(db, idea, historical, latest.version, content)
+
+
+@router.get("/ideas/{idea_id}/documents/{ordinal}")
+def get_document(
+    idea_id: UUID,
+    ordinal: Annotated[int, Path(gt=0, le=2**31 - 1)],
+    version: Annotated[int, Query(gt=0, le=2**31 - 1)],
+    db: Db, identity: OwnerIdentity, request: Request, response: Response,
+) -> DocumentView:
+    idea = db.get(Idea, (identity.workspace_id, idea_id))
+    config = settings_for(request).revocations
+    if idea is None or readable_content(db, config, idea, version) is None:
+        raise HTTPException(404, "Document unavailable")
+    document = db.get(ProposalDocument, (idea.workspace_id, idea.id, version, ordinal))
+    if document is None:
+        raise HTTPException(404, "Document unavailable")
+    response.headers["Cache-Control"] = "no-store"
+    return DocumentView.model_validate(document)
 
 
 @router.post(

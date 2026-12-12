@@ -5,8 +5,10 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
+from test_analysis_fetch import fixture_text, public_dns
 
 from second_brain.analysis import processor
 from second_brain.analysis.budget import AnalysisBudget, reserve
@@ -20,6 +22,7 @@ from second_brain.analysis.extract import (
     source_fragments,
     verify_output,
 )
+from second_brain.analysis.fetch import DocumentFetcher, FetchedDocument
 from second_brain.analysis.provider import (
     AnalysisRuntime,
     OpenAIProvider,
@@ -28,7 +31,7 @@ from second_brain.analysis.provider import (
 )
 from second_brain.capture_models import Job
 from second_brain.db import Owner
-from second_brain.decision_models import Idea, ProposalFragment
+from second_brain.decision_models import Idea, ProposalDocument, ProposalFragment
 from second_brain.worker import run_once
 
 BODY = "Синтетический выпуск восстанавливает 12 напоминаний после импорта. Проверка календаря пока отсутствует."
@@ -65,6 +68,17 @@ class FixtureProvider:
             self.action()
         project = next(project for project in request.projects if project.name == "Напоминания")
         return ProviderResult(AnalysisOutput(proposals=[draft(project)]), "fixture-model", 35)
+
+
+class LinkedFixtureProvider(FixtureProvider):
+    def analyze(self, request):
+        self.calls.append(request)
+        project = next(project for project in request.projects if project.name == "Напоминания")
+        document, = request.documents
+        proposal = draft(project).model_copy(update={
+            "evidence": [Quote(fragment=document.fragments[0].number, quote=QUOTE)],
+        })
+        return ProviderResult(AnalysisOutput(proposals=[proposal]), "fixture-model", 35)
 
 
 def input_fixture(body=BODY):
@@ -214,15 +228,127 @@ def enqueue(context, *, operation="analyze", source_order=1, body=BODY):
     return result.json()["capture_id"]
 
 
-def process(context, provider, *, limit=None, hosted_sources=None):
+def process(context, provider, *, limit=None, hosted_sources=None, fetcher=None):
     client, _, engine, _ = context
     return run_once(sessionmaker(bind=engine, expire_on_commit=False), client.app.state.settings.revocations,
-                    analysis=AnalysisRuntime(provider, limit, hosted_sources))
+                    analysis=AnalysisRuntime(provider, limit, hosted_sources, fetcher))
 
 
 def stored_idea(context):
     with Session(context[2]) as db:
         return db.scalars(select(Idea.id)).one()
+
+
+def test_linked_quote_is_checked_against_its_own_document_and_payload_is_redacted():
+    note = input_fixture("Фиктивная заметка с отдельной ссылкой.")
+    now = datetime.now(UTC)
+    source = "https://docs.example.test/first"
+    redaction_fixture = "https://example.test/other?token=synthetic-secret"
+    request = note.with_documents((
+        FetchedDocument(source, source, "text/plain", now, "📎 " + BODY + " " + redaction_fixture),
+        FetchedDocument(source + "-alt", source + "-alt", "text/plain", now, "📎 " + BODY),
+    ))
+    proposal = draft(note.projects[0]).model_copy(update={
+        "evidence": [Quote(fragment=2, quote=QUOTE), Quote(fragment=3, quote=QUOTE)],
+    })
+    result, = verify_output(request, AnalysisOutput(proposals=[proposal]))
+    assert [fragment.document for fragment in result.fragments] == [1, 2]
+    assert result.fragments[0].start == result.fragments[1].start
+    for fragment, document in zip(result.fragments, request.documents, strict=True):
+        assert document.snapshot.text[fragment.start:fragment.end] == QUOTE
+    conflicting = proposal.model_copy(update={"evidence": [Quote(fragment=1, quote=QUOTE)]})
+    with pytest.raises(AnalysisInvalid, match="exact span"):
+        verify_output(request, AnalysisOutput(proposals=[conflicting]))
+    payload = OpenAIProvider("synthetic-value", "fixture-openai").payload(request).decode()
+    assert "example.test" not in payload and "synthetic-secret" not in payload
+
+
+def test_worker_serves_linked_snapshot_to_owner_and_removes_it_on_revocation(capture_context):
+    client, headers, engine, envelope = capture_context
+    seed_projects(capture_context)
+    source = "https://docs.example.test/source"
+    enqueue(capture_context, body=f"Фиктивная заметка. [{source}]")
+    fetches = []
+
+    def serve(call):
+        fetches.append(call.url.path)
+        return fixture_text("📎 " + BODY)
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+
+    provider = LinkedFixtureProvider()
+    assert process(capture_context, provider, fetcher=fetcher)
+    assert fetches == ["/source"] and len(provider.calls) == 1
+    idea = stored_idea(capture_context)
+    response = client.get(f"/ideas/{idea}")
+    assert response.status_code == 200
+    fragment, = response.json()["fragments"]
+    link = f"/ideas/{idea}/documents/{fragment['document_ordinal']}?version=1"
+    response = client.get(link)
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+    snapshot = response.json()
+    assert snapshot["final_url"] == source
+    assert snapshot["text"][fragment["start"]:fragment["end"]] == fragment["quote"] == QUOTE
+    assert snapshot["digest"] == provider.calls[0].documents[0].snapshot.digest
+    assert client.get(link.replace("version=1", "version=2")).status_code == 404
+    with TestClient(client.app, base_url="http://127.0.0.1") as guest:
+        assert guest.get(link).status_code == 401
+    assert client.post(f"/sources/{envelope['source_id']}/revoke", headers=headers).status_code == 200
+    assert client.get(link).status_code == 404
+    with Session(engine) as db:
+        assert list(db.scalars(select(ProposalDocument))) == []
+        assert list(db.scalars(select(ProposalFragment))) == []
+
+
+def test_worker_keeps_inline_analysis_when_linked_documents_do_not_fit_budget(capture_context):
+    seed_projects(capture_context)
+    enqueue(capture_context, body=BODY + " https://docs.example.test/source")
+    fetches = []
+
+    def serve(call):
+        fetches.append(call.url.path)
+        return fixture_text(BODY)
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+
+    class SizedProvider(FixtureProvider):
+        def estimate(self, request):
+            return 500 if request.documents else 50
+
+    provider = SizedProvider()
+    assert process(capture_context, provider, limit=100, fetcher=fetcher)
+    assert fetches == ["/source"]
+    request, = provider.calls
+    assert not request.documents
+    enqueue(capture_context, source_order=2, body=BODY + " Дополнение https://docs.example.test/new")
+    assert process(capture_context, provider, limit=40, fetcher=fetcher)
+    assert fetches == ["/source"] and len(provider.calls) == 1
+
+
+def test_worker_stops_before_provider_if_revocation_arrives_during_document_fetch(capture_context):
+    client, headers, engine, envelope = capture_context
+    seed_projects(capture_context)
+    enqueue(capture_context, body=BODY + " https://docs.example.test/source")
+    fetches = []
+
+    def serve(call):
+        fetches.append(call.url.path)
+        assert client.post(f"/sources/{envelope['source_id']}/revoke", headers=headers).status_code == 200
+        return fixture_text(BODY)
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+    provider = FixtureProvider()
+    assert process(capture_context, provider, fetcher=fetcher)
+    assert fetches == ["/source"] and not provider.calls
+    with Session(engine) as db:
+        assert list(db.scalars(select(ProposalDocument))) == []
+        assert list(db.scalars(select(Idea))) == []
 
 
 def test_worker_publishes_grounded_proposal_on_normal_path_and_revocation_erases_fragments(capture_context):

@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from second_brain.analysis.fetch import FetchedDocument
+
 SCHEMA_VERSION = "text-grounding-v1"
 MAX_FRAGMENT_CHARS = 1600
 NUMBERS = re.compile(r"(?<!\d)[+-]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,:/-]\d+)*(?:[ \t]?%)?")
@@ -43,10 +45,26 @@ class ProjectContext:
 
 
 @dataclass(frozen=True)
+class DocumentInput:
+    snapshot: FetchedDocument
+    fragments: tuple[Fragment, ...]
+
+
+@dataclass(frozen=True)
 class AnalysisInput:
     origin: str
     fragments: tuple[Fragment, ...]
     projects: tuple[ProjectContext, ...]
+    documents: tuple[DocumentInput, ...] = ()
+
+    def with_documents(self, snapshots: tuple[FetchedDocument, ...]) -> "AnalysisInput":
+        number = len(self.fragments) + 1
+        documents = []
+        for snapshot in snapshots:
+            fragments = source_fragments(snapshot.text, first_number=number)
+            documents.append(DocumentInput(snapshot, fragments))
+            number += len(fragments)
+        return AnalysisInput(self.origin, self.fragments, self.projects, tuple(documents))
 
     def source_text(self) -> str:
         parts: list[str] = []
@@ -86,6 +104,7 @@ class EvidenceFragment:
     start: int
     end: int
     quote: str
+    document: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +113,7 @@ class GroundedProposal:
     fragments: tuple[EvidenceFragment, ...]
 
 
-def source_fragments(body: str) -> tuple[Fragment, ...]:
+def source_fragments(body: str, *, first_number: int = 1) -> tuple[Fragment, ...]:
     fragments: list[Fragment] = []
     start = 0
     while start < len(body):
@@ -105,33 +124,48 @@ def source_fragments(body: str) -> tuple[Fragment, ...]:
                 end = newline + 1
         text = body[start:end]
         if text.strip():
-            fragments.append(Fragment(len(fragments) + 1, start, text))
+            fragments.append(Fragment(len(fragments) + first_number, start, text))
         start = end
     return tuple(fragments)
 
 
 def exact_fragment(
-    quote: Quote, fragments: dict[int, Fragment], protected_spans: tuple[tuple[int, int], ...],
+    quote: Quote,
+    fragments: dict[int, tuple[int | None, Fragment]],
+    protected: dict[int | None, tuple[tuple[int, int], ...]],
 ) -> EvidenceFragment:
-    fragment = fragments.get(quote.fragment)
-    if fragment is None or not quote.quote.strip():
+    item = fragments.get(quote.fragment)
+    if item is None or not quote.quote.strip():
         raise AnalysisInvalid("Unknown source fragment")
+    document, fragment = item
     offset = fragment.text.find(quote.quote)
     if offset < 0 or offset != fragment.text.rfind(quote.quote):
         raise AnalysisInvalid("Quotation must identify one exact span in the fragment")
     start = fragment.start + offset
     end = start + len(quote.quote)
-    if any(first < start < last or first < end < last for first, last in protected_spans):
+    if any(first < start < last or first < end < last for first, last in protected[document]):
         raise AnalysisInvalid("Quotation cuts through an original number or link")
-    return EvidenceFragment(start, end, fragment.text[offset:offset+len(quote.quote)])
+    return EvidenceFragment(start, end, fragment.text[offset:offset+len(quote.quote)], document)
+
+
+def protected_spans(source: str) -> tuple[tuple[int, int], ...]:
+    return tuple(match.span() for match in NUMBERS.finditer(source)) + tuple(
+        (match.start(), match.start() + len(match.group().rstrip(".,;:!?"))) for match in LINKS.finditer(source)
+    )
 
 
 def verify_output(request: AnalysisInput, output: AnalysisOutput) -> tuple[GroundedProposal, ...]:
-    fragments = {item.number: item for item in request.fragments}
-    source = request.source_text()
-    protected_spans = tuple(match.span() for match in NUMBERS.finditer(source)) + tuple(
-        (match.start(), match.start() + len(match.group().rstrip(".,;:!?"))) for match in LINKS.finditer(source)
-    )
+    fragments: dict[int, tuple[int | None, Fragment]] = {
+        fragment.number: (None, fragment) for fragment in request.fragments
+    }
+    protected: dict[int | None, tuple[tuple[int, int], ...]] = {
+        None: protected_spans(request.source_text()),
+    }
+    for ordinal, document in enumerate(request.documents, 1):
+        fragments.update({
+            fragment.number: (ordinal, fragment) for fragment in document.fragments
+        })
+        protected[ordinal] = protected_spans(document.snapshot.text)
     available = {(item.id, item.revision) for item in request.projects}
     seen = set()
     proposals = []
@@ -140,7 +174,7 @@ def verify_output(request: AnalysisInput, output: AnalysisOutput) -> tuple[Groun
         if target not in available or target in seen:
             raise AnalysisInvalid("Unknown or duplicate confirmed project snapshot")
         seen.add(target)
-        evidence = tuple(exact_fragment(item, fragments, protected_spans) for item in proposal.evidence)
+        evidence = tuple(exact_fragment(item, fragments, protected) for item in proposal.evidence)
         if len(set(evidence)) != len(evidence):
             raise AnalysisInvalid("Duplicate source fragment")
         supported = "\n".join(item.quote for item in evidence)
