@@ -1,0 +1,98 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CHECKER = Path(__file__).resolve().parents[1] / "tools" / "check_public.py"
+MARKER = "SECOND_BRAIN_" + "FAKE_SECRET"
+
+
+class PublicCheckTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.git("init", "--quiet")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@users.noreply.github.com")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root)
+
+    def stage(self, path, body="sample\n"):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body, encoding="utf-8")
+        self.git("add", "--", path)
+
+    def check(self, *args):
+        return subprocess.run(
+            [sys.executable, str(CHECKER), *args],
+            cwd=self.root,
+            capture_output=True,
+            encoding="utf-8",
+        )
+
+    def test_public_example_is_allowed(self):
+        self.stage(".env.example", "BOT_TOKEN=\nPASSWORD=\nPUBLIC=true\n")
+        self.stage("README.md", "[Example](.env.example)\n")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_index_checks_staged_content(self):
+        for path in ["reader.session-journal", "reader.sessionbackup"]:
+            with self.subTest(path=path):
+                self.stage(path)
+                result = self.check()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(repr(path), result.stdout)
+
+    def test_secret_is_not_printed(self):
+        self.stage("notes.md", MARKER + "\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("possible secret", result.stdout)
+        self.assertNotIn(MARKER, result.stdout + result.stderr)
+
+    def test_link_must_stay_inside_staged_tree(self):
+        self.stage("docs/guide.md", "[Outside](../../private.md)\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid relative link", result.stdout)
+
+    def test_index_checks_links_even_when_target_exists_on_disk(self):
+        (self.root / "private.md").write_text("private", encoding="utf-8")
+        self.stage("README.md", "[Private](private.md)\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid relative link", result.stdout)
+
+    def test_outgoing_history_detects_removed_secret(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.stage("notes.md", MARKER + "\n")
+        self.git("commit", "-qm", "Add example")
+        self.git("rm", "--quiet", "notes.md")
+        self.git("commit", "-qm", "Remove example")
+        self.assertEqual(self.check().returncode, 0)
+        result = self.check("--history", "--since", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("possible secret", result.stdout)
+        self.assertNotIn(MARKER, result.stdout + result.stderr)
+
+    def test_history_checks_commit_message(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", MARKER)
+        result = self.check("--history")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("commit metadata", result.stdout)
+        self.assertNotIn(MARKER, result.stdout + result.stderr)
+
+    def test_history_accepts_link_fixed_before_public_tip(self):
+        self.stage("README.md", "[Guide](guide.md)\n")
+        self.git("commit", "-qm", "Write README")
+        self.assertEqual(self.check("--history").returncode, 1)
+        self.stage("guide.md")
+        self.git("commit", "-qm", "Add guide")
+        self.assertEqual(self.check("--history").returncode, 0)

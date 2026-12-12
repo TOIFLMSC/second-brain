@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  public:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: python3.12 -m unittest discover -s tests
+      - run: python3.12 tools/check_public.py
+
+  ci-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    if: always()
+    needs: [public]
+    steps:
+      - name: Require successful checks
+        env:
+          PUBLIC_RESULT: ${{ needs.public.result }}
+        run: test "$PUBLIC_RESULT" = success

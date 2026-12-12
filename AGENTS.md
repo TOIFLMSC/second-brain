@@ -1,0 +1,11 @@
+# Project instructions
+
+Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before changing this repository. Follow the workflow for UI changes in CONTRIBUTING.md.
+
+Keep application data and integration credentials in local storage. Use synthetic fixtures in all tests and in GitHub Actions. The bootstrap check covers the Git index and outgoing history. Read its findings before sending a branch.
+
+| From | Command | Purpose |
+|---|---|---|
+| Repository root | `python -m unittest discover -s tests` | Run local tests with Python 3.12 |
+| Repository root | `python tools/check_public.py` | Check staged paths, contents and Markdown link targets |
+| Repository root | `python tools/check_public.py --history` | Check all commits on the current branch |
