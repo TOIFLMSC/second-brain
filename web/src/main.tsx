@@ -1,0 +1,137 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { createRoot } from "react-dom/client";
+import { ApiError, request } from "./api";
+import type { Session } from "./api";
+import { Inbox, CaptureForm } from "./Inbox";
+import { Compare, Finding } from "./Idea";
+import { DecisionEntry, DecisionJournal } from "./Decisions";
+import { Projects } from "./Projects";
+import { AddSource, Sources } from "./Sources";
+import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
+import { ClientProvider, Notice, Page, RequestFailure } from "./state";
+import type { Draft } from "./state";
+import "./style.css";
+
+type Auth = { state: "loading" | "anonymous" | "expired" }
+  | { state: "active"; session: Session }
+  | { state: "offline"; error: unknown };
+
+function Login({ expired, signIn }: { expired: boolean; signIn: (session: Session) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const password = useRef<HTMLInputElement>(null);
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      signIn(await request<Session>("/session", {
+        method: "POST", body: { passphrase: password.current?.value },
+      }));
+    } catch (failure) {
+      setError(failure instanceof ApiError && failure.status === 401
+        ? "Пароль не подошёл. Проверьте его и попробуйте снова."
+        : "Локальный сервис не ответил. Повторите вход.");
+      password.current?.focus();
+    } finally { setBusy(false); }
+  };
+  return <section className="stack login">
+    <Page title="Вход" />
+    {expired && <Notice>Сеанс завершился. После входа вы вернётесь к открытому экрану.</Notice>}
+    {error && <Notice>{error}</Notice>}
+    <form className="form" onSubmit={(event) => void submit(event)}>
+      <label>Пароль<input ref={password} type="password" autoComplete="current-password" required /></label>
+      <div><button className="button primary" disabled={busy}>{busy ? "Входим…" : "Войти"}</button></div>
+    </form>
+  </section>;
+}
+
+const tabs = [
+  ["inbox", "Входящие"], ["projects", "Проекты"], ["journal", "Решения"],
+  ["sources", "Источники"],
+] as const;
+
+function App() {
+  const { location } = useNavigation();
+  const query = new URLSearchParams(location);
+  const view = query.get("view") ?? "inbox";
+  const section = view === "entry" || view === "journal" ? "journal"
+    : ["sources", "source", "source-add"].includes(view) ? "sources"
+    : view === "projects" ? view : "inbox";
+  const [auth, setAuth] = useState<Auth>({ state: "loading" });
+  const [boot, retry] = useState(0);
+  const [coverage, recheck] = useState(0);
+  const drafts = useRef(new Map<string, Draft>());
+  const expire = useCallback(() => {
+    drafts.current.clear();
+    setAuth({ state: "expired" });
+  }, []);
+  const refreshCoverage = useCallback((discardDraftFor?: string) => {
+    if (discardDraftFor) drafts.current.delete(discardDraftFor);
+    recheck((value) => value + 1);
+  }, []);
+  usePageFocus();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setAuth({ state: "loading" });
+    request<Session>("/session", { signal: controller.signal }).then(
+      (session) => { if (!controller.signal.aborted) setAuth({ state: "active", session }); },
+      (error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 401) {
+          setAuth({ state: query.get("view") ? "expired" : "anonymous" });
+        } else setAuth({ state: "offline", error });
+      },
+    );
+    return () => controller.abort();
+  // Session discovery runs on startup and explicit retry.
+  }, [boot]);
+
+  const active = auth.state === "active";
+  const id = query.get("id") ?? "";
+  const itemView = view === "idea" || view === "capture-detail";
+  useEffect(() => {
+    const caption = active ? tabs.find(([key]) => key === section)?.[1] : "Вход";
+    document.title = `${caption} — Second Brain`;
+  }, [active, section]);
+  return <>
+    <a className="skip" href="#main">К содержанию</a>
+    <header className="masthead">
+      <div className="masthead-inner">
+        <Link className="brand" href={locationFor("inbox")}>Second Brain</Link>
+        {active && <nav className="tabs" aria-label="Разделы">
+          {tabs.map(([key, title]) => <Link key={key} href={locationFor(key)}
+            aria-current={section === key ? "page" : undefined}>{title}</Link>)}
+        </nav>}
+      </div>
+    </header>
+    <main id="main" className="workspace" tabIndex={-1}>
+      {auth.state === "loading" && <Notice>Проверяем сеанс…</Notice>}
+      {auth.state === "offline" && <RequestFailure subject="Локальный сервис недоступен"
+        error={auth.error} retry={() => retry((value) => value + 1)} />}
+      {(auth.state === "anonymous" || auth.state === "expired") &&
+        <Login expired={auth.state === "expired"} signIn={(session) => setAuth({ state: "active", session })} />}
+      {auth.state === "active" && <ClientProvider key={coverage} value={{
+        csrf: auth.session.csrf_token, expire, refreshCoverage, drafts: drafts.current,
+      }}>
+        {section === "inbox" && (view === "inbox" || itemView || !["capture", "compare"].includes(view)) &&
+          <Inbox key={location} query={query}>
+            {itemView && <Finding id={id} query={query} />}
+          </Inbox>}
+        {view === "capture" && <CaptureForm key={location} projectId={query.get("project")} />}
+        {view === "compare" && <Compare key={location} id={id} query={query} />}
+        {view === "projects" && <Projects key={location} projectId={id} />}
+        {view === "journal" && <DecisionJournal key={location} query={query} />}
+        {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
+        {(view === "sources" || view === "source") && <Sources key={location} id={view === "source" ? id : ""} />}
+        {view === "source-add" && <AddSource key={location} />}
+      </ClientProvider>}
+    </main>
+  </>;
+}
+
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<Navigator><App /></Navigator>);

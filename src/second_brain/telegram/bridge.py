@@ -1,0 +1,86 @@
+"""Loopback transport between the owner API and the Telegram reader."""
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import httpx
+from fastapi import HTTPException
+from pydantic import TypeAdapter
+
+from second_brain.backup import read_key
+from second_brain.telegram.directory import DirectoryError, ResolvedSource
+
+KEY_HEADER = "X-Second-Brain-Reader-Key"
+SOURCE = TypeAdapter(ResolvedSource)
+
+
+@dataclass(frozen=True)
+class Bridge:
+    port: int
+    key: str = field(repr=False)
+
+    @classmethod
+    def from_env(cls) -> "Bridge | None":
+        port = os.environ.get("SECOND_BRAIN_TELEGRAM_BRIDGE_PORT") or None
+        key_path = os.environ.get("SECOND_BRAIN_TELEGRAM_BRIDGE_KEY_FILE") or None
+        if port is None and key_path is None:
+            return None
+        if port is None or not key_path or not 1 <= int(port) <= 65535:
+            raise ValueError("Invalid Telegram bridge configuration")
+        path = Path(key_path)
+        if not path.is_absolute():
+            raise ValueError("The Telegram bridge key path must be absolute")
+        return cls(int(port), read_key(path).hex())
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+class RemoteDirectory:
+    def __init__(self, bridge: Bridge, *, transport: httpx.BaseTransport | None = None) -> None:
+        self.bridge = bridge
+        self.transport = transport
+
+    def post(self, endpoint: str, payload: dict[str, object]) -> tuple[int, dict[str, Any]]:
+        with httpx.Client(
+            base_url=self.bridge.url, transport=self.transport, trust_env=False, follow_redirects=False,
+            timeout=httpx.Timeout(140, connect=2), headers={KEY_HEADER: self.bridge.key},
+        ) as client:
+            response = client.post(endpoint, json=payload)
+        result = response.json()
+        if not isinstance(result, dict):
+            raise TypeError("Invalid Telegram bridge response")
+        return response.status_code, result
+
+    def resolve(self, username: str) -> ResolvedSource:
+        try:
+            status, result = self.post("/resolve", {"username": username})
+            if status == 200:
+                return SOURCE.validate_python(result)
+            match result.get("reason"):
+                case "not_public":
+                    raise DirectoryError("not_public")
+                case "session_expired":
+                    raise DirectoryError("session_expired")
+                case "rate_limited":
+                    raise DirectoryError("rate_limited")
+        except (httpx.HTTPError, TypeError, ValueError):
+            pass
+        raise DirectoryError("unavailable")
+
+    def reconcile_registered(self, workspace_id: UUID, source_id: UUID, generation: int) -> dict[str, Any]:
+        try:
+            status, result = self.post("/reconcile", {
+                "workspace_id": str(workspace_id), "source_id": str(source_id), "generation": generation,
+            })
+        except (httpx.HTTPError, TypeError, ValueError):
+            raise HTTPException(503, "Telegram reader unavailable") from None
+        if status == 200:
+            return result
+        if status in (404, 409) and isinstance(detail := result.get("detail"), str):
+            raise HTTPException(status, detail)
+        raise HTTPException(503, "Telegram reader unavailable")
