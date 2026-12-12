@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from second_brain import auth, projects
+from second_brain import auth, captures, projects
 from second_brain.db import Db, Owner
 from second_brain.settings import Settings
 
@@ -32,6 +32,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)
     app.include_router(projects.router)
+    app.include_router(captures.router)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:

@@ -20,6 +20,12 @@ class CaptureScope:
 
 
 @dataclass(frozen=True)
+class EvidenceRef:
+    scope: CaptureScope
+    revision_id: UUID
+
+
+@dataclass(frozen=True)
 class SourceGrant:
     scope: CaptureScope
     is_public: bool

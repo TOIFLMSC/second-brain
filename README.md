@@ -42,3 +42,13 @@ Use Python 3.12, uv and PostgreSQL 17. Docker Compose can start PostgreSQL on `1
 5. From a local HTTP client that retains cookies, submit JSON with `token` and a strong `passphrase` to `POST /owner/bootstrap`. Restart the service without the bootstrap token after setup. Future sign-in uses `POST /session` with the passphrase. Use the response field `csrf_token` as the value of the `X-CSRF-Token` header for project writes and logout.
 
 For `uv run --frozen pytest -q`, set `SECOND_BRAIN_TEST_DATABASE_URL` to a migration account for the disposable test database and `SECOND_BRAIN_TEST_RUNTIME_PASSWORD` to the test server's restricted role password. Run `uv run --frozen ruff check .` and `uv run --frozen mypy src` for the remaining backend checks.
+
+## Capture and prepare
+
+The local API accepts material from a registered manual source with a current grant. The capture request names the source and grant, supplies an external document key and a delivery key, and includes the source revision order and occurrence time. The server records when it observed the capture. Repeating the same delivery returns the existing receipt. A reference-only capture stores its origin URL and creates no analysis job.
+
+Each observed position in the source timeline keeps its own evidence record. Consecutive matching content skips preparation. A late position can reveal a transition and schedule preparation for the now-distinct successor. Existing receipts retain their original status. The predecessor first observed and the predecessor known at a later cutoff can differ.
+
+`uv run --frozen pytest tests/test_capture.py -q` provisions synthetic sources in the test database and exercises the capture route, revisions and concurrent job claims.
+
+Run `uv run --frozen python -m second_brain.worker --once` to process at most one available preparation job. This stage verifies the reference to permitted material locally. Signed-in owners can inspect exhausted jobs at `GET /captures/jobs/failed`.

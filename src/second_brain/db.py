@@ -78,6 +78,16 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "owner_sessions": "SELECT, INSERT, DELETE",
         "projects": "SELECT, INSERT, UPDATE (confirmed_revision)",
         "project_snapshots": "SELECT, INSERT",
+        "capture_sources": "SELECT",
+        "capture_grants": "SELECT",
+        "capture_cursors": "SELECT",
+        "capture_documents": "SELECT, INSERT",
+        "capture_revisions": "SELECT, INSERT",
+        "captures": "SELECT, INSERT",
+        "capture_jobs": (
+            "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
+            "lease_key, last_error)"
+        ),
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

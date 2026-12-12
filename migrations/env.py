@@ -4,7 +4,7 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 from sqlalchemy.engine import Connection
 
-from second_brain.db import Base
+from second_brain.capture_models import Base
 from second_brain.settings import local_database_url
 
 
