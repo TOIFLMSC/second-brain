@@ -1,0 +1,87 @@
+import argparse
+import logging
+from datetime import UTC, datetime, timedelta
+from time import sleep
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+
+from second_brain.db import Owner
+from second_brain.jobs import Lease, claim, complete, retry, settle
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
+from second_brain.revocation_journal import JournalConfig, JournalUnavailable
+from second_brain.revoke import can_publish, checked_journal
+from second_brain.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+def prepare(factory: sessionmaker[Session], lease: Lease, config: JournalConfig | None) -> None:
+    scope = CaptureScope(lease.workspace_id, lease.source_id, lease.policy_ref)
+    with factory.begin() as db:
+        if not can_publish(db, config, [EvidenceRef(scope, lease.revision_id)], AccessMode.ANALYZE):
+            settle(db, lease, state="failed", reason="grant_unavailable")
+            return
+        # A4 only verifies that a permitted revision exists. Analysis is a later stage.
+        complete(db, lease)
+
+
+def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None) -> bool:
+    if config is None:
+        return False
+    with factory.begin() as db:
+        workspace_id = db.scalar(select(Owner.workspace_id))
+        snapshot = None
+        if workspace_id is not None:
+            try:
+                _, snapshot = checked_journal(db, config, workspace_id)
+            except JournalUnavailable:
+                pass  # The leased job is postponed by the existing journal failure path below.
+        lease = claim(db, now=datetime.now(UTC), snapshot=snapshot)
+    if lease is None:
+        return False
+    try:
+        prepare(factory, lease, config)
+    except JournalUnavailable:
+        with factory.begin() as db:
+            settle(
+                db,
+                lease,
+                state="ready",
+                reason="journal_unavailable",
+                delay=timedelta(seconds=15),
+                refund_attempt=True,
+            )
+    except OperationalError:
+        try:
+            with factory.begin() as db:
+                retry(db, lease)
+        except OperationalError:
+            # A disconnected database leaves the lease for recovery after its deadline.
+            logger.warning("Capture retry could not be recorded")
+    return True
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Process local Second Brain capture jobs")
+    parser.add_argument("--once", action="store_true", help="claim at most one available job")
+    args = parser.parse_args()
+    settings = Settings.from_env()
+    engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        if args.once:
+            run_once(factory, settings.revocations)
+            return
+        while True:
+            if not run_once(factory, settings.revocations):
+                sleep(1)
+    except KeyboardInterrupt:
+        return
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
