@@ -1,6 +1,6 @@
 import unittest
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from tools.check_cases import check_cases, model_inputs
 
@@ -48,7 +48,7 @@ class CasesTest(unittest.TestCase):
     def test_hidden_answer(self):
         rows = fixture()
         result = model_inputs(rows, evidence_catalog(rows), "tune",
-                              datetime(2026, 1, 2, 10, tzinfo=timezone.utc))
+                              datetime(2026, 1, 2, 10, tzinfo=UTC))
         self.assertEqual(len(result), 20)
         self.assertNotIn("expected_action", result[0])
         self.assertNotIn("split", result[0])
@@ -60,7 +60,7 @@ class CasesTest(unittest.TestCase):
         rows = fixture()
         rows[2]["observed_at"] = "2026-01-02T10:00:01Z"
         result = model_inputs(rows, evidence_catalog(rows), "tune",
-                              datetime(2026, 1, 2, 10, tzinfo=timezone.utc))
+                              datetime(2026, 1, 2, 10, tzinfo=UTC))
         self.assertNotIn("case-2", {item["case_id"] for item in result})
 
     def test_forbidden_payload(self):
@@ -70,7 +70,7 @@ class CasesTest(unittest.TestCase):
         self.assertTrue(any("denied evidence" in problem for problem in check_cases(rows, catalog)))
         rows[0]["evidence_ref"] = None
         self.assertEqual(check_cases(rows, catalog), [])
-        result = model_inputs(rows, catalog, "tune", datetime(2026, 1, 2, 10, tzinfo=timezone.utc))
+        result = model_inputs(rows, catalog, "tune", datetime(2026, 1, 2, 10, tzinfo=UTC))
         self.assertNotIn("case-0", {item["case_id"] for item in result})
 
     def test_unexpected_content_and_naive_time_are_rejected(self):

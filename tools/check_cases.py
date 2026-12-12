@@ -6,7 +6,6 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-
 MODEL_FIELDS = (
     "case_id", "event_id", "observed_at", "allowed_actions",
     "evidence_ref",
