@@ -4,7 +4,7 @@ from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import Depends, Request
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String, false
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -40,8 +40,11 @@ class Project(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(160))
     question: Mapped[str] = mapped_column(String(2000))
+    goal: Mapped[str | None] = mapped_column(String(2000))
     constraints: Mapped[list[str]] = mapped_column(JSONB)
     confirmed_revision: Mapped[int | None]
+    draft_dirty: Mapped[bool] = mapped_column(server_default=false())
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ProjectSnapshot(Base):
@@ -55,6 +58,7 @@ class ProjectSnapshot(Base):
     revision: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(160))
     question: Mapped[str] = mapped_column(String(2000))
+    goal: Mapped[str | None] = mapped_column(String(2000))
     constraints: Mapped[list[str]] = mapped_column(JSONB)
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -76,7 +80,10 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
     for table, allowed in {
         "owners": "SELECT, INSERT",
         "owner_sessions": "SELECT, INSERT, DELETE",
-        "projects": "SELECT, INSERT, UPDATE (confirmed_revision)",
+        "projects": (
+            "SELECT, INSERT, UPDATE (confirmed_revision, name, question, goal, constraints, "
+            "draft_dirty, archived_at)"
+        ),
         "project_snapshots": "SELECT, INSERT",
         "capture_sources": "SELECT",
         "capture_grants": "SELECT",
@@ -89,6 +96,11 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "lease_key, last_error)"
         ),
         "revocation_receipts": "SELECT",
+        "ideas": "SELECT, INSERT",
+        "proposals": "SELECT, INSERT",
+        "proposal_contents": "SELECT, INSERT",
+        "decisions": "SELECT, INSERT",
+        "decision_details": "SELECT, INSERT",
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

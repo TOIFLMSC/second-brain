@@ -110,6 +110,34 @@ def test_snapshot_is_immutable_to_api_database_role(database_url):
         engine.dispose()
 
 
+def test_edit_goal_creates_a_new_confirmed_snapshot(database_url):
+    with client_for(database_url) as client:
+        headers = bind(client)
+        project = client.post("/projects", json=PROJECT, headers=headers).json()
+        path = f"/projects/{project['id']}"
+        initial = client.post(f"{path}/confirm", headers=headers).json()
+        assert initial["revision"] == 1 and initial["goal"] is None
+        edited = {**PROJECT, "goal": "Preserve the reminder time in the owner's time zone."}
+        assert client.put(path, json=edited).status_code == 403
+        draft = client.put(path, json=edited, headers=headers)
+        assert draft.status_code == 200 and draft.json()["draft_dirty"]
+        second = client.post(f"{path}/confirm", headers=headers)
+        assert second.status_code == 201 and second.json()["revision"] == 2
+        assert second.json()["goal"] == edited["goal"]
+        assert client.post(f"{path}/confirm", headers=headers).json() == second.json()
+        assert client.get("/projects").json()[0]["draft_dirty"] is False
+        assert client.put(path, json=edited, headers=headers).json()["draft_dirty"] is False
+        engine = create_engine(database_url, hide_parameters=True)
+        try:
+            with engine.connect() as conn:
+                snapshots = conn.execute(
+                    text("SELECT revision, goal FROM project_snapshots ORDER BY revision")
+                ).all()
+                assert snapshots == [(1, None), (2, edited["goal"])]
+        finally:
+            engine.dispose()
+
+
 @pytest.mark.parametrize("query", ["host=remote.invalid", "hostaddr=198.51.100.1", "dbname=other"])
 def test_database_address_cannot_be_overridden(query):
     with pytest.raises(ValueError, match="Unexpected database connection options"):

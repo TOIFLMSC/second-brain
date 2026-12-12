@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from second_brain import auth, captures, projects, revoke
+from second_brain import auth, captures, decisions, ideas, projects, revoke
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
@@ -35,6 +35,8 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(projects.router)
     app.include_router(captures.router)
     app.include_router(revoke.router)
+    app.include_router(ideas.router)
+    app.include_router(decisions.router)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:

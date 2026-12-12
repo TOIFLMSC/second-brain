@@ -1,0 +1,130 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from second_brain.db import Base
+
+
+class Idea(Base):
+    __tablename__ = "ideas"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "project_id", "project_revision"],
+            [
+                "project_snapshots.workspace_id",
+                "project_snapshots.project_id",
+                "project_snapshots.revision",
+            ],
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[UUID]
+    project_revision: Mapped[int]
+    source_id: Mapped[UUID]
+    document_id: Mapped[UUID]
+
+
+class Proposal(Base):
+    __tablename__ = "proposals"
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "idea_id"], ["ideas.workspace_id", "ideas.id"]),
+        CheckConstraint("version > 0", name="proposal_positive_version"),
+        UniqueConstraint("workspace_id", "id"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[UUID]
+    source_order: Mapped[int] = mapped_column(BigInteger)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ProposalContent(Base):
+    __tablename__ = "proposal_contents"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposals.workspace_id", "proposals.idea_id", "proposals.version"],
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "policy_ref"],
+            [
+                "capture_revisions.workspace_id",
+                "capture_revisions.source_id",
+                "capture_revisions.id",
+                "capture_revisions.policy_ref",
+            ],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_proposal_contents_evidence", "workspace_id", "source_id", "revision_id", "policy_ref"
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID]
+    revision_id: Mapped[UUID]
+    policy_ref: Mapped[UUID]
+    title: Mapped[str] = mapped_column(String(160))
+    summary: Mapped[str] = mapped_column(String(2000))
+    next_step: Mapped[str] = mapped_column(String(2000))
+
+
+class Decision(Base):
+    __tablename__ = "decisions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposals.workspace_id", "proposals.idea_id", "proposals.version"],
+        ),
+        UniqueConstraint("workspace_id", "id"),
+        UniqueConstraint("workspace_id", "action_key"),
+        CheckConstraint(
+            "project_constraint_index BETWEEN 0 AND 29", name="decision_project_constraint_index"
+        ),
+        Index("ix_decisions_workspace_date", "workspace_id", "decided_at", "id"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[UUID]
+    action_key: Mapped[UUID]
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    project_constraint_index: Mapped[int | None]
+
+
+class DecisionDetail(Base):
+    __tablename__ = "decision_details"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["decisions.workspace_id", "decisions.idea_id", "decisions.version"],
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    reason: Mapped[str | None] = mapped_column(String(2000))
+    return_condition: Mapped[str] = mapped_column(String(2000))

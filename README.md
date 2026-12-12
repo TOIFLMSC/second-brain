@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API supports owner setup, sign-in, project drafts and explicit confirmation. The repository includes synthetic evaluation cases. The decision route and integrations are in development.
+The local API supports owner setup, sign-in, project passports, source capture and decision history. Synthetic evaluation cases and a local test route exercise changes to a proposal. The Web interface and integrations are in development.
 
 ```mermaid
 flowchart LR
@@ -54,3 +54,13 @@ Each observed position in the source timeline keeps its own evidence record. Con
 `uv run --frozen pytest tests/test_capture.py -q` provisions synthetic sources in the test database and exercises the capture route, revisions and concurrent job claims.
 
 Run `uv run --frozen python -m second_brain.worker --once` to process at most one available preparation job. This stage verifies the reference to permitted material locally. Signed-in owners can inspect exhausted jobs at `GET /captures/jobs/failed`.
+
+## Review a proposal and record a decision
+
+A passport has an optional goal for compatibility with existing projects. Editing a passport leaves its last confirmed snapshot available. Confirming a changed draft creates a new snapshot. Archiving stops proposal publication and new decisions and keeps prior receipts.
+
+- Use `GET /ideas/{id}` for the latest proposal. Set `as_of` to an ISO 8601 timestamp with an offset for the edition available at that time. The source must still be permitted when the request runs.
+- Submit an owner refusal to `POST /decisions` with `proposal_id`, `expected_version`, an `action_key` UUID, a `reason` and a `return_condition`. A retry with the same fields returns the original receipt. A new action against a replaced edition returns 409. An owner can also select a confirmed project constraint by its zero-based `project_constraint_index` in place of a free-text reason.
+- Read `GET /decisions/{id}` or search `GET /decisions` with `q` and an ISO calendar `date` in UTC. Revocation keeps the receipt date and status and removes the proposal and evidence-dependent text from responses and search. A selected constraint remains available from its confirmed passport.
+
+On a disposable local environment, set `SECOND_BRAIN_ENABLE_SYNTHETIC_PROPOSALS=1` to enable `POST /testing/proposals`. It accepts an allowed `capture_id`, confirmed `project_id`, `title`, `summary` and `next_step`. Pass the same `idea_id` and a later capture from the same document to add a new edition. Requests require the owner session and CSRF. Outside this mode, the route returns 404.

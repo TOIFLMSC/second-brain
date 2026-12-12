@@ -45,6 +45,7 @@ class Settings:
     bootstrap_token: str | None = None
     secure_cookies: bool = False
     revocations: JournalConfig | None = None
+    synthetic_proposals: bool = False
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
@@ -62,4 +63,5 @@ class Settings:
             setup_key,
             os.environ.get("SECOND_BRAIN_SECURE_COOKIES") == "1",
             configured_journal(),
+            os.environ.get("SECOND_BRAIN_ENABLE_SYNTHETIC_PROPOSALS") == "1",
         )

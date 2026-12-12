@@ -5,12 +5,13 @@ from sqlalchemy import create_engine, pool
 from sqlalchemy.engine import Connection
 
 from second_brain.capture_models import Base
-from second_brain.revocation_models import RevocationReceipt
+from second_brain.decision_models import Decision
+from second_brain.revocation_models import RevocationReceipt  # noqa: F401
 from second_brain.settings import local_database_url
 
 
 def migrate(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=RevocationReceipt.metadata)
+    context.configure(connection=connection, target_metadata=Decision.metadata)
     with context.begin_transaction():
         context.run_migrations()
 
