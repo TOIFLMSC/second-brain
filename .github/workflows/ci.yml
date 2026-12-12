@@ -19,6 +19,7 @@ jobs:
           persist-credentials: false
       - run: python3.12 -m unittest discover -s tests
       - run: python3.12 tools/check_public.py
+      - run: python3.12 tools/check_cases.py fixtures/demo.jsonl
 
   ci-gate:
     runs-on: ubuntu-24.04
