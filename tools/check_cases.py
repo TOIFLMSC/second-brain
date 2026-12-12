@@ -9,9 +9,9 @@ from pathlib import Path
 
 MODEL_FIELDS = (
     "case_id", "event_id", "observed_at", "allowed_actions",
-    "project_id", "question", "evidence_ref",
+    "evidence_ref",
 )
-CASE_FIELDS = {*MODEL_FIELDS, "expected_action", "split"}
+CASE_FIELDS = {*MODEL_FIELDS, "expected_action", "project_id", "question", "split"}
 SPLIT_COUNTS = {"tune": 20, "holdout": 10}
 PERMISSIONS = {"reference", "analyze"}
 EXPECTED_ACTIONS = {"blocked", "clarify", "ignore", "link", "verify", "revisit"}
@@ -28,7 +28,23 @@ def nonempty(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def check_cases(rows: list[dict]) -> list[str]:
+def evidence_matches(entry, event_id, observed_at, permissions) -> bool:
+    if not isinstance(entry, dict) or entry.get("event_id") != event_id:
+        return False
+    available = entry.get("allowed_actions")
+    if not isinstance(available, list) or not all(
+        isinstance(action, str) and action in PERMISSIONS for action in available
+    ):
+        return False
+    try:
+        return set(permissions) <= set(available) and (
+            parse_time(entry.get("observed_at")) <= parse_time(observed_at)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def check_cases(rows: list[dict], evidence_catalog: dict[str, dict]) -> list[str]:
     problems = []
     counts = Counter()
     seen_cases = set()
@@ -76,6 +92,12 @@ def check_cases(rows: list[dict]) -> list[str]:
                 problems.append(f"{prefix} denied evidence or action")
         elif not nonempty(evidence) or action == "blocked":
             problems.append(f"{prefix} missing allowed evidence or action")
+        elif not evidence_matches(
+            evidence_catalog.get(evidence), event_id, row["observed_at"], permissions
+        ):
+            problems.append(f"{prefix} evidence does not match event, time or permissions")
+        if action == "link" and "reference" not in permissions:
+            problems.append(f"{prefix} link requires reference permission")
         if action in {"verify", "revisit"} and ("analyze" not in permissions or not project_id):
             problems.append(f"{prefix} expected action lacks analysis permission or project")
     if counts != SPLIT_COUNTS:
@@ -83,10 +105,12 @@ def check_cases(rows: list[dict]) -> list[str]:
     return problems
 
 
-def model_inputs(rows: list[dict], split: str, as_of: datetime) -> list[dict]:
+def model_inputs(
+    rows: list[dict], evidence_catalog: dict[str, dict], split: str, as_of: datetime
+) -> list[dict]:
     if split not in SPLIT_COUNTS or as_of.utcoffset() is None:
         raise ValueError("supported split and timezone-aware cutoff required")
-    if check_cases(rows):
+    if check_cases(rows, evidence_catalog):
         raise ValueError("invalid evaluation dataset")
     return [
         {field: row[field] for field in MODEL_FIELDS}
@@ -97,20 +121,31 @@ def model_inputs(rows: list[dict], split: str, as_of: datetime) -> list[dict]:
     ]
 
 
+def read_json_lines(path: Path) -> list[dict]:
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     args = parser.parse_args()
     try:
-        rows = [
-            json.loads(line)
-            for line in args.dataset.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    except (OSError, ValueError):
-        print("Evaluation dataset could not be read as JSON Lines.")
+        rows = read_json_lines(args.dataset)
+        entries = read_json_lines(args.dataset.with_name("evidence.jsonl"))
+        catalog = {entry["id"]: entry for entry in entries}
+        if len(catalog) != len(entries):
+            raise ValueError("duplicate evidence ID")
+        if any("observation" in entry and "analyze" not in entry["allowed_actions"]
+               for entry in entries):
+            raise ValueError("restricted observation content")
+    except (OSError, KeyError, TypeError, ValueError):
+        print("Evaluation dataset or evidence catalogue is invalid.")
         return 2
-    problems = check_cases(rows)
+    problems = check_cases(rows, catalog)
     if problems:
         print("\n".join(problems))
         return 1
