@@ -1,0 +1,93 @@
+from collections.abc import Iterator
+from datetime import datetime
+from typing import Annotated, cast
+from uuid import UUID
+
+from fastapi import Depends, Request
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Owner(Base):
+    __tablename__ = "owners"
+    __table_args__ = (CheckConstraint("id = 1", name="single_owner"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    workspace_id: Mapped[UUID] = mapped_column(unique=True)
+    password_hash: Mapped[str] = mapped_column(String(160))
+
+
+class OwnerSession(Base):
+    __tablename__ = "owner_sessions"
+
+    token_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("owners.workspace_id"), primary_key=True
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    question: Mapped[str] = mapped_column(String(2000))
+    constraints: Mapped[list[str]] = mapped_column(JSONB)
+    confirmed_revision: Mapped[int | None]
+
+
+class ProjectSnapshot(Base):
+    __tablename__ = "project_snapshots"
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "project_id"], ["projects.workspace_id", "projects.id"]),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    question: Mapped[str] = mapped_column(String(2000))
+    constraints: Mapped[list[str]] = mapped_column(JSONB)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+def get_db(request: Request) -> Iterator[Session]:
+    factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    with factory() as db:
+        yield db
+
+
+Db = Annotated[Session, Depends(get_db)]
+
+
+def grant_runtime_privileges(connection: Connection, role: str, schema: str = "public") -> None:
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    principal = quote(role)
+    namespace = quote(schema)
+    connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA {namespace} TO {principal}")
+    for table, allowed in {
+        "owners": "SELECT, INSERT",
+        "owner_sessions": "SELECT, INSERT, DELETE",
+        "projects": "SELECT, INSERT, UPDATE (confirmed_revision)",
+        "project_snapshots": "SELECT, INSERT",
+        "capture_sources": "SELECT",
+        "capture_grants": "SELECT",
+        "capture_cursors": "SELECT",
+        "capture_documents": "SELECT, INSERT",
+        "capture_revisions": "SELECT, INSERT",
+        "captures": "SELECT, INSERT",
+        "capture_jobs": (
+            "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
+            "lease_key, last_error)"
+        ),
+    }.items():
+        target = f"{namespace}.{quote(table)}"
+        connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

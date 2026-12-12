@@ -30,6 +30,7 @@ class PublicCheckTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(CHECKER), *args],
             cwd=self.root,
+            check=False,
             capture_output=True,
             encoding="utf-8",
         )
