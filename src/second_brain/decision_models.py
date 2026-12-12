@@ -84,6 +84,31 @@ class ProposalContent(Base):
     summary: Mapped[str] = mapped_column(String(2000))
     next_step: Mapped[str] = mapped_column(String(2000))
     missing_evidence: Mapped[str | None] = mapped_column(String(2000))
+    analysis_provider: Mapped[str | None] = mapped_column(String(32))
+    analysis_model: Mapped[str | None] = mapped_column(String(120))
+    analysis_schema: Mapped[str | None] = mapped_column(String(40))
+    counterargument: Mapped[str | None] = mapped_column(String(2000))
+    uncertainty: Mapped[str | None] = mapped_column(String(2000))
+
+
+class ProposalFragment(Base):
+    __tablename__ = "proposal_fragments"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("ordinal > 0 AND start >= 0 AND \"end\" > start", name="proposal_fragment_range"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    ordinal: Mapped[int] = mapped_column(primary_key=True)
+    start: Mapped[int]
+    end: Mapped[int]
+    quote: Mapped[str] = mapped_column(String(600))
 
 
 class Decision(Base):

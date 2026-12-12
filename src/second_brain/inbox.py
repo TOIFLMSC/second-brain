@@ -24,6 +24,7 @@ from second_brain.decision_models import Decision, Idea, Proposal, ProposalConte
 from second_brain.ideas import readable_content, settings_for
 from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import Name
+from second_brain.proposal_store import current_grounded_proposal, material_change_after
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.source_access import load_grant, lock_source
@@ -328,6 +329,8 @@ def idea_entry(
         status = "decided"
     elif project.archived_at is not None:
         status = "archived"
+    elif not current_grounded_proposal(db, idea, content):
+        return None
     elif content.missing_evidence is not None:
         status = "insufficient"
     evidence = db.execute(select(Revision.occurred_at, Revision.observed_at).where(
@@ -391,8 +394,12 @@ def inbox_candidates(
             proposal_evidence.source_id == Idea.source_id,
             proposal_evidence.id == ProposalContent.revision_id,
         ))
+        .join(Project, and_(Project.workspace_id == Idea.workspace_id, Project.id == Idea.project_id))
         .where(Idea.workspace_id == workspace_id,
-               tuple_(proposal_evidence.source_id, proposal_evidence.document_id).not_in(snapshot.document_denials))
+               tuple_(proposal_evidence.source_id, proposal_evidence.document_id).not_in(snapshot.document_denials),
+               or_(ProposalContent.analysis_provider.is_(None), and_(
+                   Project.confirmed_revision == Idea.project_revision, ~material_change_after(proposal_evidence),
+               )))
     ).cte("visible_inbox_ideas")
     latest = (
         select(

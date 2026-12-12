@@ -103,6 +103,8 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "ideas": "SELECT, INSERT",
         "proposals": "SELECT, INSERT",
         "proposal_contents": "SELECT, INSERT",
+        "proposal_fragments": "SELECT, INSERT",
+        "analysis_budget": "SELECT, INSERT, UPDATE (total, background)",
         "decisions": "SELECT, INSERT",
         "decision_details": "SELECT, INSERT",
         "manual_capture_bindings": "SELECT, INSERT",

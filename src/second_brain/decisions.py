@@ -13,6 +13,7 @@ from second_brain.db import Db, ProjectSnapshot
 from second_brain.decision_models import Decision, DecisionDetail, Idea, Proposal, ProposalContent
 from second_brain.ideas import Description, idea_proposals, readable_content, settings_for
 from second_brain.projects import lock_project, require_active_project
+from second_brain.proposal_store import current_grounded_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
 from second_brain.source_access import lock_source
@@ -162,6 +163,8 @@ def decline_proposal(
     content = readable_content(db, config, idea, proposal.version)
     if content is None:
         raise HTTPException(404, "Proposal unavailable")
+    if not current_grounded_proposal(db, idea, content):
+        raise HTTPException(409, {"code": "stale_evidence"})
     if body.project_constraint_index is not None:
         snapshot_constraint(db, idea, body.project_constraint_index)
 

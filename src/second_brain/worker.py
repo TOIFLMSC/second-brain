@@ -7,6 +7,9 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from second_brain.analysis.extract import AnalysisInvalid
+from second_brain.analysis.processor import analyze_lease
+from second_brain.analysis.provider import AnalysisRuntime, ProviderUnavailable
 from second_brain.db import Owner
 from second_brain.jobs import Lease, claim, complete, retry, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
@@ -27,7 +30,9 @@ def prepare(factory: sessionmaker[Session], lease: Lease, config: JournalConfig 
         complete(db, lease)
 
 
-def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None) -> bool:
+def run_once(
+    factory: sessionmaker[Session], config: JournalConfig | None = None, *, analysis: AnalysisRuntime | None = None,
+) -> bool:
     if config is None:
         return False
     with factory.begin() as db:
@@ -42,7 +47,15 @@ def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None
     if lease is None:
         return False
     try:
-        prepare(factory, lease, config)
+        if analysis is not None and (
+            analysis.hosted_sources is None or lease.source_id in analysis.hosted_sources
+        ):
+            analyze_lease(factory, lease, config, analysis)
+        else:
+            prepare(factory, lease, config)
+    except AnalysisInvalid:
+        with factory.begin() as db:
+            settle(db, lease, state="failed", reason="analysis_invalid")
     except JournalUnavailable:
         with factory.begin() as db:
             settle(
@@ -53,7 +66,7 @@ def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None
                 delay=timedelta(seconds=15),
                 refund_attempt=True,
             )
-    except OperationalError:
+    except (OperationalError, ProviderUnavailable):
         try:
             with factory.begin() as db:
                 retry(db, lease)
@@ -68,14 +81,15 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="claim at most one available job")
     args = parser.parse_args()
     settings = Settings.from_env()
+    analysis = AnalysisRuntime.from_env()
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
         if args.once:
-            run_once(factory, settings.revocations)
+            run_once(factory, settings.revocations, analysis=analysis)
             return
         while True:
-            if not run_once(factory, settings.revocations):
+            if not run_once(factory, settings.revocations, analysis=analysis):
                 sleep(1)
     except KeyboardInterrupt:
         return

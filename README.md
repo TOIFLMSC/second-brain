@@ -53,7 +53,7 @@ Each observed position in the source timeline keeps its own evidence record. Con
 
 `uv run --frozen pytest tests/test_capture.py -q` provisions synthetic sources in the test database and exercises the capture route, revisions and concurrent job claims.
 
-Run `uv run --frozen python -m second_brain.worker --once` to process at most one available preparation job. This stage verifies the reference to permitted material locally. Signed-in owners can inspect exhausted jobs at `GET /captures/jobs/failed`.
+Run `uv run --frozen python -m second_brain.worker --once` to process at most one available preparation job. By default the worker verifies the reference to permitted material locally. An optional provider can [match grounded text to confirmed projects](docs/operations/analysis.md). Signed-in owners can inspect exhausted jobs at `GET /captures/jobs/failed`.
 
 ## Review a proposal and record a decision
 

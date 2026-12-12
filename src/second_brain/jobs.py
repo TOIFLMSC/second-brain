@@ -110,6 +110,14 @@ def settle(
     return result is not None
 
 
+def owns_lease(db: Session, lease: Lease) -> bool:
+    return db.scalar(select(Job.id).where(
+        Job.workspace_id == lease.workspace_id, Job.id == lease.job_id,
+        Job.source_id == lease.source_id, Job.revision_id == lease.revision_id, Job.policy_ref == lease.policy_ref,
+        Job.state == "running", Job.lease_key == lease.token, Job.lease_until > func.clock_timestamp(),
+    )) is not None
+
+
 def complete(db: Session, lease: Lease, *, now: datetime | None = None) -> bool:
     return settle(db, lease, now=now, state="done")
 

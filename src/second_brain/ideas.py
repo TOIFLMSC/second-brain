@@ -10,9 +10,10 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
-from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
+from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent, ProposalFragment
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project, require_active_project
+from second_brain.proposal_store import ProposalText, current_grounded_proposal, write_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish, checked_journal
 from second_brain.settings import Settings
@@ -50,6 +51,18 @@ class IdeaView(BaseModel):
     evidence_occurred_at: datetime
     evidence_observed_at: datetime
     synthetic: bool
+    counterargument: str | None
+    uncertainty: str | None
+    analysis_provider: str | None
+    analysis_model: str | None
+    analysis_schema: str | None
+    fragments: list["FragmentView"]
+
+
+class FragmentView(BaseModel):
+    start: int
+    end: int
+    quote: str
 
 
 class SyntheticProposal(BaseModel):
@@ -121,6 +134,12 @@ def idea_view(
         )
     ).one()
     decision = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
+    fragments = db.execute(select(
+        ProposalFragment.start, ProposalFragment.end, ProposalFragment.quote,
+    ).where(
+        ProposalFragment.workspace_id == idea.workspace_id, ProposalFragment.idea_id == idea.id,
+        ProposalFragment.version == proposal.version,
+    ).order_by(ProposalFragment.ordinal))
     return IdeaView(
         idea_id=idea.id,
         proposal_id=proposal.id,
@@ -139,11 +158,20 @@ def idea_view(
         title=content.title,
         summary=content.summary,
         next_step=content.next_step,
-        missing_evidence=content.missing_evidence,
+        missing_evidence=(
+            content.missing_evidence if current_grounded_proposal(db, idea, content)
+            else "Нужна проверка по текущему паспорту и редакции источника."
+        ),
         published_at=proposal.published_at.astimezone(UTC),
         evidence_occurred_at=evidence.occurred_at.astimezone(UTC),
         evidence_observed_at=evidence.observed_at.astimezone(UTC),
-        synthetic=True,
+        synthetic=content.analysis_provider in (None, "fixture"),
+        counterargument=content.counterargument,
+        uncertainty=content.uncertainty,
+        analysis_provider=content.analysis_provider,
+        analysis_model=content.analysis_model,
+        analysis_schema=content.analysis_schema,
+        fragments=[FragmentView(start=row.start, end=row.end, quote=row.quote) for row in fragments],
     )
 
 
@@ -237,29 +265,11 @@ def publish_synthetic_proposal(
             raise HTTPException(409, "The captured edition does not replace the current one")
         version = previous.version + 1
 
-    proposal = Proposal(
-        workspace_id=workspace_id,
-        idea_id=idea.id,
-        version=version,
-        id=uuid4(),
+    proposal, content = write_proposal(
+        db, idea, version, revision_id=capture.revision_id, policy_ref=capture.policy_ref,
         source_order=capture.source_order,
-        published_at=datetime.now(UTC),
+        text=ProposalText(body.title, body.summary, body.next_step, body.missing_evidence),
     )
-    db.add(proposal)
-    db.flush()
-    content = ProposalContent(
-        workspace_id=workspace_id,
-        idea_id=idea.id,
-        version=version,
-        source_id=source_id,
-        revision_id=capture.revision_id,
-        policy_ref=capture.policy_ref,
-        title=body.title,
-        summary=body.summary,
-        next_step=body.next_step,
-        missing_evidence=body.missing_evidence,
-    )
-    db.add(content)
     view = idea_view(db, idea, proposal, version, content)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
