@@ -55,6 +55,12 @@ class PublicCheckTest(unittest.TestCase):
         self.assertIn("possible secret", result.stdout)
         self.assertNotIn(MARKER, result.stdout + result.stderr)
 
+    def test_sealed_session_is_blocked_by_its_header(self):
+        self.stage("telegram.dat", "second-brain/telegram-session/v1\0synthetic")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("possible secret", result.stdout)
+
     def test_link_must_stay_inside_staged_tree(self):
         self.stage("docs/guide.md", "[Outside](../../private.md)\n")
         result = self.check()

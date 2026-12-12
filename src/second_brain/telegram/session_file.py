@@ -16,7 +16,7 @@ from telethon.sessions import StringSession
 
 from second_brain.backup import read_key
 
-HEADER = b"second-brain/telegram-session/v1"
+HEADER = b"second-brain/telegram-session/v1\0"
 
 
 def telegram_api() -> tuple[int, str]:
@@ -43,9 +43,10 @@ class SessionFile:
     def read(self) -> str:
         with self.path.open("rb") as stream:
             data = stream.read(1025)
-        nonce, encrypted = data[:12], data[12:]
-        if not 28 < len(data) <= 1024:
+        if not data.startswith(HEADER) or not len(HEADER) + 28 < len(data) <= 1024:
             raise ValueError("Invalid encrypted Telegram session file")
+        payload = data[len(HEADER):]
+        nonce, encrypted = payload[:12], payload[12:]
         try:
             return AESGCM(read_key(self.key_path)).decrypt(nonce, encrypted, HEADER).decode("ascii")
         except (InvalidTag, UnicodeDecodeError):
@@ -53,7 +54,7 @@ class SessionFile:
 
     def write(self, session: str) -> None:
         nonce = os.urandom(12)
-        data = nonce + AESGCM(read_key(self.key_path)).encrypt(nonce, session.encode("ascii"), HEADER)
+        data = HEADER + nonce + AESGCM(read_key(self.key_path)).encrypt(nonce, session.encode("ascii"), HEADER)
         with os.fdopen(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
             stream.write(data)
             stream.flush()

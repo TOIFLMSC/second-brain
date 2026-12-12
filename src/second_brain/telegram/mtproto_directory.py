@@ -39,7 +39,10 @@ class MtprotoDirectory:
         except errors.FloodWaitError as exc:
             self.retry_after = max(self.retry_after, monotonic() + exc.seconds)
             raise DirectoryError("rate_limited") from None
-        except (errors.AuthKeyUnregisteredError, errors.SessionRevokedError, errors.AuthKeyDuplicatedError):
+        except (
+            errors.AuthKeyNotFound, errors.AuthKeyUnregisteredError, errors.SessionRevokedError,
+            errors.AuthKeyDuplicatedError,
+        ):
             raise DirectoryError("session_expired") from None
         except (errors.UsernameInvalidError, errors.UsernameNotOccupiedError, errors.ChannelPrivateError,
                 errors.ChannelInvalidError, errors.ChannelPublicGroupNaError):
@@ -102,6 +105,8 @@ class MtprotoDirectory:
                     raise DirectoryError("unavailable")
                 if isinstance(current.full_chat.pts, int) and 0 < current.full_chat.pts <= 2**31 - 1:
                     start = current.full_chat.pts
+            if start is None:
+                raise DirectoryError("unavailable")
             if channel.forum and Role.COLLECTION in roles:
                 result = await self.call(functions.messages.GetForumTopicsRequest(
                     types.InputPeerChannel(address.channel_id, address.access_hash), None, 0, 0, 100,

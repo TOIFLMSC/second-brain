@@ -313,12 +313,12 @@ def read_batch(
     for participant in sorted({source_id, *siblings, *originals.values()}):
         lock_source(db, workspace_id, participant)
     journal, snapshot = checked_journal(db, config, workspace_id)
-    if original_bindings(db, workspace_id, batch) != originals:
-        raise CoverageChanged("Original bindings changed before capture")
     binding = db.get(TelegramBinding, (workspace_id, source_id), populate_existing=True)
     if binding is None:
         return ReadResult(None, stopped="source_unavailable")
-    if binding.generation != batch.generation:
+    stale = binding.generation != batch.generation
+    matching_peer = binding.peer_id == batch.peer.id and binding.peer_kind == batch.peer.kind
+    if stale and not matching_peer:
         raise CoverageChanged("Source settings changed before capture")
     if binding.peer_id != batch.peer.id:
         if binding.blocked_reason != "message_copy_restricted":
@@ -331,10 +331,17 @@ def read_batch(
     if any(update.message.peer_id != batch.peer.id for update in batch.updates):
         return ReadResult(None, stopped="peer_mismatch")
     # This durable denial precedes the PostgreSQL transaction, including eventual ingest rollback.
-    if apply_deletions(db, journal, snapshot, batch):
+    cleaned = apply_deletions(db, journal, snapshot, batch)
+    if stale:
+        if cleaned:
+            return ReadResult(None, stopped="settings_changed")
+        raise CoverageChanged("Source settings changed before capture")
+    if cleaned:
         _, snapshot = checked_journal(db, config, workspace_id)
     if batch.deletions_only:
         return ReadResult(None)
+    if original_bindings(db, workspace_id, batch) != originals:
+        raise CoverageChanged("Original bindings changed before capture")
     if is_revoked(snapshot, source_id):
         return ReadResult(None, stopped="revoked")
     if binding.blocked_reason == "message_copy_restricted":

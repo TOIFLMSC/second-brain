@@ -69,6 +69,17 @@ def test_missing_revision_and_truncated_difference_leave_explicit_gaps():
     assert matched.verified == 52 and len(matched.updates) == 1 and matched.updates[0].revision_order == 53
 
 
+def test_empty_delete_and_conflicting_updates_cannot_certify_a_page():
+    empty_delete = types.UpdateDeleteChannelMessages(PEER.id, [], 52, 1)
+    first = types.UpdateDeleteChannelMessages(PEER.id, [55], 52, 1)
+    conflict = types.UpdateDeleteChannelMessages(PEER.id, [56], 52, 1)
+    for rejected in (page(52, updates=[empty_delete]), page(52, updates=[first, conflict])):
+        result = decode_difference(rejected, PEER, 41, AccessMode.REFERENCE)
+        assert result.verified == 41 and result.observed == 52 and not result.updates
+    exact_repeats = decode_difference(page(52, updates=[first, first]), PEER, 41, AccessMode.REFERENCE)
+    assert exact_repeats.verified == 52 and len(exact_repeats.updates) == 1
+
+
 def test_forum_reply_forward_and_restriction_do_not_promote_text():
     forum = replace(PEER, kind=PeerKind.SUPERGROUP, forum=True)
     direct = message(peer=forum, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=40))

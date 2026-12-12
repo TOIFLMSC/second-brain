@@ -18,7 +18,15 @@ from second_brain.telegram.bridge import KEY_HEADER, Bridge, RemoteDirectory
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
-from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
+from second_brain.telegram.normalize import (
+    ActorKind,
+    EventKind,
+    MessageKey,
+    Peer,
+    PeerKind,
+    Role,
+    Update,
+)
 from second_brain.telegram.reader import ReadBatch
 from second_brain.telegram.service import build_reader
 
@@ -264,6 +272,43 @@ def test_reuse_and_revoke_close_preview(capture_context, sources):
     assert client.post("/sources", headers=headers, json=input_for()).status_code == 409
     with Session(capture_context[2]) as db:
         assert db.scalars(select(Source).where(Source.kind == "telegram")).one().id == UUID(source["id"])
+
+
+@pytest.mark.parametrize("later_rpc_failed", [False, True])
+def test_stale_reconciliation_preserves_deletion_after_topic_change(
+    capture_context, sources, monkeypatch, later_rpc_failed,
+):
+    client, _, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "reference")
+    assert change(sources, source, "coverage").status_code == 200
+    preview = client.get(f"/sources/{source['id']}/preview").json()["items"][0]
+    evidence = f"/evidence/{source['id']}/{preview['revision_id']}"
+    called, finish = Event(), Event()
+
+    def report_deletion(rule, peer, generation, after, *, mode):
+        called.set()
+        assert finish.wait(10)
+        deletion = Update(MessageKey(peer.id, 101), after + 1, rule.since, EventKind.DELETE)
+        if later_rpc_failed:
+            raise DirectoryError("unavailable", deletions=(deletion,))
+        return ReadBatch(peer, generation, (deletion,), VerifiedRange(after, after + 1))
+
+    monkeypatch.setattr(adapter, "reconcile", report_deletion)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(change, sources, source, "coverage")
+        try:
+            assert called.wait(10)
+            edited = change(sources, source, "settings", topic_id="42", allowed_author_ids=[])
+            assert edited.status_code == 200, edited.text
+            assert client.get(evidence).status_code == 200
+        finally:
+            finish.set()
+        assert pending.result(timeout=10).status_code == 409
+    assert client.get(evidence).status_code == 404
+    current = client.get(f"/sources/{source['id']}").json()
+    assert current["generation"] == edited.json()["generation"]
+    assert current["coverage"] is None
 
 
 def test_peer_recheck_cannot_clear_a_message_copy_restriction(capture_context, sources):

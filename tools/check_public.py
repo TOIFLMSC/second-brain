@@ -15,6 +15,7 @@ LOCAL_FILES = re.compile(
 )
 SECRET_PATTERNS = (
     re.compile(rb"SECOND_BRAIN_" + rb"FAKE_SECRET"),
+    re.compile(rb"second-brain/telegram-session/v1\x00"),
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(rb"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"),

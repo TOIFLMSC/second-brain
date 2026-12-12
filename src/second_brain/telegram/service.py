@@ -81,7 +81,7 @@ def build_reader(
             api_id, api_hash = telegram_api()
             client = TelegramClient(
                 StringSession(SessionFile.from_env().read()), api_id, api_hash,
-                flood_sleep_threshold=0, request_retries=0, connection_retries=1,
+                flood_sleep_threshold=0, request_retries=0, connection_retries=1, raise_last_call_error=True,
                 auto_reconnect=True, receive_updates=False,
             )
             try:

@@ -102,7 +102,7 @@ def decode_raw(raw: object, peer: Peer, mode: AccessMode, *, now: datetime | Non
             message=MessageKey(peer.id, message_id), position=raw.pts, occurred_at=occurred_at,
             kind=EventKind.DELETE,
         ) for message_id in raw.messages if message_id > 0)
-        return RawUpdate(peer.id, coverage, updates) if len(updates) == len(raw.messages) else None
+        return RawUpdate(peer.id, coverage, updates) if updates and len(updates) == len(raw.messages) else None
     if isinstance(raw, types.UpdateNewChannelMessage) and getattr(raw.message, "edit_date", None) is not None:
         return None
     message = decode_message(
@@ -143,22 +143,24 @@ def decode_difference(response: object, peer: Peer, after: int, mode: AccessMode
     if not isinstance(response, types.updates.ChannelDifference) or not after < response.pts <= 2**31 - 1:
         return DifferencePage((), after, after, True, usable=False)
 
-    explicit: list[Update] = []
     complete = bool(response.other_updates or response.new_messages)
-    spans: set[VerifiedRange] = set()
+    spans: dict[VerifiedRange, tuple[Update, ...]] = {}
+    conflicting: set[VerifiedRange] = set()
+    received_at = datetime.now(UTC)
     for raw in response.other_updates:
-        positioned = decode_raw(raw, peer, mode)
-        if positioned is None or not after < positioned.coverage.through <= response.pts:
+        positioned = decode_raw(raw, peer, mode, now=received_at)
+        if positioned is None or not after <= positioned.coverage.after < positioned.coverage.through <= response.pts:
             # Unknown or unpositioned updates are not evidence of a complete interval.
             complete = False
-        elif positioned.coverage.after < after:
-            complete = False
         else:
-            explicit.extend(positioned.updates)
-            spans.add(positioned.coverage)
+            known = spans.setdefault(positioned.coverage, positioned.updates)
+            if known != positioned.updates:
+                conflicting.add(positioned.coverage)
     for previous, following in pairwise(sorted(spans)):
         if previous.through > following.after:
-            complete = False
+            conflicting.update((previous, following))
+    complete = complete and not conflicting
+    explicit = [item for span, items in spans.items() if span not in conflicting for item in items]
 
     same_page = {(item.message.message_id, content_state(item)) for item in explicit if item.kind is not EventKind.DELETE}
     snapshots = []

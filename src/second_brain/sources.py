@@ -568,13 +568,15 @@ def reconcile_binding(
     except DirectoryError as exc:
         if exc.deletions:
             try:
-                read_batch(
+                outcome = read_batch(
                     db, workspace_id, source_id, settings.revocations,
                     ReadBatch(found.peer, generation, exc.deletions, deletions_only=True),
                 )
             except CoverageChanged:
                 raise HTTPException(409, "Source settings changed") from None
             db.commit()
+            if outcome.stopped == "settings_changed":
+                raise HTTPException(409, "Source settings changed") from None
         if exc.reason not in ("rate_limited", "unavailable"):
             apply_access_check(db, settings, workspace_id, source_id, generation, previous, exc.reason)
         raise HTTPException(503, "Telegram could not verify coverage") from exc
@@ -592,6 +594,9 @@ def reconcile_binding(
     except CoverageChanged as exc:
         raise HTTPException(409, "Source settings changed") from exc
     db.flush()
+    if outcome.stopped == "settings_changed":
+        db.commit()
+        raise HTTPException(409, "Source settings changed")
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
