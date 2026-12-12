@@ -1,15 +1,15 @@
 from _thread import LockType
 from datetime import UTC, datetime
-from typing import Annotated, Literal, cast
+from typing import Annotated, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import Select, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.fetch import DocumentFetcher
-from second_brain.analysis.linked import linked_observations
+from second_brain.analysis.linked import RecheckStatus, linked_observations, record_recheck
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.analysis.processor import can_analyze
@@ -20,13 +20,11 @@ from second_brain.db import Db, Project, ProjectSnapshot
 from second_brain.decision_models import (
     Decision,
     Idea,
-    LinkedObservation,
     Proposal,
     ProposalContent,
     ProposalDocument,
     ProposalFragment,
 )
-from second_brain.jobs import LINKED_ANALYSIS, enqueue_analysis_update
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project, require_active_project
 from second_brain.proposal_store import (
@@ -120,7 +118,7 @@ class DocumentView(BaseModel):
 
 class DocumentCheck(BaseModel):
     ordinal: int
-    status: Literal["unchanged", "changed", "unavailable"]
+    status: RecheckStatus
 
 
 class SyntheticProposal(BaseModel):
@@ -370,52 +368,9 @@ def recheck_documents(
             current = linked_observations(db, ref)
             if baseline != {url: row.generation for url, row in current.items()}:
                 raise HTTPException(409, "Document observations changed during recheck")
-            checks = []
-            advanced = False
-            for document in documents:
-                fresh = observed.get(document.requested_url)
-                if fresh is None:
-                    checks.append(DocumentCheck(ordinal=document.ordinal, status="unavailable"))
-                    continue
-                latest = current.get(document.requested_url)
-                changed = (fresh.digest, fresh.final_url) != (document.digest, document.final_url)
-                if latest is not None:
-                    advance = (fresh.digest, fresh.final_url) != (latest.digest, latest.final_url)
-                else:
-                    advance = changed or db.scalar(select(ProposalDocument.ordinal).join(ProposalContent, and_(
-                        ProposalContent.workspace_id == ProposalDocument.workspace_id,
-                        ProposalContent.idea_id == ProposalDocument.idea_id,
-                        ProposalContent.version == ProposalDocument.version,
-                    )).where(
-                        ProposalContent.workspace_id == idea.workspace_id,
-                        ProposalContent.source_id == ref.scope.source_id,
-                        ProposalContent.revision_id == ref.revision_id,
-                        ProposalContent.policy_ref == ref.scope.policy_ref,
-                        ProposalDocument.requested_url == document.requested_url,
-                        or_(ProposalDocument.digest != fresh.digest, ProposalDocument.final_url != fresh.final_url),
-                    ).limit(1)) is not None
-                already_stale = latest is not None and latest.generation > document.observation
-                checks.append(DocumentCheck(ordinal=document.ordinal,
-                                            status="changed" if changed or advance or already_stale else "unchanged"))
-                if advance:
-                    advanced = True
-                    if latest is None:
-                        latest = LinkedObservation(
-                            workspace_id=idea.workspace_id, source_id=ref.scope.source_id,
-                            revision_id=ref.revision_id, policy_ref=ref.scope.policy_ref,
-                            requested_url=document.requested_url, generation=0,
-                        )
-                        db.add(latest)
-                    latest.generation += 1
-                    latest.final_url = fresh.final_url
-                    latest.media_type = fresh.media_type
-                    latest.fetched_at = fresh.fetched_at
-                    latest.text = fresh.text
-                    latest.digest = fresh.digest
-            if advanced:
-                enqueue_analysis_update(db, ref, LINKED_ANALYSIS, now=datetime.now(UTC))
-            response.headers["Cache-Control"] = "no-store"
-        return checks
+            checks = record_recheck(db, ref, documents, observed, current, background=False)
+        response.headers["Cache-Control"] = "no-store"
+        return [DocumentCheck(ordinal=ordinal, status=status) for ordinal, status in checks.items()]
     finally:
         lock.release()
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from second_brain.analysis.extract import AnalysisInvalid
 from second_brain.analysis.processor import analyze_lease
 from second_brain.analysis.provider import AnalysisRuntime, ProviderUnavailable
+from second_brain.analysis.recheck import RecheckRuntime, run_recheck_once
 from second_brain.db import Owner
 from second_brain.jobs import Lease, claim, complete, retry, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
@@ -83,12 +84,22 @@ def run_once(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Process local Second Brain capture jobs")
     parser.add_argument("--once", action="store_true", help="claim at most one available job")
+    parser.add_argument("--recheck-linked", action="store_true", help="run periodic linked citation rechecks")
     args = parser.parse_args()
     settings = Settings.from_env()
-    analysis = AnalysisRuntime.from_env()
+    rechecks = RecheckRuntime.from_env() if args.recheck_linked else None
+    if rechecks is not None and settings.revocations is None:
+        parser.error("--recheck-linked requires the local revocation journal")
+    analysis = AnalysisRuntime.from_env() if rechecks is None else None
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
+        if rechecks is not None and settings.revocations is not None:
+            while True:
+                run_recheck_once(factory, settings.revocations, rechecks)
+                if args.once:
+                    return
+                sleep(15)
         if args.once:
             run_once(factory, settings.revocations, analysis=analysis)
             return

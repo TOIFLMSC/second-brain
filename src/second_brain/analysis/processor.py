@@ -38,12 +38,23 @@ from second_brain.proposal_store import ProposalText, eligible_revision, write_p
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
 from second_brain.source_access import current_binding
+from second_brain.telegram.models import TelegramBinding
 
 logger = logging.getLogger(__name__)
 
 
 def can_analyze(db: Session, config: JournalConfig, evidence: EvidenceRef) -> bool:
     return can_publish(db, config, [evidence], AccessMode.ANALYZE) and current_binding(db, evidence.scope)
+
+
+def defer_paused_linked_update(db: Session, lease: Lease, automatic: bool) -> bool:
+    if not automatic:
+        return False
+    binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id), populate_existing=True)
+    if binding is None or not binding.paused:
+        return False
+    settle(db, lease, state="ready", reason="linked_source_paused", delay=timedelta(minutes=1), refund_attempt=True)
+    return True
 
 
 def confirmed_projects(db: Session, lease: Lease) -> tuple[ProjectContext, ...]:
@@ -202,6 +213,8 @@ def analyze_lease(
     fetch_documents = runtime.fetcher is not None and not linked_update
     observations: dict[str, int] = {}
     saved_documents: dict[str, FetchedDocument] = {}
+    pending: set[str] = set()
+    automatic = False
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
@@ -228,6 +241,7 @@ def analyze_lease(
             return
         inline = AnalysisInput(revision.origin, fragments, projects, ocr_fragments=ocr)
         body = revision.body
+        rows = {}
         if runtime.fetcher is not None:
             rows = linked_observations(db, evidence)
             observations = {url: row.generation for url, row in rows.items()}
@@ -243,11 +257,17 @@ def analyze_lease(
             if not pending:
                 complete(db, lease)
                 return
-            if not pending <= saved_documents.keys():
+            saved_documents = {url: item for url, item in saved_documents.items() if url in pending}
+            if not saved_documents:
                 settle(db, lease, state="ready", reason="linked_hosts_unavailable",
                        delay=timedelta(minutes=1), refund_attempt=True)
                 return
-            saved_documents = {url: item for url, item in saved_documents.items() if url in pending}
+            manual = {url: item for url, item in saved_documents.items() if not rows[url].background}
+            automatic = not manual
+            if manual:
+                saved_documents = manual
+            if defer_paused_linked_update(db, lease, automatic):
+                return
         if fetch_documents and runtime.daily_token_limit is not None:
             fetch_documents = remaining(
                 db, lease.workspace_id, datetime.now(UTC).date(), limit=runtime.daily_token_limit,
@@ -276,6 +296,8 @@ def analyze_lease(
         if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
+        if defer_paused_linked_update(db, lease, automatic):
+            return
         revision = db.get(Revision, revision_key)
         if revision is None or not eligible_revision(db, revision):
             complete(db, lease)
@@ -285,7 +307,7 @@ def analyze_lease(
             return
         if runtime.daily_token_limit is not None:
             now = datetime.now(UTC)
-            background = not manual_selection(db, lease)
+            background = automatic or not manual_selection(db, lease)
             try:
                 estimate = runtime.provider.estimate(request)
             except AnalysisInvalid:
@@ -333,6 +355,8 @@ def analyze_lease(
         if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
+        if defer_paused_linked_update(db, lease, automatic):
+            return
         revision = db.get(Revision, revision_key)
         if revision is None or not eligible_revision(db, revision):
             complete(db, lease)
@@ -350,8 +374,17 @@ def analyze_lease(
         if request.documents and not documents_still_current(db, evidence, observations):
             postpone_linked_change(db, lease)
             return
-        if complete(db, lease):
+        reviewed = {item.snapshot.requested_url for item in request.documents} if linked_update else set()
+        if pending - reviewed:
+            settled = settle(db, lease, state="ready", refund_attempt=True)
+        else:
+            settled = complete(db, lease)
+        if settled:
             store_grounded(db, revision, drafts, runtime, result, request, lease, config, observations)
+            if reviewed:
+                for url, row in linked_observations(db, evidence).items():
+                    if url in reviewed:
+                        row.reviewed_generation = row.generation
 
 
 def documents_still_current(db: Session, evidence: EvidenceRef, observations: dict[str, int]) -> bool:

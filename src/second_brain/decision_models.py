@@ -162,11 +162,37 @@ class LinkedObservation(Base):
     policy_ref: Mapped[UUID]
     requested_url: Mapped[str] = mapped_column(String(2048), primary_key=True)
     generation: Mapped[int] = mapped_column(BigInteger)
+    reviewed_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    background: Mapped[bool] = mapped_column(server_default="false")
     final_url: Mapped[str] = mapped_column(String(2048))
     media_type: Mapped[str] = mapped_column(String(32))
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     text: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
+
+
+class LinkedRecheck(Base):
+    __tablename__ = "linked_rechecks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "policy_ref"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id",
+             "capture_revisions.id", "capture_revisions.policy_ref"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("(lease_key IS NULL) = (lease_until IS NULL)", name="linked_recheck_lease_pair"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    policy_ref: Mapped[UUID]
+    requested_url: Mapped[str] = mapped_column(String(2048), primary_key=True)
+    next_due: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease_key: Mapped[UUID | None]
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str | None] = mapped_column(String(24))
 
 
 class ProposalFragment(Base):

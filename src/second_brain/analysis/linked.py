@@ -1,8 +1,13 @@
 """Use confirmed page changes without modifying earlier proposal documents."""
 
-from sqlalchemy import and_, select
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy import ColumnElement, Select, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
+from second_brain.analysis.fetch import FetchedDocument
 from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
@@ -11,7 +16,10 @@ from second_brain.decision_models import (
     ProposalContent,
     ProposalDocument,
 )
+from second_brain.jobs import LINKED_ANALYSIS, enqueue_analysis_update
 from second_brain.policy import EvidenceRef
+
+RecheckStatus = Literal["unchanged", "changed", "unavailable"]
 
 
 def linked_observations(db: Session, evidence: EvidenceRef) -> dict[str, LinkedObservation]:
@@ -25,33 +33,90 @@ def linked_observations(db: Session, evidence: EvidenceRef) -> dict[str, LinkedO
     return {row.requested_url: row for row in rows}
 
 
-def links_to_reanalyze(db: Session, evidence: EvidenceRef) -> set[str]:
-    scope = evidence.scope
+def current_linked_citations() -> Select[tuple[ProposalDocument]]:
     latest = aliased(Proposal)
     newer = select(latest.version).where(
         latest.workspace_id == ProposalContent.workspace_id, latest.idea_id == ProposalContent.idea_id,
         latest.version > ProposalContent.version,
     ).correlate(ProposalContent).exists()
-    return set(db.scalars(
-        select(ProposalDocument.requested_url).join(ProposalContent, and_(
+    return (
+        select(ProposalDocument).join(ProposalContent, and_(
             ProposalContent.workspace_id == ProposalDocument.workspace_id,
             ProposalContent.idea_id == ProposalDocument.idea_id,
             ProposalContent.version == ProposalDocument.version,
-        )).join(LinkedObservation, and_(
+        )).join(Idea, and_(
+            Idea.workspace_id == ProposalContent.workspace_id, Idea.id == ProposalContent.idea_id,
+        )).join(Project, and_(
+            Project.workspace_id == Idea.workspace_id, Project.id == Idea.project_id,
+            Project.confirmed_revision == Idea.project_revision,
+        )).where(Project.archived_at.is_(None), ~newer)
+    )
+
+
+def observation_scope(workspace_id: UUID, source_id: UUID, revision_id: UUID, policy_ref: UUID) -> ColumnElement[bool]:
+    return and_(
+        ProposalContent.workspace_id == workspace_id, ProposalContent.source_id == source_id,
+        ProposalContent.revision_id == revision_id, ProposalContent.policy_ref == policy_ref,
+    )
+
+
+def links_to_reanalyze(db: Session, evidence: EvidenceRef) -> set[str]:
+    scope = evidence.scope
+    return set(db.scalars(
+        current_linked_citations().with_only_columns(ProposalDocument.requested_url)
+        .join(LinkedObservation, and_(
             LinkedObservation.workspace_id == ProposalContent.workspace_id,
             LinkedObservation.source_id == ProposalContent.source_id,
             LinkedObservation.revision_id == ProposalContent.revision_id,
             LinkedObservation.policy_ref == ProposalContent.policy_ref,
             LinkedObservation.requested_url == ProposalDocument.requested_url,
             LinkedObservation.generation > ProposalDocument.observation,
-        )).join(Idea, and_(
-            Idea.workspace_id == ProposalContent.workspace_id, Idea.id == ProposalContent.idea_id,
-        )).join(Project, and_(
-            Project.workspace_id == Idea.workspace_id, Project.id == Idea.project_id,
-            Project.confirmed_revision == Idea.project_revision,
-        )).where(
-            ProposalContent.workspace_id == scope.workspace_id, ProposalContent.source_id == scope.source_id,
-            ProposalContent.revision_id == evidence.revision_id, ProposalContent.policy_ref == scope.policy_ref,
-            Project.archived_at.is_(None), ~newer,
-        )
+            LinkedObservation.generation > LinkedObservation.reviewed_generation,
+        )).where(observation_scope(scope.workspace_id, scope.source_id, evidence.revision_id, scope.policy_ref))
     ))
+
+
+def record_recheck(
+    db: Session, evidence: EvidenceRef, documents: tuple[ProposalDocument, ...],
+    observed: dict[str, FetchedDocument], current: dict[str, LinkedObservation], *, background: bool,
+) -> dict[int, RecheckStatus]:
+    """Compare fetched results and enqueue a single versioned analysis under the source lock."""
+    scope = evidence.scope
+    checks: dict[int, RecheckStatus] = {}
+    advanced = False
+    for document in documents:
+        fresh = observed.get(document.requested_url)
+        if fresh is None:
+            checks[document.ordinal] = "unavailable"
+            continue
+        latest = current.get(document.requested_url)
+        changed = (fresh.digest, fresh.final_url) != (document.digest, document.final_url)
+        if latest is not None:
+            advance = (fresh.digest, fresh.final_url) != (latest.digest, latest.final_url)
+        else:
+            advance = changed or db.scalar(current_linked_citations().with_only_columns(ProposalDocument.ordinal).where(
+                observation_scope(scope.workspace_id, scope.source_id, evidence.revision_id, scope.policy_ref),
+                ProposalDocument.requested_url == document.requested_url,
+                or_(ProposalDocument.digest != fresh.digest, ProposalDocument.final_url != fresh.final_url),
+            ).limit(1)) is not None
+        stale = latest is not None and latest.generation > document.observation
+        checks[document.ordinal] = "changed" if changed or advance or stale else "unchanged"
+        if advance:
+            advanced = True
+            if latest is None:
+                latest = LinkedObservation(
+                    workspace_id=scope.workspace_id, source_id=scope.source_id,
+                    revision_id=evidence.revision_id, policy_ref=scope.policy_ref,
+                    requested_url=document.requested_url, generation=0,
+                )
+                db.add(latest)
+            latest.generation += 1
+            latest.background = background
+            latest.final_url = fresh.final_url
+            latest.media_type = fresh.media_type
+            latest.fetched_at = fresh.fetched_at
+            latest.text = fresh.text
+            latest.digest = fresh.digest
+    if advanced:
+        enqueue_analysis_update(db, evidence, LINKED_ANALYSIS, now=datetime.now(UTC))
+    return checks

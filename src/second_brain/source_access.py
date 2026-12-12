@@ -15,6 +15,13 @@ def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
     ).close()
 
 
+def try_lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> bool:
+    return bool(db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"second-brain:source:{workspace_id}:{source_id}"},
+    ))
+
+
 def lock_telegram_peer(db: Session, workspace_id: UUID, peer_kind: str, peer_id: int) -> None:
     db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
