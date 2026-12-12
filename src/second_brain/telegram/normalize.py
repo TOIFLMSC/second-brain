@@ -85,6 +85,8 @@ class Update:
     reply_to: int | None = None
     grouped_id: int | None = None
     copy_protected: bool = False
+    revision_order: int | None = None
+    first_possible_position: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,8 @@ class Observation:
     reply_to: MessageKey | None = None
     grouped_id: int | None = None
     text: str | None = field(default=None, repr=False)
+    revision_order: int | None = None
+    first_possible_position: int | None = None
 
 
 def public_handle(address: str) -> str:
@@ -147,6 +151,7 @@ def normalize(
         place=location, intent=Intent.PUBLICATION, position=update.position,
         occurred_at=update.occurred_at, address=f"https://t.me/{peer.username.lower()}/{location.message_id}",
         topic_id=update.topic_id, mode=AccessMode.REFERENCE, grouped_id=update.grouped_id,
+        revision_order=update.revision_order, first_possible_position=update.first_possible_position,
     )
     if update.kind is EventKind.DELETE:
         return replace(base, intent=Intent.DELETE)

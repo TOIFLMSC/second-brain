@@ -81,7 +81,7 @@ Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner
 - `POST /inbox/captures/{id}/retry` returns a failed preparation job to the queue under current authorization. Reference-only captures show the source URL without the note.
 - `GET /ideas/{id}?version=1` opens that exact version under current authorization.
 
-The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. Metadata checks require an installed directory adapter. The ordinary local server starts without one, and the browser suite injects a directory with fictional sources.
+The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. The browser suite injects a directory with fictional sources. Follow the [local Telegram reader setup](docs/operations/telegram.md) for a dedicated MTProto session.
 
 For browser acceptance, configure the disposable PostgreSQL test database as above. Use Playwright's installed Chromium, or set `SECOND_BRAIN_CHROME_PATH` to a local Chrome executable.
 

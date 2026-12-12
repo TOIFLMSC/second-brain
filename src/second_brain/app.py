@@ -13,10 +13,13 @@ from second_brain import auth, captures, decisions, ideas, inbox, projects, revo
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
-from second_brain.telegram.directory import SourceDirectory
+from second_brain.telegram.bridge import Bridge, RemoteDirectory
+from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
 
-def create_app(settings: Settings, *, source_directory: SourceDirectory | None = None) -> FastAPI:
+def create_app(
+    settings: Settings, *, source_directory: SourceDirectory | RegisteredDirectory | None = None,
+) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
     @asynccontextmanager
@@ -62,4 +65,5 @@ def create_app(settings: Settings, *, source_directory: SourceDirectory | None =
 
 
 def create_default_app() -> FastAPI:
-    return create_app(Settings.from_env())
+    bridge = Bridge.from_env()
+    return create_app(Settings.from_env(), source_directory=RemoteDirectory(bridge) if bridge else None)

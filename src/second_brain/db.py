@@ -89,7 +89,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "capture_grants": "SELECT",
         "capture_cursors": (
             "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, "
-            "verified_later, generation, unsettled_albums)"
+            "verified_later, generation, unsettled_albums, initial_after, transport_through)"
         ),
         "capture_documents": "SELECT, INSERT",
         "capture_revisions": "SELECT, INSERT",

@@ -67,7 +67,7 @@ class BrowserSourceDirectory:
             return ResolvedSource(Peer(524, username, PeerKind.CHANNEL, public=True), "Другая лента", (Role.FEED,))
         return found
 
-    def reconcile(self, rule, peer, generation, after):
+    def reconcile(self, rule, peer, generation, after, *, mode):
         event = Update(
             message=MessageKey(peer.id, 21), position=14, occurred_at=rule.since + timedelta(seconds=1),
             actor_kind=ActorKind.USER, actor_id=17, topic_id=rule.topic_id, text="Вымышленный текст для источника",

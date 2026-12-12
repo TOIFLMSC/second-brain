@@ -2,9 +2,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
@@ -12,11 +14,13 @@ from test_inbox import fixture_admin
 
 from second_brain.capture_models import Grant, Source
 from second_brain.revocation_models import RevocationReceipt
+from second_brain.telegram.bridge import KEY_HEADER, Bridge, RemoteDirectory
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
 from second_brain.telegram.reader import ReadBatch
+from second_brain.telegram.service import build_reader
 
 ORIGIN = Peer(9007199254740993, "fixture_forum", PeerKind.SUPERGROUP, public=True, forum=True)
 OPTIONS = ResolvedSource(
@@ -37,7 +41,7 @@ class FixtureDirectory:
             raise DirectoryError("not_public")
         return self.options
 
-    def reconcile(self, rule, peer, generation, after):
+    def reconcile(self, rule, peer, generation, after, *, mode):
         if self.reconcile_error:
             raise DirectoryError(self.reconcile_error)
         if self.wait is not None:
@@ -122,6 +126,71 @@ def test_registration_resolves_again_and_starts_without_a_grant(capture_context,
         db.rollback()
         with pytest.raises(ProgrammingError):
             db.execute(text("DELETE FROM capture_sources"))
+
+
+def test_reader_bridge_only_fetches_a_registered_scope_with_a_current_grant(capture_context, sources, monkeypatch):
+    client, headers, adapter = sources
+    adapter.options = replace(OPTIONS, start_after=70)
+    original = adapter.reconcile
+    calls = []
+
+    def observe(rule, peer, generation, after, *, mode):
+        calls.append((after, mode))
+        return original(rule, peer, generation, after, mode=mode)
+
+    monkeypatch.setattr(adapter, "reconcile", observe)
+    bridge = Bridge(8760, "0" * 64)
+    settings = client.app.state.settings
+    with TestClient(build_reader(settings, bridge, adapter), base_url=bridge.url) as reader:
+        def send(request):
+            return reader.request(request.method, request.url.path, headers=request.headers, content=request.content)
+
+        assert reader.post("/resolve", json={"username": ORIGIN.username}).status_code == 401
+        access = {KEY_HEADER: bridge.key}
+        assert reader.post("/reconcile", headers=access, json={"username": ORIGIN.username}).status_code == 422
+        assert reader.post("/reconcile", headers=access, json={
+            "workspace_id": str(uuid4()), "source_id": str(uuid4()), "generation": 1,
+        }).status_code == 503
+        client.app.state.source_directory = RemoteDirectory(bridge, transport=httpx.MockTransport(send))
+        source = register(sources)
+        assert source["coverage"] is None
+        assert change(sources, source, "coverage").status_code == 409
+        assert calls == []
+        grant(capture_context, source["id"], "reference")
+        covered = change(sources, source, "coverage")
+        assert covered.status_code == 200, covered.text
+        assert covered.json()["coverage"]["through"] == "74"
+        assert calls == [(70, "reference")]
+        assert client.get(f"/sources/{source['id']}/preview", headers=headers).json()["items"][0]["body"] is None
+
+
+def test_transport_advances_past_an_unsettled_album(capture_context, sources, monkeypatch):
+    client, _, adapter = sources
+    adapter.options = replace(OPTIONS, start_after=70)
+    calls = []
+
+    def reconcile(rule, peer, generation, after, *, mode):
+        calls.append(after)
+        first = after == 70
+        member = Update(
+            message=MessageKey(peer.id, 101 if first else 102), position=after + 4,
+            occurred_at=rule.since + timedelta(seconds=1), actor_kind=ActorKind.CHANNEL,
+            actor_id=peer.id, topic_id=rule.topic_id,
+            grouped_id=200 if first else None, revision_order=1, first_possible_position=after + 1,
+        )
+        return ReadBatch(peer, generation, (member,), VerifiedRange(after, after + 4),
+                         track_transport=True, requested_after=after)
+
+    monkeypatch.setattr(adapter, "reconcile", reconcile)
+    source = register(sources, role="feed", topic_id=None)
+    grant(capture_context, source["id"], "reference")
+    first = change(sources, source, "coverage")
+    second = change(sources, source, "coverage")
+    assert first.status_code == second.status_code == 200
+    assert calls == [70, 74]
+    assert second.json()["coverage"]["through"] == "70"
+    assert second.json()["coverage"]["gap_through"] == "78"
+    assert len(client.get(f"/sources/{source['id']}/preview").json()["items"]) == 1
 
 
 def test_reconciliation_settings_and_pause_are_bound_to_generation(capture_context, sources):
@@ -301,7 +370,7 @@ def test_source_api_shows_a_gap_until_album_is_verified(capture_context, sources
     grant(capture_context, source["id"], "analyze")
     closed = False
 
-    def reconcile(rule, peer, generation, after):
+    def reconcile(rule, peer, generation, after, *, mode):
         parts = tuple(Update(
             message=MessageKey(peer.id, message), position=position, occurred_at=rule.since + timedelta(seconds=1),
             actor_kind=ActorKind.USER, actor_id=17, topic_id=rule.topic_id, grouped_id=71,

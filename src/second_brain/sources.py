@@ -28,7 +28,12 @@ from second_brain.source_access import (
     telegram_scope_id,
 )
 from second_brain.telegram.coverage import Coverage, VerifiedRange
-from second_brain.telegram.directory import DirectoryError, ResolvedSource, SourceDirectory
+from second_brain.telegram.directory import (
+    DirectoryError,
+    RegisteredDirectory,
+    ResolvedSource,
+    SourceDirectory,
+)
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import (
     PeerKind,
@@ -37,7 +42,7 @@ from second_brain.telegram.normalize import (
     peer_stop_reason,
     public_handle,
 )
-from second_brain.telegram.reader import CoverageChanged, read_batch
+from second_brain.telegram.reader import CoverageChanged, ReadBatch, read_batch
 
 router = APIRouter(prefix="/sources", tags=["sources"])
 
@@ -137,8 +142,8 @@ class Preview(BaseModel):
     items: list[PreviewItem]
 
 
-def directory(request: Request) -> SourceDirectory:
-    adapter = cast(SourceDirectory | None, request.app.state.source_directory)
+def directory(request: Request) -> SourceDirectory | RegisteredDirectory:
+    adapter = cast(SourceDirectory | RegisteredDirectory | None, request.app.state.source_directory)
     if adapter is None:
         raise HTTPException(503, "Telegram session unavailable")
     return adapter
@@ -307,7 +312,9 @@ def scope_revoked(snapshot: JournalSnapshot, scope_id: UUID) -> bool:
     return any(scope_id in (entry.source_id, entry.source_scope_id) for entry in snapshot.entries)
 
 
-def explicit_check(adapter: SourceDirectory, username: str) -> tuple[ResolvedSource | None, str | None]:
+def explicit_check(
+    adapter: SourceDirectory | RegisteredDirectory, username: str,
+) -> tuple[ResolvedSource | None, str | None]:
     try:
         return adapter.resolve(username), None
     except DirectoryError as exc:
@@ -317,6 +324,7 @@ def explicit_check(adapter: SourceDirectory, username: str) -> tuple[ResolvedSou
 def apply_access_check(
     db: Session, settings: Settings, workspace_id: UUID, source_id: UUID,
     generation: int, previous: str | None, reason: str | None,
+    *, initial_after: int | None = None,
 ) -> SourceView:
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
@@ -328,6 +336,10 @@ def apply_access_check(
         revise_binding(db, binding)
         binding.blocked_reason = reason
         db.flush()
+    if binding.blocked_reason is None and initial_after is not None:
+        cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
+        if cursor is not None and cursor.initial_after is None and cursor.highest_seen is None:
+            cursor.initial_after = initial_after
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
     return result
@@ -402,8 +414,12 @@ def register_source(
             "kind": found.peer.kind.value, "username": found.peer.username.lower(),
             "title": found.name.replace("\0", "").strip()[:160] or found.peer.username,
             "forum": found.peer.forum, "role": body.role.value, "topic": topic,
-            "owner": found.owner_id, "authors": json.dumps(authors), "since": datetime.now(UTC),
+            "owner": found.owner_id, "authors": json.dumps(authors),
+            "since": datetime.now(UTC).replace(microsecond=0) if found.start_after is not None else datetime.now(UTC),
         }).close()
+        cursor = db.get(Cursor, (workspace_id, source_id))
+        if cursor is not None:
+            cursor.initial_after = found.start_after
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
@@ -448,11 +464,17 @@ def edit_source(
                 )
             """), {
                 "workspace": workspace_id, "source": source_id, "generation": body.generation,
-                "policy": uuid4(), "topic": topic, "authors": json.dumps(authors), "since": datetime.now(UTC),
+                "policy": uuid4(), "topic": topic, "authors": json.dumps(authors),
+                "since": datetime.now(UTC).replace(microsecond=0) if found.start_after is not None else datetime.now(UTC),
             })
             if not changed:
                 raise HTTPException(409, "Source settings changed")
             db.expire_all()
+            cursor = db.get(Cursor, (workspace_id, source_id))
+            if cursor is not None:
+                cursor.initial_after = found.start_after
+                cursor.transport_through = None
+                cursor.unsettled_albums = None
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
     return result
@@ -489,50 +511,84 @@ def recheck_source(
     found, reason = explicit_check(directory(request), rule.username)
     if found is not None:
         reason = access_reason(rule, kind, found)
-    return apply_access_check(db, config(request), workspace_id, source_id, body.generation, previous, reason)
+    return apply_access_check(
+        db, config(request), workspace_id, source_id, body.generation, previous, reason,
+        initial_after=found.start_after if found is not None and reason is None else None,
+    )
 
 
 @router.post("/{source_id}/coverage")
 def reconcile_source(
     source_id: UUID, body: Action, db: Db, identity: MutationIdentity, request: Request,
 ) -> SourceView:
-    workspace_id = identity.workspace_id
-    settings = config(request)
+    adapter = directory(request)
+    if isinstance(adapter, RegisteredDirectory):
+        return SourceView.model_validate(adapter.reconcile_registered(identity.workspace_id, source_id, body.generation))
+    return reconcile_binding(db, config(request), identity.workspace_id, source_id, body.generation, adapter)
+
+
+def reconcile_binding(
+    db: Session, settings: Settings, workspace_id: UUID, source_id: UUID, generation: int,
+    adapter: SourceDirectory,
+) -> SourceView:
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
-    binding = editable(db, workspace_id, source_id, body.generation, snapshot)
+    binding = editable(db, workspace_id, source_id, generation, snapshot)
     rule, kind, previous = current_rule(binding), binding.peer_kind, binding.blocked_reason
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
-    if rule.paused or permitted_mode(scope, load_grant(db, scope), datetime.now(UTC)) is AccessMode.DENY:
+    if rule.paused or previous is not None or permitted_mode(
+        scope, load_grant(db, scope), datetime.now(UTC),
+    ) is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     db.rollback()
-    adapter = directory(request)
     found, reason = explicit_check(adapter, rule.username)
+    if reason in ("rate_limited", "unavailable"):
+        raise HTTPException(503, "Telegram could not verify coverage")
     if found is not None:
         reason = access_reason(rule, kind, found)
     if found is None or reason is not None:
-        apply_access_check(db, settings, workspace_id, source_id, body.generation, previous, reason)
+        apply_access_check(db, settings, workspace_id, source_id, generation, previous, reason)
         raise HTTPException(409, "Check public access before reconciling this source")
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
-    binding = editable(db, workspace_id, source_id, body.generation, snapshot)
-    if binding.paused or permitted_mode(scope, load_grant(db, scope), datetime.now(UTC)) is AccessMode.DENY:
+    binding = editable(db, workspace_id, source_id, generation, snapshot)
+    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    if binding.paused or binding.blocked_reason is not None or mode is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
-    after = int(cursor.confirmed_through) if cursor is not None and cursor.confirmed_through is not None else None
+    after = None
+    if cursor is not None:
+        if cursor.transport_through is not None:
+            after = cursor.transport_through
+        elif cursor.confirmed_through is not None:
+            after = int(cursor.confirmed_through)
+    anchor = cursor.initial_after if cursor is not None and after is None else None
     db.rollback()
     try:
-        batch = adapter.reconcile(rule, found.peer, body.generation, after)
+        batch = adapter.reconcile(rule, found.peer, generation, after if after is not None else anchor, mode=mode)
     except DirectoryError as exc:
-        apply_access_check(db, settings, workspace_id, source_id, body.generation, previous, exc.reason)
+        if exc.deletions:
+            try:
+                read_batch(
+                    db, workspace_id, source_id, settings.revocations,
+                    ReadBatch(found.peer, generation, exc.deletions, deletions_only=True),
+                )
+            except CoverageChanged:
+                raise HTTPException(409, "Source settings changed") from None
+            db.commit()
+        if exc.reason not in ("rate_limited", "unavailable"):
+            apply_access_check(db, settings, workspace_id, source_id, generation, previous, exc.reason)
         raise HTTPException(503, "Telegram could not verify coverage") from exc
-    if batch.generation != body.generation:
+    if batch.generation != generation:
         raise HTTPException(409, "Source verification changed")
     if batch.peer != found.peer:
         reason = access_reason(rule, kind, replace(found, peer=batch.peer)) or "peer_mismatch"
-        apply_access_check(db, settings, workspace_id, source_id, body.generation, previous, reason)
+        apply_access_check(db, settings, workspace_id, source_id, generation, previous, reason)
         raise HTTPException(409, "Check public access before reconciling this source")
     try:
-        outcome = read_batch(db, workspace_id, source_id, settings.revocations, batch)
+        outcome = read_batch(
+            db, workspace_id, source_id, settings.revocations,
+            replace(batch, start_after=anchor) if anchor is not None else batch,
+        )
     except CoverageChanged as exc:
         raise HTTPException(409, "Source settings changed") from exc
     db.flush()

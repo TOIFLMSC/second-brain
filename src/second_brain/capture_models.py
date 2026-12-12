@@ -65,6 +65,8 @@ class Cursor(Base):
     workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
     source_id: Mapped[UUID] = mapped_column(primary_key=True)
     confirmed_through: Mapped[str | None] = mapped_column(String(255))
+    initial_after: Mapped[int | None] = mapped_column(BigInteger)
+    transport_through: Mapped[int | None] = mapped_column(BigInteger)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     has_gap: Mapped[bool]
     highest_seen: Mapped[int | None] = mapped_column(BigInteger)

@@ -51,6 +51,10 @@ class ReadBatch:
     verified: VerifiedRange | None = None
     start_after: int | None = None
     closed_albums: frozenset[int] = frozenset()
+    observed_through: int | None = None
+    track_transport: bool = False
+    requested_after: int | None = None
+    deletions_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -329,6 +333,8 @@ def read_batch(
     # This durable denial precedes the PostgreSQL transaction, including eventual ingest rollback.
     if apply_deletions(db, journal, snapshot, batch):
         _, snapshot = checked_journal(db, config, workspace_id)
+    if batch.deletions_only:
+        return ReadResult(None)
     if is_revoked(snapshot, source_id):
         return ReadResult(None, stopped="revoked")
     if binding.blocked_reason == "message_copy_restricted":
@@ -353,6 +359,12 @@ def read_batch(
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
     if cursor is None or cursor.generation != binding.generation:
         raise CoverageChanged("Source requires a confirmed starting position")
+    if batch.requested_after is not None:
+        current_after = cursor.transport_through
+        if current_after is None:
+            current_after = int(cursor.confirmed_through) if cursor.confirmed_through is not None else cursor.initial_after
+        if batch.requested_after != current_after:
+            raise CoverageChanged("Source coverage advanced during verification")
     unsettled: dict[str, dict[str, PendingAlbumMember]] = {}
     if cursor.confirmed_through is None and cursor.highest_seen is None and batch.start_after is not None:
         coverage = Coverage(batch.start_after, batch.start_after)
@@ -364,6 +376,8 @@ def read_batch(
         unsettled = {group: positions.copy() for group, positions in (cursor.unsettled_albums or {}).items()}
     else:
         raise CoverageChanged("Source requires a confirmed starting position")
+    if batch.observed_through is not None:
+        coverage = coverage.observe(batch.observed_through)
     accepted = repeats = 0
     normalized_updates: list[Observation] = []
     for event in batch.updates:
@@ -390,8 +404,11 @@ def read_batch(
         marker = unsettled.setdefault(str(item.grouped_id), {})
         message = str(item.place.message_id)
         previous = marker.get(message)
+        first = item.first_possible_position if item.first_possible_position is not None else item.position
+        if not 0 < first <= item.position:
+            raise CoverageChanged("Album observation has an invalid coverage window")
         marker[message] = {
-            "first": min(previous["first"], item.position) if previous else item.position,
+            "first": min(previous["first"], first) if previous else first,
             "latest": max(previous["latest"], item.position) if previous else item.position,
             "intent": item.intent.value,
         }
@@ -413,6 +430,7 @@ def read_batch(
         changes.extend(item for item in observations if item.intent is not Intent.PUBLICATION)
         del unsettled[str(grouped_id)]
     for item in changes:
+        order = item.revision_order if item.revision_order is not None else item.position
         provenance = digest(
             item.intent.value, item.topic_id,
             item.original.peer_id if item.original else None,
@@ -426,8 +444,8 @@ def read_batch(
             Envelope(
                 source_id=source_id, policy_ref=scope.policy_ref,
                 external_key=f"telegram:{item.place.message_id}",
-                delivery_key=f"telegram:{item.place.message_id}:{item.position}",
-                source_order=item.position, occurred_at=item.occurred_at,
+                delivery_key=f"telegram:{item.place.message_id}:{order}",
+                source_order=order, occurred_at=item.occurred_at,
                 origin=HttpUrl(item.address), owner_selected=rule.role is Role.COLLECTION,
                 operation="analyze" if item.mode is AccessMode.ANALYZE else "reference",
                 note=SecretStr(item.text) if item.text is not None else None,
@@ -447,13 +465,18 @@ def read_batch(
                 receipt = db.get(Capture, (workspace_id, source_id, result.capture_id))
                 if receipt is None:
                     raise CoverageChanged("Grouped action capture is missing")
-                remember_grouped_action(db, scope, item.grouped_id, receipt.document_id, item)
+                remember_grouped_action(db, scope, item.grouped_id, receipt.document_id, replace(item, position=order))
         if duplicate:
             repeats += 1
         else:
             accepted += 1
     if batch.verified is not None:
         coverage = coverage.reconcile(batch.verified)
+    if batch.track_transport:
+        transport = cursor.transport_through
+        if transport is not None and coverage.through < transport:
+            coverage = coverage.reconcile(VerifiedRange(coverage.through, transport))
+        cursor.transport_through = coverage.through
     if unsettled:
         coverage = coverage.before(min(member["first"] for marker in unsettled.values() for member in marker.values()))
     if batch.verified is not None:

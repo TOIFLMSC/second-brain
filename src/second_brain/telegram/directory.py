@@ -1,9 +1,11 @@
 """Trusted metadata and range evidence supplied by the Telegram adapter."""
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
+from uuid import UUID
 
-from second_brain.telegram.normalize import Peer, Role, SourceRule
+from second_brain.policy import AccessMode
+from second_brain.telegram.normalize import Peer, Role, SourceRule, Update
 from second_brain.telegram.reader import ReadBatch
 
 
@@ -21,14 +23,18 @@ class ResolvedSource:
     owner_id: int | None = None
     topics: tuple[Choice, ...] = ()
     authors: tuple[Choice, ...] = ()
+    start_after: int | None = None
 
 
 class DirectoryError(Exception):
     def __init__(
-        self, reason: Literal["not_public", "session_expired", "rate_limited", "unavailable"]
+        self, reason: Literal[
+            "not_public", "session_expired", "rate_limited", "unavailable", "scope_unavailable", "address_reassigned",
+        ], *, deletions: tuple[Update, ...] = (),
     ) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.deletions = deletions
 
 
 class SourceDirectory(Protocol):
@@ -36,6 +42,16 @@ class SourceDirectory(Protocol):
         """Resolve public metadata without joining, downloading, or reading posts."""
 
     def reconcile(
-        self, rule: SourceRule, peer: Peer, generation: int, after: int | None,
+        self, rule: SourceRule, peer: Peer, generation: int, after: int | None, *,
+        mode: AccessMode = AccessMode.REFERENCE,
     ) -> ReadBatch:
         """Return updates and a verified range, with a starting position for a new scope."""
+
+
+@runtime_checkable
+class RegisteredDirectory(Protocol):
+    def resolve(self, username: str) -> ResolvedSource:
+        """Resolve public metadata in the dedicated reader process."""
+
+    def reconcile_registered(self, workspace_id: UUID, source_id: UUID, generation: int) -> dict:
+        """Load the authorized scope in the dedicated reader and reconcile it there."""

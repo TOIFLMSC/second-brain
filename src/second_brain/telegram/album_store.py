@@ -82,7 +82,11 @@ def capture_album(
     """Return true for a new album edition. Apply part updates under the caller's source lock."""
     previous = stored_parts(db, scope, peer, grouped_id, mode)
     album = Album(peer.id, grouped_id, parts=previous)
-    for part in sorted(observations, key=lambda member: member.position):
+    editions = [replace(
+        member, position=member.revision_order if member.revision_order is not None else member.position,
+        first_possible_position=None, revision_order=None,
+    ) for member in observations]
+    for part in sorted(editions, key=lambda member: member.position):
         album = album.apply(part)
 
     external_key = f"telegram:album:{grouped_id}"
