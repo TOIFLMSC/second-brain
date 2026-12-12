@@ -1,0 +1,95 @@
+import argparse
+import os
+from pathlib import Path
+
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import Session
+
+from second_brain.backup import backup_url, create_key, read_key, restore_backup, write_backup
+from second_brain.db import Owner, OwnerSession
+from second_brain.revocation_journal import Journal, JournalUnavailable
+from second_brain.revocation_models import RevocationReceipt
+from second_brain.revoke import apply_tombstone, trusted_snapshot
+from second_brain.settings import configured_journal
+
+
+def replay(
+    db: Session, journal: Journal, *, minimum_epoch: int, reset_sessions: bool = True
+) -> int:
+    """Apply receipts in an isolated database before any runtime consumer can read it."""
+    workspace_id = db.scalar(select(Owner.workspace_id))
+    if workspace_id != journal.workspace_id:
+        raise JournalUnavailable("Restored workspace does not match the revocation journal")
+    snapshot = trusted_snapshot(db, journal, minimum_epoch=minimum_epoch)
+    applied = set(
+        db.scalars(
+            select(RevocationReceipt.source_id).where(
+                RevocationReceipt.workspace_id == workspace_id
+            )
+        )
+    )
+    for entry in sorted(snapshot.entries, key=lambda value: value.source_id):
+        if entry.source_id not in applied:
+            apply_tombstone(db, journal, entry)
+    if reset_sessions:
+        db.execute(delete(OwnerSession).where(OwnerSession.workspace_id == workspace_id))
+    if trusted_snapshot(db, journal, minimum_epoch=snapshot.epoch).epoch != snapshot.epoch:
+        raise JournalUnavailable("Revocation journal advanced during restore")
+    return snapshot.epoch
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Maintain local Second Brain recovery artifacts")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("create-key").add_argument("path", type=Path)
+    commands.add_parser("init-journal").add_argument("path", type=Path)
+    for action in ("backup", "restore"):
+        command = commands.add_parser(action)
+        command.add_argument("path", type=Path)
+        command.add_argument("--key-file", required=True, type=Path)
+        command.add_argument("--pg-bin", type=Path)
+        if action == "restore":
+            command.add_argument("--minimum-epoch", type=int, required=True)
+    args = parser.parse_args()
+    if args.action == "create-key":
+        create_key(args.path)
+    elif args.action == "init-journal":
+        url = backup_url(os.environ["SECOND_BRAIN_MIGRATION_DATABASE_URL"])
+        engine = create_engine(url, hide_parameters=True)
+        try:
+            with engine.connect() as conn:
+                workspace_id = conn.scalar(select(Owner.workspace_id))
+                if workspace_id is None:
+                    raise JournalUnavailable("Configure the local owner before initializing")
+            journal = Journal.initialize(args.path, workspace_id)
+            print(f"Journal ID: {journal.journal_id}")
+        finally:
+            engine.dispose()
+    else:
+        config = configured_journal()
+        if config is None:
+            raise JournalUnavailable("Revocation journal is not configured")
+        key = read_key(args.key_file)
+        if args.action == "backup":
+            manifest = write_backup(
+                os.environ["SECOND_BRAIN_MIGRATION_DATABASE_URL"],
+                args.path,
+                key,
+                config,
+                bin_dir=args.pg_bin,
+            )
+            print(f"Encrypted backup written at epoch {manifest.epoch}.")
+        else:
+            epoch = restore_backup(
+                os.environ["SECOND_BRAIN_RESTORE_DATABASE_URL"],
+                args.path,
+                key,
+                config,
+                minimum_epoch=args.minimum_epoch,
+                bin_dir=args.pg_bin,
+            )
+            print(f"Isolated restore complete at epoch {epoch}. Runtime access remains disabled.")
+
+
+if __name__ == "__main__":
+    main()

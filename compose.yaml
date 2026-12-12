@@ -1,0 +1,19 @@
+services:
+  db:
+    image: postgres:17.12-bookworm
+    environment:
+      POSTGRES_DB: second_brain_dev
+      POSTGRES_USER: sb_local
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a local PostgreSQL password}
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sb_local", "-d", "second_brain_dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - second_brain_db:/var/lib/postgresql/data
+
+volumes:
+  second_brain_db:

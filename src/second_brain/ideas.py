@@ -1,0 +1,266 @@
+from datetime import UTC, datetime
+from typing import Annotated, cast
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
+from sqlalchemy import Select, select
+from sqlalchemy.orm import Session
+
+from second_brain.auth import MutationIdentity, OwnerIdentity
+from second_brain.capture_models import Capture, Revision
+from second_brain.db import Db, Project, ProjectSnapshot
+from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
+from second_brain.projects import lock_project, require_active_project
+from second_brain.revocation_journal import JournalConfig
+from second_brain.revoke import can_publish, checked_journal
+from second_brain.settings import Settings
+from second_brain.source_access import lock_source
+
+router = APIRouter()
+Description = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000, pattern=r"^[^\x00]+$")
+]
+Title = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160, pattern=r"^[^\x00]+$")
+]
+
+
+class IdeaView(BaseModel):
+    idea_id: UUID
+    proposal_id: UUID
+    version: int
+    current_version: int
+    decision_id: UUID | None
+    project_id: UUID
+    project_revision: int
+    project_name: str
+    project_question: str
+    project_goal: str | None
+    project_archived: bool
+    project_constraints: list[str]
+    source_id: UUID
+    revision_id: UUID
+    title: str
+    summary: str
+    next_step: str
+    missing_evidence: str | None
+    published_at: datetime
+    evidence_occurred_at: datetime
+    evidence_observed_at: datetime
+    synthetic: bool
+
+
+class SyntheticProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    capture_id: UUID
+    project_id: UUID
+    idea_id: UUID | None = None
+    title: Title
+    summary: Description
+    next_step: Description
+    missing_evidence: Description | None = None
+
+
+def settings_for(request: Request) -> Settings:
+    return cast(Settings, request.app.state.settings)
+
+
+def allow_synthetic_proposals(request: Request) -> None:
+    if not settings_for(request).synthetic_proposals:
+        raise HTTPException(404, "Not found")
+
+
+def idea_proposals(idea: Idea) -> Select[tuple[Proposal]]:
+    return (
+        select(Proposal)
+        .where(Proposal.workspace_id == idea.workspace_id, Proposal.idea_id == idea.id)
+        .order_by(Proposal.version.desc())
+    )
+
+
+def readable_content(
+    db: Session, config: JournalConfig | None, idea: Idea, version: int
+) -> ProposalContent | None:
+    lock_source(db, idea.workspace_id, idea.source_id)
+    key = (idea.workspace_id, idea.id, version)
+    metadata = db.execute(
+        select(ProposalContent.policy_ref, ProposalContent.revision_id).where(
+            ProposalContent.workspace_id == idea.workspace_id,
+            ProposalContent.idea_id == idea.id,
+            ProposalContent.version == version,
+            ProposalContent.source_id == idea.source_id,
+        )
+    ).one_or_none()
+    if metadata is None:
+        checked_journal(db, config, idea.workspace_id)
+        return None
+    reference = EvidenceRef(
+        CaptureScope(idea.workspace_id, idea.source_id, metadata.policy_ref),
+        metadata.revision_id,
+    )
+    if not can_publish(db, config, [reference], AccessMode.ANALYZE):
+        return None
+    return db.get(ProposalContent, key)
+
+
+def idea_view(
+    db: Session, idea: Idea, proposal: Proposal, current_version: int, content: ProposalContent
+) -> IdeaView:
+    snapshot = db.get(ProjectSnapshot, (idea.workspace_id, idea.project_id, idea.project_revision))
+    project = db.get(Project, (idea.workspace_id, idea.project_id))
+    if snapshot is None or project is None:
+        raise RuntimeError("Confirmed project snapshot is missing")
+    evidence = db.execute(
+        select(Revision.occurred_at, Revision.observed_at).where(
+            Revision.workspace_id == idea.workspace_id,
+            Revision.source_id == content.source_id,
+            Revision.id == content.revision_id,
+        )
+    ).one()
+    decision = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
+    return IdeaView(
+        idea_id=idea.id,
+        proposal_id=proposal.id,
+        version=proposal.version,
+        current_version=current_version,
+        decision_id=decision.id if decision is not None else None,
+        project_id=idea.project_id,
+        project_revision=idea.project_revision,
+        project_name=snapshot.name,
+        project_question=snapshot.question,
+        project_goal=snapshot.goal,
+        project_archived=project.archived_at is not None,
+        project_constraints=snapshot.constraints,
+        source_id=content.source_id,
+        revision_id=content.revision_id,
+        title=content.title,
+        summary=content.summary,
+        next_step=content.next_step,
+        missing_evidence=content.missing_evidence,
+        published_at=proposal.published_at.astimezone(UTC),
+        evidence_occurred_at=evidence.occurred_at.astimezone(UTC),
+        evidence_observed_at=evidence.observed_at.astimezone(UTC),
+        synthetic=True,
+    )
+
+
+@router.get("/ideas/{idea_id}")
+def get_idea(
+    idea_id: UUID,
+    db: Db,
+    identity: OwnerIdentity,
+    request: Request,
+    response: Response,
+    as_of: AwareDatetime | None = None,
+    version: Annotated[int | None, Query(gt=0, le=2**31 - 1)] = None,
+) -> IdeaView:
+    if version is not None and as_of is not None:
+        raise HTTPException(422, "Select a version or an observation time")
+    idea = db.get(Idea, (identity.workspace_id, idea_id))
+    if idea is None:
+        raise HTTPException(404, "Idea unavailable")
+    lock_source(db, idea.workspace_id, idea.source_id)
+    latest = db.scalar(idea_proposals(idea).limit(1))
+    historical = latest
+    if version is not None:
+        historical = db.get(Proposal, (idea.workspace_id, idea.id, version))
+    if as_of is not None:
+        historical = db.scalar(idea_proposals(idea).where(Proposal.published_at <= as_of).limit(1))
+    if not latest or not historical:
+        raise HTTPException(404, "Idea unavailable")
+    content = readable_content(db, settings_for(request).revocations, idea, historical.version)
+    if content is None:
+        raise HTTPException(404, "Idea unavailable")
+    response.headers["Cache-Control"] = "no-store"
+    return idea_view(db, idea, historical, latest.version, content)
+
+
+@router.post(
+    "/testing/proposals",
+    status_code=201,
+    dependencies=[Depends(allow_synthetic_proposals)],
+    include_in_schema=False,
+)
+def publish_synthetic_proposal(
+    body: SyntheticProposal, db: Db, identity: MutationIdentity, request: Request, response: Response
+) -> IdeaView:
+    workspace_id = identity.workspace_id
+    config = settings_for(request).revocations
+    capture_statement = select(Capture).where(
+        Capture.workspace_id == workspace_id, Capture.id == body.capture_id
+    )
+    source_id = db.scalar(capture_statement.with_only_columns(Capture.source_id))
+    if source_id is None:
+        raise HTTPException(404, "Capture unavailable")
+    lock_source(db, workspace_id, source_id)
+    project = lock_project(db, workspace_id, body.project_id)
+    require_active_project(project)
+    if project.confirmed_revision is None:
+        raise HTTPException(409, "Confirm the project first")
+
+    capture = db.scalar(capture_statement)
+    if capture is None or not can_publish(
+        db,
+        config,
+        [EvidenceRef(CaptureScope(workspace_id, source_id, capture.policy_ref), capture.revision_id)],
+        AccessMode.ANALYZE,
+    ):
+        raise HTTPException(404, "Capture unavailable")
+
+    if body.idea_id is None:
+        idea = Idea(
+            workspace_id=workspace_id,
+            id=uuid4(),
+            project_id=project.id,
+            project_revision=project.confirmed_revision,
+            source_id=source_id,
+            document_id=capture.document_id,
+        )
+        db.add(idea)
+        db.flush()
+        version = 1
+    else:
+        existing = db.get(Idea, (workspace_id, body.idea_id))
+        if existing is None or (
+            existing.project_id,
+            existing.project_revision,
+            existing.source_id,
+            existing.document_id,
+        ) != (project.id, project.confirmed_revision, source_id, capture.document_id):
+            raise HTTPException(404, "Idea unavailable")
+        idea = existing
+        previous = db.scalar(idea_proposals(idea).limit(1))
+        if previous is None or capture.source_order <= previous.source_order:
+            raise HTTPException(409, "The captured edition does not replace the current one")
+        version = previous.version + 1
+
+    proposal = Proposal(
+        workspace_id=workspace_id,
+        idea_id=idea.id,
+        version=version,
+        id=uuid4(),
+        source_order=capture.source_order,
+        published_at=datetime.now(UTC),
+    )
+    db.add(proposal)
+    db.flush()
+    content = ProposalContent(
+        workspace_id=workspace_id,
+        idea_id=idea.id,
+        version=version,
+        source_id=source_id,
+        revision_id=capture.revision_id,
+        policy_ref=capture.policy_ref,
+        title=body.title,
+        summary=body.summary,
+        next_step=body.next_step,
+        missing_evidence=body.missing_evidence,
+    )
+    db.add(content)
+    view = idea_view(db, idea, proposal, version, content)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return view

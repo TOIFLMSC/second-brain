@@ -1,0 +1,62 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from second_brain import auth, captures, decisions, ideas, inbox, projects, revoke
+from second_brain.db import Db, Owner
+from second_brain.revocation_journal import JournalUnavailable
+from second_brain.settings import Settings
+
+
+def create_app(settings: Settings) -> FastAPI:
+    engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(
+        title="Second Brain", lifespan=lifespan, docs_url=None, redoc_url=None
+    )
+    app.state.settings = settings
+    app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
+    app.include_router(auth.router)
+    app.include_router(projects.router)
+    app.include_router(captures.router)
+    app.include_router(revoke.router)
+    app.include_router(ideas.router)
+    app.include_router(decisions.router)
+    app.include_router(inbox.router)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": "Invalid request"})
+
+    @app.exception_handler(JournalUnavailable)
+    async def revocation_unavailable(_: Request, __: JournalUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Revocation journal unavailable"})
+
+    @app.get("/healthz")
+    def health(db: Db) -> JSONResponse:
+        try:
+            db.execute(select(Owner.id).limit(1))
+        except SQLAlchemyError:
+            return JSONResponse(status_code=503, content={"status": "unavailable"})
+        return JSONResponse(content={"status": "ok"})
+
+    return app
+
+
+def create_default_app() -> FastAPI:
+    return create_app(Settings.from_env())
