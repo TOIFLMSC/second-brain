@@ -193,7 +193,8 @@ def recheck_lease(
             return (checked is not None and checked[1] == binding_generation
                     and citation_key(checked[0]) == initial_citation)
 
-    observed = runtime.fetcher.collect_urls((lease.requested_url,), still_allowed)
+    observed = runtime.fetcher.collect_urls((lease.requested_url,), still_allowed,
+                                           source_id=lease.evidence.scope.source_id)
     with factory.begin() as db:
         checked = allowed_citation(db, config, lease)
         if checked is None or checked[1] != binding_generation:

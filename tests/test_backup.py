@@ -24,7 +24,9 @@ from test_analysis_fetch import fixture_text
 from test_capture import send
 from test_linked_pdf import fixture_pdf, pdf_fetcher, pdf_response
 from test_linked_recheck import runtime_context
+from test_ocr import screenshot
 from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
+from test_pdf_ocr import FixturePdfOcr, ScannedProvider, make_scan_reader, raster_pdf
 from test_reader import FEED, apply, event, register
 from test_telegram_pdfs import FixturePdfTransport, PageProvider, make_pdf_reader, pdf_wire
 
@@ -100,7 +102,8 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "native_pdf", "ocr"])
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "native_pdf",
+                                 "native_scan", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
@@ -174,21 +177,28 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                     assert conn.scalar(text("SELECT pdf_pages IS NOT NULL FROM linked_observations")) == is_pdf
                     assert conn.scalar(text("SELECT count(*) FROM linked_rechecks")) == 1
                 source_id = context[3]["source_id"]
-            elif kind == "native_pdf":
+            elif kind in ("native_pdf", "native_scan"):
                 seed_projects(context)
                 publication = register(context, FEED)
-                data = fixture_pdf(BODY)
+                scanned = kind == "native_scan"
+                data = raster_pdf(screenshot()) if scanned else fixture_pdf(BODY)
                 update = event(message=101, text=None, pdf_document_id=7001, pdf_size=len(data))
                 assert apply(context, publication, FEED, (update,), VerifiedRange(10, 12)).accepted == 1
                 transport = FixturePdfTransport({101: pdf_wire(update, len(data))}, data)
-                assert asyncio.run(make_pdf_reader(context, publication, transport.client).work_once())
+                reader = (make_scan_reader(context, publication, transport.client, FixturePdfOcr()) if scanned
+                          else make_pdf_reader(context, publication, transport.client))
+                assert asyncio.run(reader.work_once())
                 approved = frozenset({publication[1]})
                 assert step(context)
-                assert step(context, AnalysisRuntime(PageProvider(), 500, approved, native_pdf_sources=approved))
+                provider = ScannedProvider() if scanned else PageProvider()
+                assert step(context, AnalysisRuntime(
+                    provider, 500, approved, native_pdf_sources=approved, pdf_ocr_sources=approved if scanned else frozenset(),
+                ))
                 with source_engine.connect() as conn:
                     assert conn.scalar(text("SELECT count(*) FROM telegram_capture_pdfs")) == 1
                     assert conn.scalar(text("SELECT count(*) FROM telegram_pdf_snapshots")) == 1
                     assert conn.scalar(text("SELECT telegram_message_id FROM proposal_documents")) == 101
+                    assert conn.scalar(text("SELECT pdf_ocr_pages IS NOT NULL FROM proposal_documents")) == scanned
                 source_id = publication[1]
             elif kind == "ocr":
                 client, headers, _, envelope = context

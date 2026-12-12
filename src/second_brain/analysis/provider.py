@@ -64,6 +64,7 @@ class AnalysisRuntime:
     fetcher: DocumentFetcher | None = None
     ocr_sources: frozenset[UUID] = frozenset()
     native_pdf_sources: frozenset[UUID] = frozenset()
+    pdf_ocr_sources: frozenset[UUID] = frozenset()
 
     def __post_init__(self) -> None:
         if self.provider.name == "openai" and (
@@ -74,6 +75,8 @@ class AnalysisRuntime:
             raise ValueError("Hosted OCR sources must also be enabled for hosted analysis")
         if self.hosted_sources is not None and not self.native_pdf_sources <= self.hosted_sources:
             raise ValueError("Hosted native PDF sources must also be enabled for hosted analysis")
+        if self.hosted_sources is not None and not self.pdf_ocr_sources <= self.hosted_sources:
+            raise ValueError("Hosted PDF OCR sources must also be enabled for hosted analysis")
 
     @classmethod
     def from_env(cls) -> "AnalysisRuntime | None":
@@ -93,7 +96,11 @@ class AnalysisRuntime:
         ocr_sources = frozenset(UUID(value.strip()) for value in raw_ocr.split(",") if value.strip())
         raw_pdf = os.environ.get("SECOND_BRAIN_HOSTED_TELEGRAM_PDF_SOURCES", "")
         pdf_sources = frozenset(UUID(value.strip()) for value in raw_pdf.split(",") if value.strip())
-        return cls(OpenAIProvider(key, model), limit, sources, DocumentFetcher.from_env(), ocr_sources, pdf_sources)
+        pdf_ocr_sources = frozenset(UUID(value.strip()) for value in os.environ.get(
+            "SECOND_BRAIN_HOSTED_PDF_OCR_SOURCES", "",
+        ).split(",") if value.strip())
+        return cls(OpenAIProvider(key, model), limit, sources, DocumentFetcher.from_env(), ocr_sources,
+                   pdf_sources, pdf_ocr_sources)
 
 
 class OpenAIProvider:

@@ -164,6 +164,7 @@ class TelegramPdfSnapshot(Base):
     origin: Mapped[str] = mapped_column(String(2048))
     text: Mapped[str] = mapped_column(Text)
     pdf_pages: Mapped[list[dict[str, int]]] = mapped_column(JSONB)
+    pdf_ocr_pages: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB(none_as_null=True))
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

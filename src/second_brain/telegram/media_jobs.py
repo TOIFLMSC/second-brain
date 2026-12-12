@@ -30,12 +30,14 @@ class MediaScope:
 def claim_media(
     db: Session, config: JournalConfig | None, *,
     photo_sources: frozenset[UUID] | None = None, pdf_sources: frozenset[UUID] | None = None,
+    pdf_scan_sources: frozenset[UUID] = frozenset(),
 ) -> Lease | None:
     owner = db.scalar(select(Owner.workspace_id))
     if owner is None:
         return None
     _, snapshot = checked_journal(db, config, owner)
-    return claim(db, now=datetime.now(UTC), snapshot=snapshot, photo_sources=photo_sources, pdf_sources=pdf_sources)
+    return claim(db, now=datetime.now(UTC), snapshot=snapshot, photo_sources=photo_sources, pdf_sources=pdf_sources,
+                 pdf_scan_sources=pdf_scan_sources)
 
 
 def media_scope(

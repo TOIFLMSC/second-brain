@@ -22,6 +22,7 @@ from second_brain.analysis.fetch import MAX_DOCUMENTS, FetchedDocument, PdfPageS
 from second_brain.analysis.linked import linked_observations, links_to_reanalyze
 from second_brain.analysis.ocr_evidence import screenshot_fragments
 from second_brain.analysis.pdf import PDF_TYPE
+from second_brain.analysis.pdf_ocr import PdfOcrPage
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
 from second_brain.analysis.revisit import revisit_decision
 from second_brain.capture_models import Capture, Revision, Source
@@ -214,6 +215,7 @@ def store_grounded(
                 text=snapshot.text, digest=snapshot.digest,
                 observation=observations.get(snapshot.requested_url, 0),
                 pdf_pages=snapshot.stored_pdf_pages(),
+                pdf_ocr_pages=snapshot.stored_pdf_ocr(),
                 telegram_message_id=snapshot.telegram_message_id,
             ))
         if document_ordinals:
@@ -244,6 +246,7 @@ def analyze_lease(
     saved_documents: dict[str, FetchedDocument] = {}
     pending: set[str] = set()
     automatic = False
+    allow_pdf_ocr = lease.source_id in runtime.pdf_ocr_sources
     native_generation: int | None = None
     native_documents: tuple[FetchedDocument, ...] = ()
     with factory.begin() as db:
@@ -262,6 +265,9 @@ def analyze_lease(
             if snapshot is None or lease.source_id not in runtime.native_pdf_sources:
                 complete(db, lease)
                 return
+            if snapshot.pdf_ocr_pages and not allow_pdf_ocr:
+                postpone_pdf_ocr_scope(db, lease)
+                return
             media = media_scope(db, config, lease, runtime.native_pdf_sources)
             if media is None:
                 postpone_native_scope(db, lease)
@@ -270,6 +276,7 @@ def analyze_lease(
             native_documents = (FetchedDocument(
                 snapshot.origin, snapshot.origin, PDF_TYPE, snapshot.fetched_at, snapshot.text,
                 tuple(PdfPageSpan.model_validate(page) for page in snapshot.pdf_pages), snapshot.message_id,
+                pdf_ocr_pages=tuple(PdfOcrPage.model_validate(page) for page in snapshot.pdf_ocr_pages or ()),
             ),)
         fragments = source_fragments(revision.body)
         ocr: tuple[Fragment, ...] = ()
@@ -296,6 +303,7 @@ def analyze_lease(
             saved_documents = {row.requested_url: FetchedDocument(
                 row.requested_url, row.final_url, row.media_type, row.fetched_at, row.text,
                 tuple(PdfPageSpan.model_validate(page) for page in row.pdf_pages or ()),
+                pdf_ocr_pages=tuple(PdfOcrPage.model_validate(page) for page in row.pdf_ocr_pages or ()),
             ) for row in latest
                 if canonical_url(row.requested_url, hosts) == row.requested_url
                 and canonical_url(row.final_url, hosts) == row.final_url
@@ -310,6 +318,10 @@ def analyze_lease(
                 settle(db, lease, state="ready", reason="linked_hosts_unavailable",
                        delay=timedelta(minutes=1), refund_attempt=True)
                 return
+            saved_documents = {url: item for url, item in saved_documents.items() if allow_pdf_ocr or not item.pdf_ocr_pages}
+            if not saved_documents:
+                postpone_pdf_ocr_scope(db, lease)
+                return
             manual = {url: item for url, item in saved_documents.items() if not rows[url].background}
             automatic = not manual
             if manual:
@@ -323,10 +335,13 @@ def analyze_lease(
             ) >= runtime.provider.estimate(inline)
 
     request = inline
+    linked_batch: set[str] = set()
     if native_documents:
-        request = inline.with_documents(native_documents)
+        request = inline.with_documents(native_documents, allow_pdf_ocr=allow_pdf_ocr)
     if linked_update:
-        request = inline.with_documents(tuple(saved_documents.values())[:MAX_DOCUMENTS])
+        selected = tuple(saved_documents.values())[:MAX_DOCUMENTS]
+        linked_batch = {document.requested_url for document in selected}
+        request = inline.with_documents(selected, allow_pdf_ocr=allow_pdf_ocr)
     if fetch_documents and runtime.fetcher is not None:
         def capture_still_readable() -> bool:
             with factory.begin() as db:
@@ -338,9 +353,11 @@ def analyze_lease(
         urls = runtime.fetcher.note_urls(body)
         fetched = runtime.fetcher.collect_urls(
             (url for url in urls if url not in observations), capture_still_readable,
+            source_id=lease.source_id,
         )
         snapshots = saved_documents | {item.requested_url: item for item in fetched}
-        request = request.with_documents(tuple(snapshots[url] for url in urls if url in snapshots))
+        request = request.with_documents(tuple(snapshots[url] for url in urls if url in snapshots),
+                                         allow_pdf_ocr=allow_pdf_ocr)
 
     with factory.begin() as db:
         if not can_analyze(db, config, evidence):
@@ -355,8 +372,16 @@ def analyze_lease(
         if revision is None or not eligible_revision(db, revision):
             complete(db, lease)
             return
-        if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
+        if (request.documents or linked_update) and not native_pdf and not documents_still_current(
+            db, evidence, observations,
+        ):
             postpone_linked_change(db, lease)
+            return
+        if (native_pdf or linked_update) and not request.documents:
+            if linked_update:
+                settle_linked_batch(db, lease, evidence, pending, linked_batch)
+            else:
+                complete(db, lease)
             return
         if runtime.daily_token_limit is not None:
             now = datetime.now(UTC)
@@ -430,17 +455,18 @@ def analyze_lease(
         if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
             postpone_linked_change(db, lease)
             return
-        reviewed = {item.snapshot.requested_url for item in request.documents} if linked_update else set()
-        if pending - reviewed:
-            settled = settle(db, lease, state="ready", refund_attempt=True)
-        else:
-            settled = complete(db, lease)
+        settled = settle_linked_batch(db, lease, evidence, pending, linked_batch) if linked_update else complete(db, lease)
         if settled:
             store_grounded(db, revision, drafts, runtime, result, request, lease, config, observations)
-            if reviewed:
-                for url, row in linked_observations(db, evidence).items():
-                    if url in reviewed:
-                        row.reviewed_generation = row.generation
+
+
+def settle_linked_batch(db: Session, lease: Lease, evidence: EvidenceRef, pending: set[str], reviewed: set[str]) -> bool:
+    settled = settle(db, lease, state="ready", refund_attempt=True) if pending - reviewed else complete(db, lease)
+    if settled:
+        for url, row in linked_observations(db, evidence).items():
+            if url in reviewed:
+                row.reviewed_generation = row.generation
+    return settled
 
 
 def documents_still_current(db: Session, evidence: EvidenceRef, observations: dict[str, int]) -> bool:
@@ -462,3 +488,7 @@ def native_scope_current(
 
 def postpone_native_scope(db: Session, lease: Lease) -> None:
     settle(db, lease, state="ready", reason="pdf_scope_changed", delay=timedelta(seconds=5), refund_attempt=True)
+
+
+def postpone_pdf_ocr_scope(db: Session, lease: Lease) -> None:
+    settle(db, lease, state="ready", reason="pdf_ocr_scope_unavailable", delay=timedelta(minutes=1), refund_attempt=True)

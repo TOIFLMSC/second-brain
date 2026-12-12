@@ -1,13 +1,10 @@
 """Read a PDF text layer in a bounded child process."""
 
-import asyncio
 import json
-import os
-import subprocess
 import sys
-from contextlib import suppress
 from io import BytesIO
 
+from second_brain.analysis.local_process import bounded_stdout, local_environment
 from second_brain.analysis.pdf_limits import limit_memory
 
 PDF_TYPE = "application/pdf"
@@ -23,23 +20,11 @@ async def extract_pdf_pages(data: bytes | bytearray) -> list[str] | None:
         return None
     # The parser needs its installed packages and the platform loader.
     # Provider, source and database configuration stay in the parent.
-    environment = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-m", "second_brain.analysis.pdf",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    output = await bounded_stdout(
+        sys.executable, "-I", "-m", "second_brain.analysis.pdf", data=bytes(data),
+        env=local_environment(), seconds=PDF_PARSE_SECONDS, output_limit=MAX_PDF_RESULT_BYTES,
     )
-    try:
-        async with asyncio.timeout(PDF_PARSE_SECONDS):
-            output, _ = await process.communicate(bytes(data))
-    except TimeoutError:
-        return None
-    finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
-    if process.returncode != 0 or not output or len(output) > MAX_PDF_RESULT_BYTES:
+    if not output:
         return None
     try:
         pages = json.loads(output)

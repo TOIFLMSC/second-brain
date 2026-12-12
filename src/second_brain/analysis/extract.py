@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from second_brain.analysis.fetch import FetchedDocument
+from second_brain.analysis.ocr import MIN_CONFIDENCE
 from second_brain.analysis.redaction import LINKS, redacted
 
 SCHEMA_VERSION = "text-grounding-v1"
@@ -63,14 +64,30 @@ class AnalysisInput:
     documents: tuple[DocumentInput, ...] = ()
     ocr_fragments: tuple[Fragment, ...] = ()
 
-    def with_documents(self, snapshots: tuple[FetchedDocument, ...]) -> "AnalysisInput":
+    def with_documents(
+        self, snapshots: tuple[FetchedDocument, ...], *, allow_pdf_ocr: bool = False,
+    ) -> "AnalysisInput":
         number = len(self.fragments) + len(self.ocr_fragments) + 1
         documents = []
         for snapshot in snapshots:
             fragments: list[Fragment] = []
             if snapshot.pdf_pages:
                 masked = redacted(snapshot.text)
+                scanned = {page.page: page for page in snapshot.pdf_ocr_pages}
                 for page in snapshot.pdf_pages:
+                    ocr_page = scanned.get(page.page)
+                    if ocr_page is not None:
+                        if allow_pdf_ocr:
+                            for line in ocr_page.lines:
+                                if line.state == "recognized" and line.confidence is not None and (
+                                    line.confidence >= MIN_CONFIDENCE
+                                ):
+                                    fragments.append(Fragment(
+                                        number, line.start, snapshot.text[line.start:line.end],
+                                        masked_text=masked[line.start:line.end],
+                                    ))
+                                    number += 1
+                        continue
                     section = source_fragments(
                         snapshot.text[page.start:page.end], first_number=number, first_offset=page.start,
                     )
@@ -81,7 +98,8 @@ class AnalysisInput:
             else:
                 fragments.extend(source_fragments(snapshot.text, first_number=number))
                 number += len(fragments)
-            documents.append(DocumentInput(snapshot, tuple(fragments)))
+            if fragments:
+                documents.append(DocumentInput(snapshot, tuple(fragments)))
         return AnalysisInput(self.origin, self.fragments, self.projects, tuple(documents), self.ocr_fragments)
 
     def source_text(self) -> str:

@@ -12,6 +12,7 @@ The worker's ordinary local preparation remains available with no provider confi
 | `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` | Comma-separated Second Brain source UUIDs approved for hosted processing |
 | `SECOND_BRAIN_HOSTED_OCR_SOURCES` | Optional subset of hosted source UUIDs approved for sending recognized screenshot text |
 | `SECOND_BRAIN_HOSTED_TELEGRAM_PDF_SOURCES` | Optional subset of hosted source UUIDs approved for sending extracted native Telegram PDF text |
+| `SECOND_BRAIN_HOSTED_PDF_OCR_SOURCES` | Optional subset of hosted source UUIDs approved for sending recognized PDF scan text |
 | `SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT` | Positive daily token allocation per workspace in UTC |
 | `SECOND_BRAIN_DOCUMENT_HOSTS` | Optional comma-separated exact hostnames of sites approved for anonymous retrieval and hosted analysis |
 
@@ -33,7 +34,7 @@ During initial analysis, the worker saves the extracted text only when a publish
 
 Set `SECOND_BRAIN_LINKED_PDF=1` in the analysis worker to allow text extraction from `application/pdf` responses on the configured public hosts. Apply the current migrations and rerun `python tools/grant_db_runtime.py`. Enable the same flag in the API and scheduled worker if you use those processes to recheck PDFs.
 
-The fetcher accepts up to 4 MiB and 40 pages. The local pypdf process extracts the text layer under a 256 MiB memory limit and a three-second parse deadline within the fetch deadline. A snapshot holds up to 16,000 normalized characters. Encrypted files, files with no usable text layer and files that exceed a limit are unavailable for linked analysis. The initial fetch and rechecks use the same policy and URL checks. [pypdf text extraction](https://pypdf.readthedocs.io/en/6.21.4/user/extract-text.html)
+The fetcher accepts up to 4 MiB and 40 pages. The local pypdf process extracts the text layer under a 256 MiB memory limit and a three-second parse deadline. A snapshot holds up to 16,000 normalized characters. Encrypted files and files that exceed a limit are unavailable for linked analysis. Files with no usable text layer require the scanned-page option below. The initial fetch and rechecks use the same policy and URL checks. [pypdf text extraction](https://pypdf.readthedocs.io/en/6.21.4/user/extract-text.html)
 
 The document endpoint returns `pdf_pages` with one-based page numbers and offsets into the normalized snapshot. Quoted fragments stay within their page. Rechecks compare extracted text, page spans and the final address. The stored SHA-256 covers the normalized text. The model can receive masked text with its fragment numbers. PDF bytes, page geometry and annotations stay outside the request.
 
@@ -42,6 +43,16 @@ The document endpoint returns `pdf_pages` with one-based page numbers and offset
 Configure [local extraction in the Telegram reader](telegram.md#text-pdfs-attached-to-telegram-posts) first. Approve the same source UUID for hosted processing in `SECOND_BRAIN_HOSTED_TELEGRAM_PDF_SOURCES` and `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` in the analysis worker. Each job supplies the extracted text of one authorized PDF and the permitted caption. A proposal published by this job needs an exact PDF citation. Its historical document view includes the page spans and `telegram_message_id` for the post that held the file.
 
 The model request carries masked text with fragment numbers. The owner can open the original Telegram message from the document citation. Native attachments are updated by a new Telegram revision. HTTP rechecks apply only to linked documents.
+
+### Scanned PDF pages
+
+Set `SECOND_BRAIN_OCR_EXECUTABLE` to an absolute path to Tesseract 5 with English and Russian models. For linked PDFs, put the approved source IDs in `SECOND_BRAIN_LINKED_PDF_OCR_SOURCES` in each process that fetches them. Hosts and PDF extraction still require their existing settings. For native Telegram files, configure [the reader's own scan allowlist](telegram.md#text-pdfs-attached-to-telegram-posts).
+
+The local pipeline extracts the native text layer first. For up to four pages with an empty text layer, an isolated PDFium process renders each page to a greyscale image of at most 4 million pixels. The render and recognition commands have a joint 25-second budget. The eight-second network budget stays shared across the links in a capture. If OCR cannot finish inside these limits, the PDF is unavailable for that attempt. Scans are recognized in memory. [PDFium renderer](https://pypdfium2.readthedocs.io/en/stable/python_api.html) · [Tesseract TSV](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html#tsv-output)
+
+The owner document endpoint includes `pdf_ocr_pages` for pages with recognized lines. Each entry has the original page number, raster dimensions, engine version and line offsets, confidence and pixel boxes. Boxes are relative to the rendered page, measured from the top left. The saved text SHA-256 covers the normalized text and rechecks also compare OCR metadata. Previous citations keep their original snapshots.
+
+Approve scanned text for hosted processing through `SECOND_BRAIN_HOSTED_PDF_OCR_SOURCES` in addition to the existing hosted source allowlists. The worker masks the whole snapshot and passes only OCR lines at or above 75 confidence. The limit applies to saved snapshots as well. Page images, geometry and confidence stay local. The owner API can show lines whose confidence needs review.
 
 ### Recheck linked citations
 
@@ -84,4 +95,4 @@ The worker checks the latest refusal for the same source, document and project d
 
 Automatic reconsideration requires an exact quotation covering a standalone matching assertion observed after the refusal. Earlier editions of the document and earlier retained linked documents and screenshots are checked for the same assertion. A quotation inside a larger passage needs manual review because surrounding text can qualify or contradict it. When evidence falls short, the worker stores a reference edition with its citations and an existing insufficient-evidence status. If the newest history is unavailable under the current grant, the new edition stays a reference without exposing the old reason or using an earlier refusal. Previous decisions and their action keys retain their original meaning. The idea API exposes the revisit state, the authorized prior receipt when available and the one-based ordinal of a matching citation.
 
-OCR for scanned PDFs remains open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke tests.

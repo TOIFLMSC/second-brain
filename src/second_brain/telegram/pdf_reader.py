@@ -11,6 +11,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.fetch import DocumentBody, read_pdf
+from second_brain.analysis.ocr import TesseractEngine
+from second_brain.analysis.pdf_ocr import AsyncOcrEngine
 from second_brain.jobs import (
     TELEGRAM_PDF_PREFIX,
     Lease,
@@ -40,14 +42,21 @@ class PdfTarget:
 class TelegramPdfReader:
     def __init__(
         self, factory: sessionmaker[Session], settings: Settings, transport: MtprotoMedia,
+        ocr_engine: AsyncOcrEngine | None = None,
     ) -> None:
         self.factory = factory
         self.settings = settings
         self.transport = transport
+        self.ocr_engine = ocr_engine
+        if self.ocr_engine is None and settings.telegram_pdf_ocr_sources and settings.ocr_executable is not None:
+            self.ocr_engine = TesseractEngine(settings.ocr_executable)
 
     def claim(self) -> Lease | None:
         with self.factory.begin() as db:
-            return claim_media(db, self.settings.revocations, pdf_sources=self.settings.telegram_pdf_sources)
+            return claim_media(
+                db, self.settings.revocations, pdf_sources=self.settings.telegram_pdf_sources,
+                pdf_scan_sources=self.settings.telegram_pdf_ocr_sources,
+            )
 
     def target(self, db: Session, lease: Lease) -> PdfTarget | None:
         message_id = telegram_job_message(lease.stage, TELEGRAM_PDF_PREFIX)
@@ -73,6 +82,7 @@ class TelegramPdfReader:
                     message_id=target.pdf.message_id,
                     origin=f"https://t.me/{target.scope.peer.username.lower()}/{target.pdf.message_id}",
                     text=result.text, pdf_pages=[page.model_dump() for page in result.pdf_pages],
+                    pdf_ocr_pages=[page.model_dump(mode="json") for page in result.pdf_ocr_pages] or None,
                     fetched_at=fetched_at,
                 ))
                 enqueue_telegram_pdf(db, target.scope.ref, target.pdf.message_id, now=datetime.now(UTC), analysis=True)
@@ -120,12 +130,13 @@ class TelegramPdfReader:
             fetched_at = datetime.now(UTC)
             if not await allowed():
                 raise MediaUnavailable("pdf_grant_changed")
-            result = await read_pdf(data)
+            scanner = self.ocr_engine if lease.source_id in self.settings.telegram_pdf_ocr_sources else None
+            result = await read_pdf(data, scanner=scanner, allowed=allowed)
             del data
-            if result is None:
-                raise MediaUnavailable("pdf_text_unavailable")
             if not await allowed():
                 raise MediaUnavailable("pdf_grant_changed")
+            if result is None:
+                raise MediaUnavailable("pdf_scan_unavailable" if scanner is not None else "pdf_text_unavailable")
             await asyncio.wait_for(self.transport.current_pdf(target.scope.rule, target.scope.peer, target.pdf), 15)
             await asyncio.to_thread(self.save, lease, target, result, fetched_at)
         except MediaUnavailable as exc:

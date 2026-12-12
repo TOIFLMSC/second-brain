@@ -108,7 +108,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "proposal_documents": "SELECT, INSERT",
         "linked_observations": (
             "SELECT, INSERT, UPDATE (generation, reviewed_generation, background, final_url, media_type, fetched_at, "
-            "text, digest, pdf_pages)"
+            "text, digest, pdf_pages, pdf_ocr_pages)"
         ),
         "linked_rechecks": "SELECT, INSERT, UPDATE (next_due, lease_key, lease_until, last_checked_at, outcome)",
         "analysis_budget": "SELECT, INSERT, UPDATE (total, background)",

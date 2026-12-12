@@ -8,6 +8,7 @@ from sqlalchemy import ColumnElement, Select, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.fetch import FetchedDocument
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
@@ -92,17 +93,28 @@ def record_recheck(
             checks[document.ordinal] = "unavailable"
             continue
         latest = current.get(document.requested_url)
-        digest, pages = fresh.digest, fresh.stored_pdf_pages()
-        observed_edition = (digest, fresh.final_url, pages)
-        changed = observed_edition != (document.digest, document.final_url, document.pdf_pages)
+        same_citations = current_linked_citations().where(
+            observation_scope(scope.workspace_id, scope.source_id, evidence.revision_id, scope.policy_ref),
+            ProposalDocument.requested_url == document.requested_url,
+        )
+        if fresh.media_type == PDF_TYPE and not fresh.pdf_scan_checked and (
+            document.pdf_ocr_pages or (latest is not None and latest.pdf_ocr_pages) or db.scalar(
+                same_citations.with_only_columns(ProposalDocument.ordinal)
+                .where(ProposalDocument.pdf_ocr_pages.is_not(None)).limit(1),
+            ) is not None
+        ):
+            checks[document.ordinal] = "unavailable"
+            continue
+        digest, pages, ocr = fresh.digest, fresh.stored_pdf_pages(), fresh.stored_pdf_ocr()
+        observed_edition = (digest, fresh.final_url, pages, ocr)
+        changed = observed_edition != (document.digest, document.final_url, document.pdf_pages, document.pdf_ocr_pages)
         if latest is not None:
-            advance = observed_edition != (latest.digest, latest.final_url, latest.pdf_pages)
+            advance = observed_edition != (latest.digest, latest.final_url, latest.pdf_pages, latest.pdf_ocr_pages)
         else:
-            advance = changed or db.scalar(current_linked_citations().with_only_columns(ProposalDocument.ordinal).where(
-                observation_scope(scope.workspace_id, scope.source_id, evidence.revision_id, scope.policy_ref),
-                ProposalDocument.requested_url == document.requested_url,
+            advance = changed or db.scalar(same_citations.with_only_columns(ProposalDocument.ordinal).where(
                 or_(ProposalDocument.digest != digest, ProposalDocument.final_url != fresh.final_url,
-                    ProposalDocument.pdf_pages.is_distinct_from(pages)),
+                    ProposalDocument.pdf_pages.is_distinct_from(pages),
+                    ProposalDocument.pdf_ocr_pages.is_distinct_from(ocr)),
             ).limit(1)) is not None
         stale = latest is not None and latest.generation > document.observation
         checks[document.ordinal] = "changed" if changed or advance or stale else "unchanged"
@@ -123,6 +135,7 @@ def record_recheck(
             latest.text = fresh.text
             latest.digest = digest
             latest.pdf_pages = pages
+            latest.pdf_ocr_pages = ocr
     if advanced:
         enqueue_analysis_update(db, evidence, LINKED_ANALYSIS, now=datetime.now(UTC))
     return checks

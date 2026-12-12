@@ -49,11 +49,16 @@ class Settings:
     ocr_executable: Path | None = None
     telegram_photo_sources: frozenset[UUID] = frozenset()
     telegram_pdf_sources: frozenset[UUID] = frozenset()
+    telegram_pdf_ocr_sources: frozenset[UUID] = frozenset()
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
         if self.bootstrap_token is not None and not 32 <= len(self.bootstrap_token) <= 256:
             raise ValueError("The optional bootstrap token must have 32 to 256 characters")
+        if not self.telegram_pdf_ocr_sources <= self.telegram_pdf_sources:
+            raise ValueError("Native PDF OCR sources require local PDF access")
+        if self.telegram_pdf_ocr_sources and self.ocr_executable is None:
+            raise ValueError("Native PDF OCR requires the local OCR executable")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -64,6 +69,7 @@ class Settings:
         ocr_executable = os.environ.get("SECOND_BRAIN_OCR_EXECUTABLE") or None
         raw_photo_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PHOTO_SOURCES", "")
         raw_pdf_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PDF_SOURCES", "")
+        raw_pdf_ocr_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PDF_OCR_SOURCES", "")
         return cls(
             database_url,
             setup_key,
@@ -73,4 +79,5 @@ class Settings:
             Path(ocr_executable) if ocr_executable else None,
             frozenset(UUID(value.strip()) for value in raw_photo_sources.split(",") if value.strip()),
             frozenset(UUID(value.strip()) for value in raw_pdf_sources.split(",") if value.strip()),
+            frozenset(UUID(value.strip()) for value in raw_pdf_ocr_sources.split(",") if value.strip()),
         )

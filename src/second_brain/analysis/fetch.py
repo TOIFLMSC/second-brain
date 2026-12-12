@@ -10,13 +10,23 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 from ipaddress import IPv6Address, ip_address, ip_network
+from pathlib import Path
 from threading import BoundedSemaphore, Thread
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, ConfigDict
 
+from second_brain.analysis.ocr import TesseractEngine
 from second_brain.analysis.pdf import MAX_PDF_BYTES, PDF_TYPE, extract_pdf_pages
+from second_brain.analysis.pdf_ocr import (
+    SCAN_SECONDS,
+    AsyncOcrEngine,
+    PdfOcrLine,
+    PdfOcrPage,
+    scan_pdf_pages,
+)
 
 MAX_BYTES = 128 * 1024
 MAX_TEXT = 16_000
@@ -46,6 +56,8 @@ class DocumentBody:
     media_type: str
     text: str
     pdf_pages: tuple[PdfPageSpan, ...] = ()
+    pdf_ocr_pages: tuple[PdfOcrPage, ...] = ()
+    pdf_scan_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,8 @@ class FetchedDocument:
     text: str
     pdf_pages: tuple[PdfPageSpan, ...] = ()
     telegram_message_id: int | None = None
+    pdf_ocr_pages: tuple[PdfOcrPage, ...] = ()
+    pdf_scan_checked: bool = False
 
     @property
     def digest(self) -> str:
@@ -64,6 +78,9 @@ class FetchedDocument:
 
     def stored_pdf_pages(self) -> list[dict[str, int]] | None:
         return [{"page": page.page, "start": page.start, "end": page.end} for page in self.pdf_pages] or None
+
+    def stored_pdf_ocr(self) -> list[dict[str, object]] | None:
+        return [page.model_dump(mode="json") for page in self.pdf_ocr_pages] or None
 
 
 def canonical_host(value: str) -> str:
@@ -189,9 +206,7 @@ def normalized_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-async def read_document(
-    response: httpx.Response, *, allow_pdf: bool, allowed: Callable[[], bool],
-) -> DocumentBody | None:
+async def read_response_body(response: httpx.Response, *, allow_pdf: bool) -> tuple[str, bytearray] | None:
     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     length = response.headers.get("content-length")
@@ -206,10 +221,20 @@ async def read_document(
         if len(body) + len(chunk) > limit:
             return None
         body.extend(chunk)
-    if is_pdf:
-        if not allowed():
-            raise FetchStopped
-        return await read_pdf(body)
+    return media_type, body
+
+
+async def read_document(
+    media_type: str, body: bytearray, *, allowed: Callable[[], bool], scanner: AsyncOcrEngine | None,
+) -> DocumentBody | None:
+    if media_type == PDF_TYPE:
+        async def may_scan() -> bool:
+            if not allowed():
+                raise FetchStopped
+            return True
+
+        await may_scan()
+        return await read_pdf(body, scanner=scanner, allowed=may_scan)
     if PDF_HEADER.search(body, 0, 1024):
         return None
     text = body.decode("utf-8-sig")
@@ -225,27 +250,59 @@ async def read_document(
     return DocumentBody(media_type, text) if 0 < len(text) <= MAX_TEXT else None
 
 
-async def read_pdf(body: bytearray) -> DocumentBody | None:
+async def read_pdf(
+    body: bytearray, *, scanner: AsyncOcrEngine | None = None,
+    allowed: Callable[[], Awaitable[bool]] | None = None,
+) -> DocumentBody | None:
     parsed = await extract_pdf_pages(body)
     if not parsed:
         return None
     pages = [normalized_text(page) for page in parsed]
+    if sum(map(len, pages)) + 2 * (len(pages) - 1) > MAX_TEXT:
+        return None
+    scanned = {}
+    if scanner is not None and allowed is not None:
+        recognized = await scan_pdf_pages(bytes(body), pages, scanner, allowed)
+        if recognized is None:
+            return None
+        scanned = recognized
+        for index, page_ocr in scanned.items():
+            pages[index] = "\n".join(line.text for line in page_ocr.recognition.lines)
     if not any(pages):
         return None
     text = "\n\n".join(pages)
     if len(text) > MAX_TEXT:
         return None
     spans = []
+    ocr_pages = []
     start = 0
     for number, page in enumerate(pages, 1):
         end = start + len(page)
         spans.append(PdfPageSpan(page=number, start=start, end=end))
+        if number - 1 in scanned:
+            result = scanned[number - 1]
+            cursor = start
+            lines = []
+            for line in result.recognition.lines:
+                last = cursor + len(line.text)
+                lines.append(PdfOcrLine(start=cursor, end=last, box=line.box,
+                                        confidence=line.confidence, state=line.state))
+                cursor = last + 1
+            ocr_pages.append(PdfOcrPage(
+                page=number, width=result.width, height=result.height, engine_version=result.recognition.engine_version,
+                lines=tuple(lines),
+            ))
         start = end + 2
-    return DocumentBody(PDF_TYPE, text, tuple(spans))
+    return DocumentBody(PDF_TYPE, text, tuple(spans), tuple(ocr_pages), scanner is not None and allowed is not None)
 
 
 class FetchStopped(Exception):
     """The capture may no longer be sent for analysis."""
+
+
+@dataclass
+class NetworkBudget:
+    remaining: float
 
 
 class DocumentFetcher:
@@ -254,21 +311,40 @@ class DocumentFetcher:
         resolver: Callable[[str], Awaitable[tuple[str, ...]]] = resolve_host,
         transport: httpx.AsyncBaseTransport | None = None,
         allow_pdf: bool = False,
+        pdf_ocr_sources: frozenset[UUID] = frozenset(),
+        pdf_ocr_engine: AsyncOcrEngine | None = None,
     ) -> None:
         self.hosts = frozenset(canonical_host(host) for host in hosts)
         self.resolver = resolver
         self.transport = transport
         self.allow_pdf = allow_pdf
+        self.pdf_ocr_sources = pdf_ocr_sources
+        self.pdf_ocr_engine = pdf_ocr_engine
+
+    def scanner(self, source_id: UUID | None) -> AsyncOcrEngine | None:
+        return self.pdf_ocr_engine if self.allow_pdf and source_id in self.pdf_ocr_sources else None
 
     @classmethod
     def from_env(cls) -> "DocumentFetcher | None":
         hosts = frozenset(host.strip() for host in os.environ.get(
             "SECOND_BRAIN_DOCUMENT_HOSTS", "",
         ).split(",") if host.strip())
-        return cls(hosts, allow_pdf=os.environ.get("SECOND_BRAIN_LINKED_PDF") == "1") if hosts else None
+        if not hosts:
+            return None
+        allow_pdf = os.environ.get("SECOND_BRAIN_LINKED_PDF") == "1"
+        sources = frozenset(UUID(value.strip()) for value in os.environ.get(
+            "SECOND_BRAIN_LINKED_PDF_OCR_SOURCES", "",
+        ).split(",") if value.strip())
+        executable = os.environ.get("SECOND_BRAIN_OCR_EXECUTABLE")
+        if sources and (not allow_pdf or not executable):
+            raise ValueError("Linked PDF OCR requires PDF extraction and the local OCR executable")
+        return cls(hosts, allow_pdf=allow_pdf, pdf_ocr_sources=sources,
+                   pdf_ocr_engine=TesseractEngine(Path(executable)) if sources and executable else None)
 
-    def collect(self, body: str, allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
-        return asyncio.run(self._collect(self.note_urls(body), allowed))
+    def collect(
+        self, body: str, allowed: Callable[[], bool], *, source_id: UUID | None = None,
+    ) -> tuple[FetchedDocument, ...]:
+        return asyncio.run(self._collect(self.note_urls(body), allowed, self.scanner(source_id)))
 
     def note_urls(self, body: str) -> tuple[str, ...]:
         return self._approved_urls(prose_url(match.group()) for match in HTTPS_LINK.finditer(body))
@@ -276,21 +352,26 @@ class DocumentFetcher:
     def supports(self, media_type: str) -> bool:
         return media_type in TEXT_TYPES or (self.allow_pdf and media_type == PDF_TYPE)
 
-    def collect_urls(self, candidates: Iterable[str], allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
-        return asyncio.run(self._collect(self._approved_urls(candidates), allowed))
+    def collect_urls(
+        self, candidates: Iterable[str], allowed: Callable[[], bool], *, source_id: UUID | None = None,
+    ) -> tuple[FetchedDocument, ...]:
+        return asyncio.run(self._collect(self._approved_urls(candidates), allowed, self.scanner(source_id)))
 
     def _approved_urls(self, candidates: Iterable[str]) -> tuple[str, ...]:
         urls = dict.fromkeys(url for value in candidates if (url := canonical_url(value, self.hosts)) is not None)
         return tuple(urls)[:MAX_DOCUMENTS]
 
-    async def _collect(self, urls: tuple[str, ...], allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
+    async def _collect(
+        self, urls: tuple[str, ...], allowed: Callable[[], bool], scanner: AsyncOcrEngine | None,
+    ) -> tuple[FetchedDocument, ...]:
         found = []
-        deadline = asyncio.get_running_loop().time() + FETCH_SECONDS
+        deadline = asyncio.get_running_loop().time() + FETCH_SECONDS + (SCAN_SECONDS if scanner is not None else 0)
+        network = NetworkBudget(FETCH_SECONDS)
         try:
             async with asyncio.timeout_at(deadline):
                 for url in urls:
                     try:
-                        document = await self._fetch(url, allowed, deadline)
+                        document = await self._fetch(url, allowed, deadline, scanner, network)
                     except TimeoutError:
                         raise
                     except (httpx.HTTPError, OSError, ValueError):
@@ -305,10 +386,37 @@ class DocumentFetcher:
 
     async def _fetch(
         self, requested: str, allowed: Callable[[], bool], deadline: float,
+        scanner: AsyncOcrEngine | None = None,
+        network: NetworkBudget | None = None,
     ) -> FetchedDocument | None:
+        loop = asyncio.get_running_loop()
+        budget = network if network is not None else NetworkBudget(FETCH_SECONDS)
+        started = loop.time()
+        if budget.remaining <= 0:
+            raise TimeoutError
+        network_deadline = min(deadline, started + budget.remaining)
+        try:
+            async with asyncio.timeout_at(network_deadline):
+                downloaded = await self._download(requested, allowed, network_deadline)
+        finally:
+            budget.remaining -= loop.time() - started
+        if downloaded is None:
+            return None
+        final_url, media_type, body = downloaded
+        payload = await read_document(media_type, body, allowed=allowed, scanner=scanner)
+        if payload is None:
+            return None
+        return FetchedDocument(
+            requested, final_url, payload.media_type, datetime.now(UTC), payload.text,
+            payload.pdf_pages, pdf_ocr_pages=payload.pdf_ocr_pages, pdf_scan_checked=payload.pdf_scan_checked,
+        )
+
+    async def _download(
+        self, requested: str, allowed: Callable[[], bool], deadline: float,
+    ) -> tuple[str, str, bytearray] | None:
         url = requested
+        loop = asyncio.get_running_loop()
         for hop in range(MAX_REDIRECTS + 1):
-            loop = asyncio.get_running_loop()
             if loop.time() >= deadline:
                 raise TimeoutError
             if not allowed():
@@ -344,13 +452,8 @@ class DocumentFetcher:
                         continue
                     if response.status_code != 200:
                         return None
-                    payload = await read_document(response, allow_pdf=self.allow_pdf, allowed=allowed)
-                    if payload is not None:
-                        return FetchedDocument(
-                            requested, str(endpoint), payload.media_type, datetime.now(UTC), payload.text,
-                            payload.pdf_pages,
-                        )
-                    return None
+                    body = await read_response_body(response, allow_pdf=self.allow_pdf)
+                    return (str(endpoint), *body) if body is not None else None
                 finally:
                     await response.aclose()
         return None

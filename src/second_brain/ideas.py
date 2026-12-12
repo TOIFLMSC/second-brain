@@ -12,6 +12,7 @@ from second_brain.analysis.fetch import DocumentFetcher, PdfPageSpan
 from second_brain.analysis.linked import RecheckStatus, linked_observations, record_recheck
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.pdf_ocr import PdfOcrPage
 from second_brain.analysis.processor import can_analyze
 from second_brain.analysis.revisit import RevisitState
 from second_brain.auth import MutationIdentity, OwnerIdentity, active_owner_session
@@ -116,6 +117,7 @@ class DocumentView(BaseModel):
     digest: str
     pdf_pages: list[PdfPageSpan] | None = None
     telegram_message_id: int | None = None
+    pdf_ocr_pages: list[PdfOcrPage] | None = None
 
 
 class DocumentCheck(BaseModel):
@@ -364,6 +366,7 @@ def recheck_documents(
 
         observed = {item.requested_url: item for item in fetcher.collect_urls(
             (document.requested_url for document in documents if fetcher.supports(document.media_type)), still_readable,
+            source_id=ref.scope.source_id,
         )}
         with factory.begin() as db:
             if not recheck_allowed(db):

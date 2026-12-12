@@ -145,6 +145,7 @@ class ProposalDocument(Base):
     observation: Mapped[int] = mapped_column(BigInteger, server_default="0")
     pdf_pages: Mapped[list[dict[str, int]] | None] = mapped_column(JSONB(none_as_null=True))
     telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    pdf_ocr_pages: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LinkedObservation(Base):
@@ -173,6 +174,7 @@ class LinkedObservation(Base):
     text: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
     pdf_pages: Mapped[list[dict[str, int]] | None] = mapped_column(JSONB(none_as_null=True))
+    pdf_ocr_pages: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LinkedRecheck(Base):

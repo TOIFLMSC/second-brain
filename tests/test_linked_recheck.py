@@ -41,8 +41,8 @@ from second_brain.telegram.coverage import VerifiedRange
 
 
 class OlderDocumentFetcher(DocumentFetcher):
-    async def _fetch(self, requested, allowed, deadline):
-        found = await super()._fetch(requested, allowed, deadline)
+    async def _fetch(self, requested, allowed, deadline, scanner=None, network=None):
+        found = await super()._fetch(requested, allowed, deadline, scanner, network)
         if found is None:
             return None
         return replace(found, fetched_at=found.fetched_at - timedelta(hours=2))

@@ -14,6 +14,7 @@ dependencies = [
     "pillow>=13,<14",
     "psycopg[binary]>=3.2,<4",
     "pypdf==6.21.4",
+    "pypdfium2==5.14.0",
     "sqlalchemy>=2.0,<2.1",
     "telethon==1.46.0",
     "uvicorn>=0.35,<1",
@@ -39,4 +40,8 @@ check_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = ["telethon", "telethon.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["pypdfium2", "pypdfium2.*"]
 ignore_missing_imports = true

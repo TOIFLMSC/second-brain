@@ -100,6 +100,8 @@ def claim(
     photo_sources: frozenset[UUID] | None = None,
     pdf_sources: frozenset[UUID] | None = None,
     native_pdf_analysis_sources: frozenset[UUID] = frozenset(),
+    slow_analysis_sources: frozenset[UUID] = frozenset(),
+    pdf_scan_sources: frozenset[UUID] = frozenset(),
 ) -> Lease | None:
     # Only the dedicated Telegram reader can claim a photo job. Its lease
     # covers two remote verifications, the bounded stream and local OCR.
@@ -134,6 +136,9 @@ def claim(
             or_(
                 and_(Job.state == "ready", Job.available_at <= now),
                 and_(Job.state == "running", Job.lease_until <= now),
+                and_(Job.state == "failed", Job.last_error == "pdf_text_unavailable",
+                     Job.stage.startswith(TELEGRAM_PDF_PREFIX, autoescape=True),
+                     Job.source_id.in_(pdf_scan_sources)),
             )
         )
         .order_by(Job.available_at, Job.workspace_id, Job.id)
@@ -143,6 +148,8 @@ def claim(
     if snapshot is not None:
         row_query = row_query.where(visible_job(snapshot))
     while row := db.scalar(row_query):
+        if row.state == "failed":
+            row.attempts = 0  # The source newly permits an OCR attempt for this text-only failure.
         if row.attempts >= MAX_ATTEMPTS:
             row.state = "failed"
             row.last_error = "lease_expired"
@@ -154,7 +161,7 @@ def claim(
         row.state = "running"
         row.attempts += 1
         row.lease_key = lease_key
-        row.lease_until = now + lease_time
+        row.lease_until = now + (timedelta(seconds=90) if row.source_id in slow_analysis_sources else lease_time)
         db.flush()
         return Lease(
             row.workspace_id,

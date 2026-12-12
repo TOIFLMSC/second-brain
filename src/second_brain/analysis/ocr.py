@@ -12,6 +12,8 @@ from typing import Annotated, Literal, Protocol
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from second_brain.analysis.local_process import bounded_stdout, local_environment
+
 IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG"}
 MAX_IMAGE_BYTES = 5 * 1024**2
 MAX_PIXELS = 12_000_000
@@ -103,7 +105,7 @@ def validate_lines(lines: tuple[OCRLine, ...]) -> None:
         raise OCRInputError("Image has no usable text or exceeds the text limit")
 
 
-def read_tsv(tsv: bytes, image: PreparedImage) -> tuple[OCRLine, ...]:
+def read_tsv(tsv: bytes, image: PreparedImage, *, allow_empty: bool = False) -> tuple[OCRLine, ...]:
     if len(tsv) > MAX_TSV_BYTES:
         raise OCRInputError("Recognition exceeded the output limit")
     groups: dict[tuple[int, int, int], list[OCRLine]] = {}
@@ -163,6 +165,8 @@ def read_tsv(tsv: bytes, image: PreparedImage) -> tuple[OCRLine, ...]:
     except ValueError as exc:
         raise OCRUnavailable("Unexpected recognition output") from exc
     lines = tuple(result)
+    if allow_empty and seen_page and not lines:
+        return ()
     validate_lines(lines)
     return lines
 
@@ -175,15 +179,10 @@ class TesseractEngine:
         self._version: str | None = None
 
     def _run(self, *args: str, data: bytes = b"") -> bytes:
-        env = {
-            key: value for key, value in os.environ.items()
-            if key.upper() in {"SYSTEMROOT", "WINDIR", "TESSDATA_PREFIX"}
-        }
-        env["OMP_THREAD_LIMIT"] = "1"
         try:
             result = subprocess.run(
                 [str(self.executable), *args], input=data, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=env, timeout=OCR_SECONDS, check=True,
+                stderr=subprocess.DEVNULL, env=tesseract_environment(), timeout=OCR_SECONDS, check=True,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise OCRUnavailable("Local OCR engine unavailable") from exc
@@ -191,14 +190,45 @@ class TesseractEngine:
 
     def recognize(self, image: PreparedImage) -> Recognition:
         if self._version is None:
-            output = self._run("--version")
-            match = re.match(rb"tesseract[ \t]+v?(5\.[0-9]+\.[0-9]+)[ \t\r\n+.-]", output)
-            if match is None:
-                raise OCRUnavailable("Tesseract 5 is required")
+            version = tesseract_version(self._run("--version"))
             languages = set(self._run("--list-langs").splitlines())
             if not {b"eng", b"rus"} <= languages:
                 raise OCRUnavailable("Tesseract English and Russian models are required")
-            self._version = "tesseract-" + match[1].decode("ascii")
+            self._version = version
         tsv = self._run("stdin", "stdout", "-l", "eng+rus", "--oem", "1", "--psm", "3", "tsv",
                         data=image.png)
         return Recognition(self._version, read_tsv(tsv, image))
+
+    async def recognize_async(self, image: PreparedImage) -> Recognition:
+        if self._version is None:
+            version = tesseract_version(await self._run_async("--version"))
+            languages = set((await self._run_async("--list-langs")).splitlines())
+            if not {b"eng", b"rus"} <= languages:
+                raise OCRUnavailable("Tesseract English and Russian models are required")
+            self._version = version
+        tsv = await self._run_async("stdin", "stdout", "-l", "eng+rus", "--oem", "1", "--psm", "3", "tsv",
+                                    data=image.png)
+        return Recognition(self._version, read_tsv(tsv, image, allow_empty=True))
+
+    async def _run_async(self, *args: str, data: bytes = b"") -> bytes:
+        try:
+            result = await bounded_stdout(
+                str(self.executable), *args, data=data, env=tesseract_environment(),
+                seconds=OCR_SECONDS, output_limit=MAX_TSV_BYTES,
+            )
+        except OSError as exc:
+            raise OCRUnavailable("Local OCR engine unavailable") from exc
+        if result is None:
+            raise OCRUnavailable("Local OCR engine unavailable")
+        return result
+
+
+def tesseract_environment() -> dict[str, str]:
+    return {**local_environment("TESSDATA_PREFIX"), "OMP_THREAD_LIMIT": "1"}
+
+
+def tesseract_version(output: bytes) -> str:
+    match = re.match(rb"tesseract[ \t]+v?(5\.[0-9]+\.[0-9]+)[ \t\r\n+.-]", output)
+    if match is None:
+        raise OCRUnavailable("Tesseract 5 is required")
+    return "tesseract-" + match[1].decode("ascii")

@@ -33,4 +33,6 @@ The reader rechecks the publication and access before download and before saving
 
 For hosted analysis, also approve the source in the separate [native PDF analysis list](analysis.md#native-telegram-pdfs). The reader works with no model configuration. The native download path has been tested with synthetic Telegram responses.
 
+For scanned pages, add the approved source IDs to `SECOND_BRAIN_TELEGRAM_PDF_OCR_SOURCES` and configure `SECOND_BRAIN_OCR_EXECUTABLE` in the reader. These source IDs must also be on the local PDF list. On opting in, the reader can retry text-only jobs that previously returned no usable text. Stored text editions remain intact. Sending OCR text to a model requires the [separate hosted OCR approval](analysis.md#scanned-pdf-pages).
+
 To turn off the pilot, stop the reader and restart the owner API without the two bridge settings. The Telegram account holder can terminate the dedicated session in Telegram's Devices settings.
