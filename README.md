@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The project is at bootstrap. The checks below validate the repository. The application and its integrations are planned.
+The repository includes a synthetic evaluation dataset. The application and integrations are in development.
 
 ```mermaid
 flowchart LR
@@ -25,6 +25,8 @@ Use Git and Python 3.12. Run from the repository root.
 python -m unittest discover -s tests
 python tools/check_public.py
 python tools/check_public.py --history
+python tools/check_cases.py fixtures/demo.jsonl
 ```
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the UI workflow and [SECURITY.md](SECURITY.md) for reporting a security issue.
+The [evaluation rubric](docs/evaluation/rubric.md) describes the cases and how they are scored.

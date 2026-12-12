@@ -9,3 +9,4 @@ Keep application data and integration credentials in local storage. Use syntheti
 | Repository root | `python -m unittest discover -s tests` | Run local tests with Python 3.12 |
 | Repository root | `python tools/check_public.py` | Check staged paths, contents and Markdown link targets |
 | Repository root | `python tools/check_public.py --history` | Check all commits on the current branch |
+| Repository root | `python tools/check_cases.py fixtures/demo.jsonl` | Check the synthetic cases and their split |
