@@ -57,7 +57,7 @@ class MtprotoDirectory:
         except (errors.UsernameInvalidError, errors.UsernameNotOccupiedError, errors.ChannelPrivateError,
                 errors.ChannelInvalidError, errors.ChannelPublicGroupNaError):
             raise DirectoryError("not_public") from None
-        except (errors.RPCError, ConnectionError, OSError):
+        except (errors.RPCError, errors.TypeNotFoundError, ConnectionError, OSError):
             raise DirectoryError("unavailable") from None
 
     async def channel(self, username: str) -> types.Channel:
@@ -103,6 +103,9 @@ class MtprotoDirectory:
 
     async def resolve(self, username: str) -> ResolvedSource:
         channel = await self.channel(username)
+        return await self.describe(channel, username)
+
+    async def describe(self, channel: types.Channel, username: str) -> ResolvedSource:
         peer = self.peer(username, channel)
         roles = self.roles(channel)
         topics: tuple[Choice, ...] = ()

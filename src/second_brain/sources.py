@@ -35,6 +35,7 @@ from second_brain.telegram.directory import (
     RegisteredDirectory,
     ResolvedSource,
     SourceDirectory,
+    access_reason,
 )
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import (
@@ -285,21 +286,6 @@ def current_rule(binding: TelegramBinding) -> SourceRule:
         binding.peer_id, binding.username, Role(binding.role), binding.since,
         binding.topic_id, binding.owner_id, frozenset(binding.allowed_authors), binding.paused,
     )
-
-
-def access_reason(rule: SourceRule, kind: str, found: ResolvedSource) -> str | None:
-    reason = peer_stop_reason(rule, found.peer)
-    if reason not in (None, "paused"):
-        return reason
-    if found.peer.kind != kind:
-        return "peer_mismatch"
-    if rule.topic_id is not None and rule.topic_id not in {topic.id for topic in found.topics}:
-        return "topic_unavailable"
-    if rule.role not in found.roles or rule.role is Role.COLLECTION and (
-        rule.owner_id != found.owner_id or rule.allowed_authors - {item.id for item in found.authors}
-    ):
-        return "scope_unavailable"
-    return None
 
 
 def revise_binding(db: Session, binding: TelegramBinding) -> None:

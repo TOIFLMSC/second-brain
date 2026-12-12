@@ -6,7 +6,7 @@ from uuid import UUID
 
 from second_brain.policy import AccessMode
 from second_brain.telegram.album import AlbumProbe
-from second_brain.telegram.normalize import Peer, Role, SourceRule, Update
+from second_brain.telegram.normalize import Peer, Role, SourceRule, Update, peer_stop_reason
 from second_brain.telegram.reader import ReadBatch
 
 
@@ -25,6 +25,21 @@ class ResolvedSource:
     topics: tuple[Choice, ...] = ()
     authors: tuple[Choice, ...] = ()
     start_after: int | None = None
+
+
+def access_reason(rule: SourceRule, kind: str, found: ResolvedSource) -> str | None:
+    reason = peer_stop_reason(rule, found.peer)
+    if reason not in (None, "paused"):
+        return reason
+    if found.peer.kind != kind:
+        return "peer_mismatch"
+    if rule.topic_id is not None and rule.topic_id not in {topic.id for topic in found.topics}:
+        return "topic_unavailable"
+    if rule.role not in found.roles or rule.role is Role.COLLECTION and (
+        rule.owner_id != found.owner_id or rule.allowed_authors - {item.id for item in found.authors}
+    ):
+        return "scope_unavailable"
+    return None
 
 
 class DirectoryError(Exception):

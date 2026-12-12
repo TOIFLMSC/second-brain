@@ -90,6 +90,33 @@ class TelegramAlbumPart(Base):
     intent: Mapped[str] = mapped_column(String(16))
     mode: Mapped[str] = mapped_column(String(16))
     body: Mapped[str | None] = mapped_column(Text)
+    photo_id: Mapped[int | None] = mapped_column(BigInteger)
+    photo_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TelegramCapturePhoto(Base):
+    __tablename__ = "telegram_capture_photos"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "policy_ref"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id",
+             "capture_revisions.id", "capture_revisions.policy_ref"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "message_id > 0 AND message_id <= 2147483647 AND photo_id > 0",
+            name="telegram_capture_photo_identity",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    policy_ref: Mapped[UUID]
+    photo_id: Mapped[int] = mapped_column(BigInteger)
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TelegramObservation(Base):

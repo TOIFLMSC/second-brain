@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt, field_validator
-from sqlalchemy import Select, distinct, func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -27,6 +27,12 @@ from second_brain.analysis.ocr import (
     validate_lines,
 )
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.ocr_store import (
+    OCRCapacityError,
+    original_or_capacity,
+    snapshots,
+    store_original,
+)
 from second_brain.auth import Identity, MutationIdentity, OwnerIdentity, active_owner_session
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db
@@ -39,7 +45,6 @@ from second_brain.revoke import can_publish
 from second_brain.source_access import current_binding
 
 router = APIRouter(prefix="/captures/{capture_id}/ocr", tags=["OCR"])
-MAX_IMAGES = 10
 UPLOAD_SECONDS = 12
 ImageDigest = Annotated[str, Path(pattern=r"^[a-f0-9]{64}$")]
 
@@ -93,15 +98,6 @@ def allowed_capture(
     return ref
 
 
-def snapshots(ref: EvidenceRef) -> Select[tuple[OCRSnapshot]]:
-    return select(OCRSnapshot).where(
-        OCRSnapshot.workspace_id == ref.scope.workspace_id,
-        OCRSnapshot.source_id == ref.scope.source_id,
-        OCRSnapshot.revision_id == ref.revision_id,
-        OCRSnapshot.policy_ref == ref.scope.policy_ref,
-    )
-
-
 def ensure_upload_allowed(
     factory: sessionmaker[Session], config: JournalConfig | None, identity: Identity, capture_id: UUID,
 ) -> None:
@@ -118,22 +114,6 @@ def upload_capture(
     return ref
 
 
-def original_or_capacity(
-    db: Session, ref: EvidenceRef, digest: str, media_type: str,
-) -> OCRSnapshot | None:
-    original = db.scalar(snapshots(ref).where(
-        OCRSnapshot.image_digest == digest, OCRSnapshot.version == 1,
-    ))
-    if original is not None:
-        if original.media_type != media_type:
-            raise OCRInputError("Image format does not match Content-Type")
-        return original
-    count = db.scalar(snapshots(ref).with_only_columns(func.count(distinct(OCRSnapshot.image_digest))))
-    if count is not None and count >= MAX_IMAGES:
-        raise HTTPException(409, "Too many images on this capture edition")
-    return None
-
-
 def extract_and_store(
     factory: sessionmaker[Session], config: JournalConfig | None, identity: Identity, capture_id: UUID,
     engine: OCREngine, data: bytearray, media_type: str,
@@ -147,22 +127,9 @@ def extract_and_store(
 
     image = prepare_image(data, media_type)
     result = engine.recognize(image)
-    validate_lines(result.lines)
-
     with factory.begin() as db:
         ref = upload_capture(db, config, identity, capture_id)
-        original = original_or_capacity(db, ref, digest, media_type)
-        if original is not None:
-            return OCRView.model_validate(original)
-        snapshot = OCRSnapshot(
-            workspace_id=identity.workspace_id, source_id=ref.scope.source_id, revision_id=ref.revision_id,
-            policy_ref=ref.scope.policy_ref, image_digest=digest, version=1, media_type=media_type,
-            width=image.width, height=image.height, engine_version=result.engine_version,
-            created_at=datetime.now(UTC), lines=[line.model_dump() for line in result.lines],
-        )
-        db.add(snapshot)
-        enqueue_ocr_analysis(db, ref, now=snapshot.created_at)
-        return OCRView.model_validate(snapshot)
+        return OCRView.model_validate(store_original(db, ref, digest, media_type, image, result))
 
 
 @router.post("")
@@ -193,6 +160,8 @@ async def extract_ocr(
         result = await run_in_threadpool(
             extract_and_store, factory, config, identity, capture_id, engine, data, media_type,
         )
+    except OCRCapacityError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except OCRInputError as exc:
         raise HTTPException(422, str(exc)) from exc
     except OCRUnavailable as exc:

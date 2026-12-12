@@ -20,6 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from telethon import errors, types
 from telethon.sessions import StringSession
 
+from second_brain.analysis.ocr import TesseractEngine
 from second_brain.policy import AccessMode
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
@@ -28,8 +29,10 @@ from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.bridge import KEY_HEADER, SOURCE, Bridge
 from second_brain.telegram.directory import DirectoryError, ResolvedSource, SourceDirectory
 from second_brain.telegram.mtproto_directory import TRANSPORT_COOLDOWN_SECONDS, MtprotoDirectory
+from second_brain.telegram.mtproto_photos import MtprotoPhotos
 from second_brain.telegram.normalize import Peer, SourceRule, Update, public_handle
 from second_brain.telegram.passive import PassiveReader
+from second_brain.telegram.photo_reader import TelegramPhotoReader
 from second_brain.telegram.reader import ReadBatch
 from second_brain.telegram.scoped_client import ScopedTelegramClient
 from second_brain.telegram.session_file import SessionFile, telegram_api
@@ -147,9 +150,16 @@ def build_reader(
                 async def rpc(request: object) -> object:
                     return await asyncio.wait_for(client(request), timeout=8)
 
-                adapter = LoopDirectory(MtprotoDirectory(rpc, user.id), asyncio.get_running_loop())
+                mtproto = MtprotoDirectory(rpc, user.id)
+                adapter = LoopDirectory(mtproto, asyncio.get_running_loop())
                 app.state.directory = adapter
                 task = asyncio.create_task(background.run(adapter)) if background is not None else None
+                photo_task = None
+                if settings.telegram_photo_sources and settings.ocr_executable is not None:
+                    photos = TelegramPhotoReader(
+                        factory, settings, MtprotoPhotos(mtproto, client), TesseractEngine(settings.ocr_executable),
+                    )
+                    photo_task = asyncio.create_task(photos.run(lambda: app.state.directory is adapter))
                 monitor = asyncio.create_task(keep_connected(app, client, adapter, user.id, background))
                 try:
                     yield
@@ -157,6 +167,10 @@ def build_reader(
                     if background is not None and task is not None:
                         background.stop()
                     monitor.cancel()
+                    if photo_task is not None:
+                        photo_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await photo_task
                     with suppress(asyncio.CancelledError):
                         await monitor
                     if task is not None:

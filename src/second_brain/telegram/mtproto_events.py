@@ -63,13 +63,21 @@ def decode_message(
         original = MessageKey(message.fwd_from.from_id.channel_id, message.fwd_from.channel_post)
     protected = bool(peer.copy_protected or message.noforwards or message.restriction_reason)
     body = message.message if mode is AccessMode.ANALYZE and not forwarded and not protected else None
+    photo = None
+    if mode is AccessMode.ANALYZE and not forwarded and not protected:
+        media = message.media
+        if (
+            isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo)
+            and not message.ttl_period and not media.ttl_seconds and not media.spoiler
+        ):
+            photo = media.photo.id
     return Update(
         message=MessageKey(peer.id, message.id), position=position, occurred_at=message.date,
         kind=EventKind.REPLY if reply_to is not None else EventKind.MESSAGE, actor_kind=actor_kind,
         actor_id=actor_id, topic_id=topic, text=body, forwarded=forwarded, original=original,
         reply_to=reply_to, grouped_id=message.grouped_id, copy_protected=protected,
         revision_order=revision_order, first_possible_position=first_possible_position,
-        edited_at=message.edit_date,
+        edited_at=message.edit_date, photo_id=photo,
     )
 
 

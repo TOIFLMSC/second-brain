@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session
 from second_brain.capture_models import Job, Revision
 from second_brain.policy import EvidenceRef
 from second_brain.revocation_journal import JournalSnapshot
+from second_brain.telegram.models import TelegramBinding
 
 LEASE_TIME = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
 OCR_ANALYSIS = "ocr_analysis"
+TELEGRAM_PHOTO_PREFIX = "telegram_photo:"
 
 
 @dataclass(frozen=True)
@@ -53,14 +55,41 @@ def enqueue_ocr_analysis(db: Session, ref: EvidenceRef, *, now: datetime) -> Non
     )).close()
 
 
+def enqueue_telegram_photo(db: Session, ref: EvidenceRef, message_id: int, *, now: datetime) -> None:
+    scope = ref.scope
+    db.add(Job(
+        workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
+        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=f"{TELEGRAM_PHOTO_PREFIX}{message_id}",
+        state="ready", attempts=0, available_at=now,
+    ))
+
+
 def claim(
     db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None,
     ocr_sources: frozenset[UUID] = frozenset(),
+    photo_sources: frozenset[UUID] | None = None,
 ) -> Lease | None:
+    # Only the dedicated Telegram reader can claim a photo job. Its lease
+    # covers two remote verifications, the bounded stream and local OCR.
+    stages = or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)))
+    lease_time = LEASE_TIME
+    if photo_sources is not None:
+        active_binding = select(TelegramBinding.source_id).where(
+            TelegramBinding.workspace_id == Job.workspace_id,
+            TelegramBinding.source_id == Job.source_id,
+            TelegramBinding.policy_ref == Job.policy_ref,
+            TelegramBinding.paused.is_(False),
+            TelegramBinding.blocked_reason.is_(None),
+        ).correlate(Job).exists()
+        stages = and_(
+            Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
+            Job.source_id.in_(photo_sources), active_binding,
+        )
+        lease_time = timedelta(seconds=90)
     row_query = (
         select(Job)
         .where(
-            or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources))),
+            stages,
             or_(
                 and_(Job.state == "ready", Job.available_at <= now),
                 and_(Job.state == "running", Job.lease_until <= now),
@@ -84,7 +113,7 @@ def claim(
         row.state = "running"
         row.attempts += 1
         row.lease_key = lease_key
-        row.lease_until = now + LEASE_TIME
+        row.lease_until = now + lease_time
         db.flush()
         return Lease(
             row.workspace_id,

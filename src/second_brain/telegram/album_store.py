@@ -16,7 +16,7 @@ from second_brain.policy import AccessMode, CaptureScope
 from second_brain.revocation_journal import JournalConfig
 from second_brain.telegram.album import MAX_ALBUM_MEMBERS, Album, AlbumProbe, PendingPart
 from second_brain.telegram.models import TelegramAlbumPart
-from second_brain.telegram.normalize import Intent, MessageKey, Observation, Peer
+from second_brain.telegram.normalize import Intent, MessageKey, Observation, Peer, PhotoReference
 
 PartKey = tuple[int, AccessMode, str | None]
 
@@ -67,6 +67,7 @@ def stored_parts(
     body = part.body if mode is AccessMode.ANALYZE else literal(None)
     rows = db.execute(select(
         part.message_id, part.position, part.occurred_at, part.topic_id, body.label("body"),
+        part.photo_id, part.photo_edited_at,
     ).where(
         part.workspace_id == scope.workspace_id, part.source_id == scope.source_id,
         part.policy_ref == scope.policy_ref, part.grouped_id == grouped_id,
@@ -77,6 +78,8 @@ def stored_parts(
         occurred_at=row.occurred_at, address=f"https://t.me/{peer.username.lower()}/{row.message_id}",
         mode=AccessMode.ANALYZE if row.body is not None else AccessMode.REFERENCE, topic_id=row.topic_id,
         original=MessageKey(peer.id, row.message_id), grouped_id=grouped_id, text=row.body,
+        photo=(PhotoReference(row.message_id, row.photo_id, grouped_id, row.photo_edited_at)
+               if mode is AccessMode.ANALYZE and row.photo_id is not None else None),
     ) for row in rows)
 
 
@@ -92,12 +95,16 @@ def write_parts(
             "document_id": document_id, "position": part.position, "occurred_at": part.occurred_at,
             "intent": part.intent.value,
             "mode": part.mode.value, "body": part.text,
+            "photo_id": part.photo.photo_id if part.photo else None,
+            "photo_edited_at": part.photo.edited_at if part.photo else None,
         }
         for part in parts
     ])
     db.execute(stmt.on_conflict_do_update(
         index_elements=["workspace_id", "source_id", "policy_ref", "message_id"],
-        set_={column: getattr(stmt.excluded, column) for column in ("position", "occurred_at", "mode", "body")},
+        set_={column: getattr(stmt.excluded, column) for column in (
+            "position", "occurred_at", "mode", "body", "photo_id", "photo_edited_at",
+        )},
         where=stmt.excluded.position > TelegramAlbumPart.position,
     ))
 
@@ -107,7 +114,9 @@ def remember_grouped_action(
 ) -> None:
     # This membership survives removal of a link to a revoked original. The action's text
     # belongs to its own capture and does not become an album caption.
-    write_parts(db, scope, grouped_id, document_id, (replace(item, mode=AccessMode.REFERENCE, text=None),))
+    write_parts(db, scope, grouped_id, document_id, (
+        replace(item, mode=AccessMode.REFERENCE, text=None, photo=None),
+    ))
 
 
 def capture_album(
@@ -116,11 +125,20 @@ def capture_album(
 ) -> bool:
     """Return true for a new album edition. Apply part updates under the caller's source lock."""
     previous = stored_parts(db, scope, peer, grouped_id, mode)
+    known = {part.place.message_id: part for part in previous}
     album = Album(peer.id, grouped_id, parts=previous)
-    editions = [replace(
-        member, position=member.revision_order if member.revision_order is not None else member.position,
-        first_possible_position=None, revision_order=None, edited_at=None,
-    ) for member in observations]
+    editions = []
+    for member in observations:
+        position = member.revision_order if member.revision_order is not None else member.position
+        recorded = known.get(member.place.message_id)
+        photo = member.photo
+        if recorded is not None and recorded.position == position and recorded.photo is None:
+            photo = None
+        editions.append(replace(
+            member, position=position, first_possible_position=None, revision_order=None, edited_at=None,
+            photo=photo, mode=AccessMode.ANALYZE if photo else member.mode,
+            text=(member.text or "") if photo else member.text,
+        ))
     for part in sorted(editions, key=lambda member: member.position):
         album = album.apply(part)
 
@@ -131,14 +149,17 @@ def capture_album(
     )
     document = db.scalar(select(Document).where(*where_document))
     content = signature(album.parts)
-    changed = content != signature(previous)
+    photos = tuple(part.photo for part in album.parts if part.photo is not None)
+    changed = content != signature(previous) or photos != tuple(
+        part.photo for part in previous if part.photo is not None
+    )
     if changed:
         last_order = db.scalar(select(func.max(Revision.source_order)).where(
             Revision.workspace_id == scope.workspace_id, Revision.source_id == scope.source_id,
             Revision.document_id == document.id,
         )) if document is not None else None
         order = (last_order or 0) + 1
-        note = "\n\n".join(part.text for part in album.parts if part.text is not None)
+        note = "\n\n".join(part.text for part in album.parts if part.text)
         occurred: datetime = min(part.occurred_at for part in album.parts)
         result, duplicate = capture(
             db, scope.workspace_id, Envelope(
@@ -146,7 +167,7 @@ def capture_album(
                 delivery_key=f"{external_key}:{scope.policy_ref.hex}:{order}", source_order=order,
                 occurred_at=occurred, origin=HttpUrl(album.parts[0].address), owner_selected=owner_selected,
                 operation="analyze" if note else "reference", note=SecretStr(note) if note else None,
-            ), config, source_kind="telegram", content_provenance=digest(content),
+            ), config, source_kind="telegram", content_provenance=digest(content), photos=photos,
         )
         if result.capture_id is None or duplicate:
             raise ValueError("Album capture lost its current authorization or edition")
@@ -157,7 +178,6 @@ def capture_album(
         document = db.get(Document, (scope.workspace_id, scope.source_id, receipt.document_id))
     if document is None:
         raise ValueError("Album document is missing")
-    known = {part.place.message_id: part for part in previous}
     write_parts(db, scope, grouped_id, document.id, [
         part for part in album.parts if known.get(part.place.message_id) != part
     ])

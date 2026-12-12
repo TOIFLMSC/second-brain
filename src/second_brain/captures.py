@@ -21,13 +21,15 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Document, Job, Revision
 from second_brain.db import Db
-from second_brain.jobs import failed_jobs
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.jobs import enqueue_telegram_photo, failed_jobs
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project, require_active_project
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import load_grant, lock_source
+from second_brain.telegram.models import TelegramCapturePhoto
+from second_brain.telegram.normalize import PhotoReference
 
 router = APIRouter(prefix="/captures")
 OpaqueKey = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[ -~]+$")]
@@ -120,6 +122,7 @@ def capture(
     source_kind: Literal["manual", "telegram"] = "manual",
     delivery_provenance: str | None = None,
     content_provenance: str | None = None,
+    photos: tuple[PhotoReference, ...] = (),
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -127,7 +130,19 @@ def capture(
     if is_revoked(snapshot, scope.source_id):
         return Receipt(capture_id=None, status="denied", late=False), False
     now = datetime.now(UTC)
-    operation = AccessMode(envelope.operation)
+    if photos and source_kind != "telegram":
+        raise ValueError("Photo references require a trusted Telegram observation")
+    existing = db.scalar(select(Capture).where(
+        Capture.workspace_id == workspace_id, Capture.source_id == scope.source_id,
+        Capture.delivery_key == envelope.delivery_key,
+    ))
+    if photos and existing is not None and db.scalar(select(TelegramCapturePhoto.message_id).where(
+        TelegramCapturePhoto.workspace_id == workspace_id, TelegramCapturePhoto.source_id == scope.source_id,
+        TelegramCapturePhoto.revision_id == existing.revision_id,
+    ).limit(1)) is None:
+        # A replay cannot attach today's image metadata to a legacy edition.
+        photos = ()
+    operation = AccessMode.ANALYZE if photos else AccessMode(envelope.operation)
     admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
@@ -137,7 +152,9 @@ def capture(
     body = None
     if admission.mode is AccessMode.ANALYZE:
         body = envelope.note.get_secret_value() if envelope.note else None
-        if not body or "\0" in body:
+        if body is None and photos:
+            body = ""
+        if body is None or (not body and not photos) or "\0" in body:
             raise HTTPException(422, "Analysis requires a valid note")
 
     origin = str(envelope.origin)
@@ -146,6 +163,8 @@ def capture(
     content_key = digest(admission.mode.value, origin, body)
     if content_provenance is not None:
         content_key = digest(content_key, content_provenance)
+    if photos:
+        content_key = digest(content_key, [item.fingerprint() for item in photos])
     receipt_key = digest(
         envelope.external_key,
         envelope.source_order,
@@ -158,13 +177,6 @@ def capture(
         receipt_key = digest(receipt_key, title, str(envelope.project_id))
     if delivery_provenance is not None:
         receipt_key = digest(receipt_key, delivery_provenance)
-    existing = db.scalar(
-        select(Capture).where(
-            Capture.workspace_id == workspace_id,
-            Capture.source_id == scope.source_id,
-            Capture.delivery_key == envelope.delivery_key,
-        )
-    )
     if existing is not None:
         if existing.receipt_digest != receipt_key or existing.manual_request_id != manual_request_id:
             raise HTTPException(409, "Delivery key was already used")
@@ -231,6 +243,13 @@ def capture(
         unchanged = predecessor is not None and matches(predecessor, content_key, scope.policy_ref)
         db.add(revision)
         db.flush()
+        for item in photos:
+            db.add(TelegramCapturePhoto(
+                workspace_id=workspace_id, source_id=scope.source_id, revision_id=revision.id,
+                policy_ref=scope.policy_ref, message_id=item.message_id, photo_id=item.photo_id,
+                grouped_id=item.grouped_id, edited_at=item.edited_at,
+            ))
+            enqueue_telegram_photo(db, EvidenceRef(scope, revision.id), item.message_id, now=now)
         if not unchanged:
             enqueue_preparation(db, revision, now=now)
             if successor is not None and not matches(successor, content_key, scope.policy_ref):

@@ -50,7 +50,9 @@ class Album:
                 raise ValueError("Conflicting album part at the same position")
             return self
         known[part.place.message_id] = part
-        changed = previous is None or (part.text, part.mode) != (previous.text, previous.mode)
+        changed = previous is None or (part.text, part.mode, part.photo) != (
+            previous.text, previous.mode, previous.photo,
+        )
         return Album(
             self.peer_id, self.grouped_id, self.version + int(changed),
             tuple(known[key] for key in sorted(known)),

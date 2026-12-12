@@ -47,6 +47,7 @@ class Settings:
     revocations: JournalConfig | None = None
     synthetic_proposals: bool = False
     ocr_executable: Path | None = None
+    telegram_photo_sources: frozenset[UUID] = frozenset()
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
@@ -60,6 +61,7 @@ class Settings:
             raise RuntimeError("SECOND_BRAIN_DATABASE_URL is required")
         setup_key = os.environ.get("SECOND_BRAIN_BOOTSTRAP_TOKEN") or None
         ocr_executable = os.environ.get("SECOND_BRAIN_OCR_EXECUTABLE") or None
+        raw_photo_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PHOTO_SOURCES", "")
         return cls(
             database_url,
             setup_key,
@@ -67,4 +69,5 @@ class Settings:
             configured_journal(),
             os.environ.get("SECOND_BRAIN_ENABLE_SYNTHETIC_PROPOSALS") == "1",
             Path(ocr_executable) if ocr_executable else None,
+            frozenset(UUID(value.strip()) for value in raw_photo_sources.split(",") if value.strip()),
         )

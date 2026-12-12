@@ -128,12 +128,16 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             if kind.startswith("album"):
                 album_source = register(context, FEED)
                 result = apply(context, album_source, FEED, (
-                    event(message=101, position=12, grouped_id=71, text="synthetic restore body"),
+                    event(message=101, position=12, grouped_id=71, text="synthetic restore body",
+                          photo_id=7001 if kind == "album_source" else None),
                     event(message=102, position=13, grouped_id=71, text=None),
                     event(message=103, position=14, grouped_id=71, text=None),
                 ), VerifiedRange(10, 14), closed_albums={71})
                 assert result.accepted == 1
                 source_id = album_source[1]
+                if kind == "album_source":
+                    with source_engine.connect() as conn:
+                        assert conn.scalar(text("SELECT count(*) FROM telegram_capture_photos")) == 1
             elif kind == "linked":
                 seed_projects(context)
                 enqueue(context, body="Synthetic note https://docs.example.test/restore")
@@ -223,6 +227,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 for table in (
                     "capture_revisions", "capture_jobs", "captures", "telegram_album_parts",
                     "owner_sessions", "proposal_fragments", "proposal_documents", "capture_ocr_snapshots",
+                    "telegram_capture_photos",
                 ):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1

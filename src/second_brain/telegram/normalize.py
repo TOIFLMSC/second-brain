@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from second_brain.policy import AccessMode
@@ -71,6 +71,18 @@ class MessageKey:
 
 
 @dataclass(frozen=True)
+class PhotoReference:
+    message_id: int
+    photo_id: int
+    grouped_id: int | None
+    edited_at: datetime | None
+
+    def fingerprint(self) -> tuple[int, int, int | None, str | None]:
+        edited = self.edited_at.astimezone(UTC).isoformat() if self.edited_at is not None else None
+        return self.message_id, self.photo_id, self.grouped_id, edited
+
+
+@dataclass(frozen=True)
 class Update:
     message: MessageKey
     position: int
@@ -88,6 +100,7 @@ class Update:
     revision_order: int | None = None
     first_possible_position: int | None = None
     edited_at: datetime | None = None
+    photo_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +119,7 @@ class Observation:
     revision_order: int | None = None
     first_possible_position: int | None = None
     edited_at: datetime | None = None
+    photo: PhotoReference | None = None
 
 
 def public_handle(address: str) -> str:
@@ -180,13 +194,20 @@ def normalize(
     if content is not None and (not content.strip() or "\0" in content):
         content = None
     mode = AccessMode.ANALYZE if content is not None else AccessMode.REFERENCE
+    photo = None
+    if (
+        allowed_mode is AccessMode.ANALYZE and update.photo_id is not None
+        and 0 < update.photo_id <= 2**63 - 1 and 0 < location.message_id <= 2**31 - 1
+        and (update.edited_at is None or update.edited_at.utcoffset() is not None)
+    ):
+        photo = PhotoReference(location.message_id, update.photo_id, update.grouped_id, update.edited_at)
     if update.kind is EventKind.REPLY:
         if update.reply_to is None or update.reply_to <= 0 or update.reply_to == location.message_id:
             return None
         return replace(
             base, intent=Intent.COMMENT, mode=mode,
-            reply_to=MessageKey(peer.id, update.reply_to), text=content,
+            reply_to=MessageKey(peer.id, update.reply_to), text=content, photo=photo,
         )
     return replace(
-        base, mode=mode, original=location, grouped_id=update.grouped_id, text=content,
+        base, mode=mode, original=location, grouped_id=update.grouped_id, text=content, photo=photo,
     )
