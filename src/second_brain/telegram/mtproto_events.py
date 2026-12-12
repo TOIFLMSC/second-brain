@@ -1,8 +1,8 @@
 """Translate Telethon's wire objects while preserving the distinction between state and events."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from itertools import pairwise
 
 from telethon import types
 
@@ -79,10 +79,28 @@ class RawUpdate:
     updates: tuple[Update, ...]
 
 
+def unambiguous_positions(updates: Iterable[RawUpdate]) -> tuple[tuple[RawUpdate, ...], bool]:
+    spans: dict[VerifiedRange, RawUpdate] = {}
+    conflicting: set[VerifiedRange] = set()
+    for update in updates:
+        if spans.setdefault(update.coverage, update) != update:
+            conflicting.add(update.coverage)
+    farthest = None
+    for span in sorted(spans):
+        if farthest is not None and farthest.through > span.after:
+            conflicting.update((farthest, span))
+        if farthest is None or farthest.through < span.through:
+            farthest = span
+    return tuple(spans[span] for span in sorted(spans) if span not in conflicting), bool(conflicting)
+
+
 def positioned_peer(raw: object) -> int | None:
     if isinstance(raw, (types.UpdateNewChannelMessage, types.UpdateEditChannelMessage)):
         return channel_id(raw.message)
-    if isinstance(raw, (types.UpdateDeleteChannelMessages, types.UpdateChannelTooLong)):
+    if isinstance(raw, (
+        types.UpdateDeleteChannelMessages, types.UpdateChannelTooLong, types.UpdatePinnedChannelMessages,
+        types.UpdateChannelWebPage,
+    )):
         return raw.channel_id
     return None
 
@@ -90,12 +108,15 @@ def positioned_peer(raw: object) -> int | None:
 def decode_raw(raw: object, peer: Peer, mode: AccessMode, *, now: datetime | None = None) -> RawUpdate | None:
     if positioned_peer(raw) != peer.id or not isinstance(raw, (
         types.UpdateNewChannelMessage, types.UpdateEditChannelMessage, types.UpdateDeleteChannelMessages,
+        types.UpdatePinnedChannelMessages, types.UpdateChannelWebPage,
     )):
         return None
     # Telethon can synthesize UpdateNewChannelMessage without a position during its own catch-up.
     if not 0 < raw.pts_count <= raw.pts <= 2**31 - 1:
         return None
     coverage = VerifiedRange(raw.pts - raw.pts_count, raw.pts)
+    if isinstance(raw, (types.UpdatePinnedChannelMessages, types.UpdateChannelWebPage)):
+        return RawUpdate(peer.id, coverage, ())
     if isinstance(raw, types.UpdateDeleteChannelMessages):
         occurred_at = now or datetime.now(UTC)
         updates = tuple(Update(
@@ -144,8 +165,7 @@ def decode_difference(response: object, peer: Peer, after: int, mode: AccessMode
         return DifferencePage((), after, after, True, usable=False)
 
     complete = bool(response.other_updates or response.new_messages)
-    spans: dict[VerifiedRange, tuple[Update, ...]] = {}
-    conflicting: set[VerifiedRange] = set()
+    positioned_updates = []
     received_at = datetime.now(UTC)
     for raw in response.other_updates:
         positioned = decode_raw(raw, peer, mode, now=received_at)
@@ -153,14 +173,10 @@ def decode_difference(response: object, peer: Peer, after: int, mode: AccessMode
             # Unknown or unpositioned updates are not evidence of a complete interval.
             complete = False
         else:
-            known = spans.setdefault(positioned.coverage, positioned.updates)
-            if known != positioned.updates:
-                conflicting.add(positioned.coverage)
-    for previous, following in pairwise(sorted(spans)):
-        if previous.through > following.after:
-            conflicting.update((previous, following))
+            positioned_updates.append(positioned)
+    clean, conflicting = unambiguous_positions(positioned_updates)
     complete = complete and not conflicting
-    explicit = [item for span, items in spans.items() if span not in conflicting for item in items]
+    explicit = [item for span in clean for item in span.updates]
 
     same_page = {(item.message.message_id, content_state(item)) for item in explicit if item.kind is not EventKind.DELETE}
     snapshots = []

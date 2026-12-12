@@ -11,10 +11,10 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from second_brain.backup import read_key
+from second_brain.telegram.scoped_client import ScopedTelegramClient
 
 HEADER = b"second-brain/telegram-session/v1\0"
 
@@ -70,7 +70,7 @@ async def login() -> None:
     read_key(target.key_path)
     api_id, api_hash = telegram_api()
     session = StringSession()
-    client = TelegramClient(session, api_id, api_hash, receive_updates=False)
+    client = ScopedTelegramClient(session, api_id, api_hash, provisioning=True)
     try:
         prompt_phone = partial(getpass, "Telegram phone number: ")
         prompt_two_step = partial(getpass, "Telegram two-step verification password: ")

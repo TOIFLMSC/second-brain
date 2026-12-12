@@ -1,7 +1,7 @@
 """Owner API for selected Telegram sources and their confirmed coverage."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -529,7 +529,8 @@ def reconcile_source(
 
 def reconcile_binding(
     db: Session, settings: Settings, workspace_id: UUID, source_id: UUID, generation: int,
-    adapter: SourceDirectory,
+    adapter: SourceDirectory, *,
+    receive: Callable[[SourceRule, ResolvedSource, int | None, AccessMode], ReadBatch | None] | None = None,
 ) -> SourceView:
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     binding = editable(db, workspace_id, source_id, generation, snapshot)
@@ -564,7 +565,11 @@ def reconcile_binding(
     anchor = cursor.initial_after if cursor is not None and after is None else None
     db.rollback()
     try:
-        batch = adapter.reconcile(rule, found.peer, generation, after if after is not None else anchor, mode=mode)
+        position = after if after is not None else anchor
+        batch = (
+            receive(rule, found, position, mode) if receive is not None
+            else adapter.reconcile(rule, found.peer, generation, position, mode=mode)
+        )
     except DirectoryError as exc:
         if exc.deletions:
             try:
@@ -580,6 +585,9 @@ def reconcile_binding(
         if exc.reason not in ("rate_limited", "unavailable"):
             apply_access_check(db, settings, workspace_id, source_id, generation, previous, exc.reason)
         raise HTTPException(503, "Telegram could not verify coverage") from exc
+    if batch is None:
+        _, snapshot = checked_journal(db, settings.revocations, workspace_id)
+        return source_view(db, workspace_id, snapshot, source_id)
     if batch.generation != generation:
         raise HTTPException(409, "Source verification changed")
     if batch.peer != found.peer:

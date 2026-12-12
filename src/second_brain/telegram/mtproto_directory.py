@@ -23,6 +23,7 @@ from second_brain.telegram.reader import ReadBatch
 Rpc = Callable[[object], Awaitable[object]]
 PAGE_SIZE = 50
 MAX_PAGES = 4
+TRANSPORT_COOLDOWN_SECONDS = 60
 
 
 class MtprotoDirectory:
@@ -39,6 +40,11 @@ class MtprotoDirectory:
         except errors.FloodWaitError as exc:
             self.retry_after = max(self.retry_after, monotonic() + exc.seconds)
             raise DirectoryError("rate_limited") from None
+        except errors.InvalidBufferError as exc:
+            if exc.code == 429:
+                self.retry_after = max(self.retry_after, monotonic() + TRANSPORT_COOLDOWN_SECONDS)
+                raise DirectoryError("rate_limited") from None
+            raise DirectoryError("unavailable") from None
         except (
             errors.AuthKeyNotFound, errors.AuthKeyUnregisteredError, errors.SessionRevokedError,
             errors.AuthKeyDuplicatedError,
@@ -133,6 +139,7 @@ class MtprotoDirectory:
         address = self.input_channel(channel)
         verified = observed = after
         updates: list[Update] = []
+        has_more = False
         try:
             for _ in range(MAX_PAGES):
                 response = await self.call(functions.updates.GetChannelDifferenceRequest(
@@ -146,6 +153,8 @@ class MtprotoDirectory:
                 verified = page.verified
                 if page.final:
                     break
+            else:
+                has_more = True
             latest = await self.channel(rule.username)
             actual = self.peer(rule.username, latest)
             if actual.id != peer.id:
@@ -159,4 +168,4 @@ class MtprotoDirectory:
             raise
         proof = VerifiedRange(after, verified) if verified > after else None
         return ReadBatch(actual, generation, tuple(updates), verified=proof, observed_through=observed,
-                         track_transport=True, requested_after=after)
+                         track_transport=True, requested_after=after, has_more=has_more)

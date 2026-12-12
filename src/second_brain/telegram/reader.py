@@ -55,6 +55,7 @@ class ReadBatch:
     track_transport: bool = False
     requested_after: int | None = None
     deletions_only: bool = False
+    has_more: bool = False
 
 
 @dataclass(frozen=True)
