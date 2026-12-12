@@ -45,4 +45,12 @@ Creating or correcting an OCR edition queues screenshot analysis. The worker cla
 
 A citation identifies the capture, image hash, OCR version, line number and Unicode offsets within the line. The idea API returns the original box and confidence for the cited version. A newer OCR edition hides dependent proposals from Inbox and blocks new decisions on them while the worker rechecks the evidence. Historical views and previously saved decision receipts keep their original citations while the capture grant permits access. If a correction arrives during analysis, its new generation replaces the old job lease. Any completed provider call still counts toward the token budget.
 
-The [dedicated Telegram reader](telegram.md#local-ocr-for-telegram-photos) can also produce OCR editions for approved native photos, including photos in verified albums. PDF extraction, detecting subsequent changes to web pages and reconsidering earlier refusals remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+The [dedicated Telegram reader](telegram.md#local-ocr-for-telegram-photos) can also produce OCR editions for approved native photos, including photos in verified albums.
+
+## Reconsidering a refusal
+
+The worker checks the latest refusal for the same source, document and project during local publication. The owner reason and return condition stay outside the provider request. A refusal based on a confirmed project constraint stays in effect while that constraint remains in the current confirmed passport. Changing its position in the list does not remove it.
+
+Automatic reconsideration requires an exact quotation covering a standalone matching assertion observed after the refusal. Earlier editions of the document and earlier retained linked documents and screenshots are checked for the same assertion. A quotation inside a larger passage needs manual review because surrounding text can qualify or contradict it. When evidence falls short, the worker stores a reference edition with its citations and an existing insufficient-evidence status. If the newest history is unavailable under the current grant, the new edition stays a reference without exposing the old reason or using an earlier refusal. Previous decisions and their action keys retain their original meaning. The idea API exposes the revisit state, the authorized prior receipt when available and the one-based ordinal of a matching citation.
+
+PDF extraction and detecting subsequent changes to web pages remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

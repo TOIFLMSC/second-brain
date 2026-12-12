@@ -77,6 +77,26 @@ class ProposalContent(Base):
         Index(
             "ix_proposal_contents_evidence", "workspace_id", "source_id", "revision_id", "policy_ref"
         ),
+        ForeignKeyConstraint(
+            ["workspace_id", "previous_decision_id"], ["decisions.workspace_id", "decisions.id"],
+            name="fk_proposal_previous_decision",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version", "return_proof_ordinal"],
+            ["proposal_fragments.workspace_id", "proposal_fragments.idea_id",
+             "proposal_fragments.version", "proposal_fragments.ordinal"],
+            name="fk_proposal_return_proof", deferrable=True, initially="DEFERRED", use_alter=True,
+        ),
+        CheckConstraint(
+            "CASE WHEN revisit_state IS NULL THEN "
+            "previous_decision_id IS NULL AND return_proof_ordinal IS NULL "
+            "WHEN revisit_state = 'condition_observed' THEN "
+            "previous_decision_id IS NOT NULL AND COALESCE(return_proof_ordinal > 0, false) "
+            "WHEN revisit_state = 'constraint_active' THEN "
+            "previous_decision_id IS NOT NULL AND return_proof_ordinal IS NULL "
+            "ELSE revisit_state = 'awaiting_condition' AND return_proof_ordinal IS NULL END",
+            name="proposal_revisit_fields",
+        ),
     )
 
     workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -95,6 +115,9 @@ class ProposalContent(Base):
     ocr_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
     counterargument: Mapped[str | None] = mapped_column(String(2000))
     uncertainty: Mapped[str | None] = mapped_column(String(2000))
+    revisit_state: Mapped[str | None] = mapped_column(String(32))
+    previous_decision_id: Mapped[UUID | None]
+    return_proof_ordinal: Mapped[int | None]
 
 
 class ProposalDocument(Base):

@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from shutil import copyfile
@@ -10,7 +11,15 @@ from alembic import command
 from alembic.config import Config
 from conftest import seeded_capture
 from sqlalchemy import create_engine, text
-from test_analysis import BODY, LinkedFixtureProvider, enqueue, process, seed_projects
+from test_analysis import (
+    BODY,
+    QUOTE,
+    LinkedFixtureProvider,
+    enqueue,
+    process,
+    seed_projects,
+    stored_idea,
+)
 from test_analysis_fetch import fixture_text, public_dns
 from test_capture import send
 from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
@@ -153,17 +162,40 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 client, headers, _, envelope = context
                 seed_projects(context)
                 capture_id = enqueue(context, body=CAPTION)
-                client.app.state.ocr_engine = OCRFixture()
+
+                class SingleLineOCR(OCRFixture):
+                    def recognize(self, image):
+                        result = super().recognize(image)
+                        return replace(result, lines=result.lines[:1])
+
+                client.app.state.ocr_engine = SingleLineOCR()
                 path, _ = upload_ocr(context, capture_id)
                 assert step(context)
                 assert step(context, ocr_runtime(context, OCRProvider()))
+                idea_path = f"/ideas/{stored_idea(context)}"
+                proposal = client.get(idea_path).json()
+                proof = QUOTE.replace("12", "18")
+                decision = client.post("/decisions", headers=headers, json={
+                    "proposal_id": proposal["proposal_id"], "expected_version": 1,
+                    "action_key": str(uuid4()), "reason": "Проверка синтетического импорта отложена.",
+                    "return_condition": proof,
+                })
+                decision.raise_for_status()
                 edited = client.patch(path, headers=headers, json={
-                    "expected_version": 1, "lines": {"1": BODY.replace("12", "18")},
+                    "expected_version": 1, "lines": {"1": proof + "."},
                 })
                 edited.raise_for_status()
+                assert step(context, ocr_runtime(context, OCRProvider()))
+                assert client.get(idea_path).json()["revisit"] == {
+                    "state": "condition_observed", "previous_decision_id": decision.json()["id"],
+                    "return_proof_ordinal": 1,
+                }
                 with source_engine.connect() as conn:
                     assert conn.scalar(text("SELECT count(*) FROM capture_ocr_snapshots")) == 2
                     assert conn.scalar(text("SELECT count(*) FROM proposal_fragments WHERE ocr_version = 1")) == 1
+                    assert conn.scalar(text(
+                        "SELECT count(*) FROM proposal_contents WHERE revisit_state = 'condition_observed'"
+                    )) == 1
                 source_id = envelope["source_id"]
             else:
                 assert send(context, note="synthetic restore body").status_code == 201

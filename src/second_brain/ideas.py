@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.revisit import RevisitState
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
@@ -35,6 +36,12 @@ Description = Annotated[
 Title = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160, pattern=r"^[^\x00]+$")
 ]
+
+
+class RevisitView(BaseModel):
+    state: RevisitState
+    previous_decision_id: UUID | None
+    return_proof_ordinal: int | None
 
 
 class IdeaView(BaseModel):
@@ -66,6 +73,7 @@ class IdeaView(BaseModel):
     analysis_model: str | None
     analysis_schema: str | None
     fragments: list["FragmentView"]
+    revisit: RevisitView | None = None
 
 
 class OCRCitationView(BaseModel):
@@ -233,6 +241,13 @@ def idea_view(
         analysis_model=content.analysis_model,
         analysis_schema=content.analysis_schema,
         fragments=proposal_fragments(db, content),
+        revisit=(
+            RevisitView(
+                state=cast(RevisitState, content.revisit_state),
+                previous_decision_id=content.previous_decision_id,
+                return_proof_ordinal=content.return_proof_ordinal,
+            ) if content.revisit_state is not None else None
+        ),
     )
 
 

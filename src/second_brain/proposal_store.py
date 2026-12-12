@@ -25,6 +25,9 @@ class ProposalText:
     analysis_model: str | None = None
     analysis_schema: str | None = None
     ocr_generation: int = 0
+    revisit_state: str | None = None
+    previous_decision_id: UUID | None = None
+    return_proof_ordinal: int | None = None
 
 
 def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:

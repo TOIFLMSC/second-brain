@@ -20,6 +20,7 @@ from second_brain.analysis.extract import (
 )
 from second_brain.analysis.ocr_evidence import screenshot_fragments
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
+from second_brain.analysis.revisit import revisit_decision
 from second_brain.capture_models import Capture, Revision, Source
 from second_brain.db import Project, ProjectSnapshot
 from second_brain.decision_models import (
@@ -67,6 +68,7 @@ def manual_selection(db: Session, lease: Lease) -> bool:
 def store_grounded(
     db: Session, revision: Revision, drafts: tuple[GroundedProposal, ...],
     runtime: AnalysisRuntime, result: ProviderResult, request: AnalysisInput, generation: int,
+    config: JournalConfig,
 ) -> None:
     for candidate in drafts:
         cited_ocr = {
@@ -112,14 +114,30 @@ def store_grounded(
                 if previous_ocr == cited_ocr:
                     continue
         version = latest.version + 1 if latest is not None else 1
+        revisit = revisit_decision(db, config, revision, request, candidate)
+        reference_only = revisit is not None and revisit.state != "condition_observed"
+        missing = draft.missing_evidence
+        if reference_only:
+            missing = (
+                "Ограничение из прежнего решения действует в текущем паспорте."
+                if revisit is not None and revisit.state == "constraint_active"
+                else "Новые данные требуют сверки с условием возврата."
+            )
         write_proposal(
             db, idea, version, revision_id=revision.id, policy_ref=revision.policy_ref,
             source_order=revision.source_order,
             text=ProposalText(
-                draft.title, draft.benefit, draft.check, draft.missing_evidence,
-                counterargument=draft.counterargument, uncertainty=draft.uncertainty,
+                "Обновление материала по проекту" if reference_only else draft.title,
+                ("Новая редакция сохранена с цитатами." if reference_only else draft.benefit),
+                "Сверить новые данные с предыдущим решением." if reference_only else draft.check,
+                missing,
+                counterargument=None if reference_only else draft.counterargument,
+                uncertainty=None if reference_only else draft.uncertainty,
                 analysis_provider=runtime.provider.name, analysis_model=result.model, analysis_schema=SCHEMA_VERSION,
                 ocr_generation=generation,
+                revisit_state=revisit.state if revisit is not None else None,
+                previous_decision_id=revisit.decision_id if revisit is not None else None,
+                return_proof_ordinal=revisit.proof_ordinal if revisit is not None else None,
             ),
         )
         db.flush()
@@ -272,4 +290,4 @@ def analyze_lease(
             settle(db, lease, state="ready", reason="project_changed", delay=timedelta(seconds=5), refund_attempt=True)
             return
         if complete(db, lease):
-            store_grounded(db, revision, drafts, runtime, result, request, lease.generation)
+            store_grounded(db, revision, drafts, runtime, result, request, lease.generation, config)
