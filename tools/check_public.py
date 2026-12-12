@@ -7,7 +7,6 @@ import subprocess
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-
 LOCAL_DIRS = {".codex", ".agents", ".aws", ".local", ".superpowers", "backups",
               "logs", "exports", "__pycache__", "node_modules"}
 LOCAL_FILES = re.compile(
@@ -34,7 +33,7 @@ MARKDOWN_LINKS = re.compile(
 
 def git(*args):
     return subprocess.run(
-        ["git", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ["git", *args], check=True, capture_output=True
     ).stdout
 
 
