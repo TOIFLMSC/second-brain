@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from threading import Lock
 
 from fastapi import FastAPI, Request
@@ -26,6 +27,8 @@ from second_brain.analysis.ocr import OCREngine, TesseractEngine
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
+from second_brain.telegram import bot
+from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bridge import Bridge, RemoteDirectory
 from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
@@ -58,6 +61,7 @@ def create_app(
     app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)
+    app.include_router(bot.router)
     app.include_router(projects.router)
     app.include_router(captures.router)
     app.include_router(ocr_capture.router)
@@ -88,4 +92,5 @@ def create_app(
 
 def create_default_app() -> FastAPI:
     bridge = Bridge.from_env()
-    return create_app(Settings.from_env(), source_directory=RemoteDirectory(bridge) if bridge else None)
+    settings = replace(Settings.from_env(), personal_bot=BotConfig.from_env())
+    return create_app(settings, source_directory=RemoteDirectory(bridge) if bridge else None)

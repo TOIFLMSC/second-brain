@@ -1,5 +1,6 @@
 """Start the Web acceptance API against an isolated synthetic PostgreSQL schema."""
 
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import ClassVar
 from uuid import UUID, uuid4
 
+import httpx
 import uvicorn
 from alembic import command
 from alembic.config import Config
@@ -22,6 +24,8 @@ from second_brain.capture_models import Grant, Source
 from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.settings import Settings, local_database_url
+from second_brain.telegram.bot_config import BotConfig
+from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
@@ -31,6 +35,7 @@ from second_brain.telegram.reader import ReadBatch
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
 GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
 PASSPHRASE = "synthetic browser fixture phrase"
+PERSONAL_BOT = BotConfig(3201, "fixture_personal_brain_bot", 3202)
 
 
 class FixtureClock(datetime):
@@ -151,6 +156,7 @@ def main() -> None:
                 runtime.render_as_string(hide_password=False),
                 revocations=JournalConfig(journal.path, journal.journal_id),
                 synthetic_proposals=True,
+                personal_bot=PERSONAL_BOT,
             )
             for module in (captures, decisions, ideas, inbox, projects, revoke):
                 module.datetime = FixtureClock
@@ -164,6 +170,26 @@ def main() -> None:
                     raise HTTPException(409, "The fixture clock already advanced")
                 FixtureClock.offset = timedelta(days=7)
                 return {"now": FixtureClock.now(UTC).isoformat()}
+
+            @app.post("/testing/personal-bot-update", include_in_schema=False)
+            def personal_bot_update(body: dict, _: MutationIdentity) -> dict[str, list[int]]:
+                replies = []
+
+                def emulate(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/getUpdates"):
+                        return httpx.Response(200, json={"ok": True, "result": [body]})
+                    if request.url.path.endswith("/sendMessage"):
+                        replies.append(json.loads(request.content)["chat_id"])
+                        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+                    return httpx.Response(404)
+
+                with httpx.Client(
+                    base_url="https://api.telegram.org/synthetic/", transport=httpx.MockTransport(emulate),
+                ) as client:
+                    PersonalBotPoller(
+                        app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
+                    ).poll_once()
+                return {"replies": replies}
 
             uvicorn.run(app, host="127.0.0.1", port=8737, access_log=False)
         finally:

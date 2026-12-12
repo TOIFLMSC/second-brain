@@ -36,3 +36,17 @@ For hosted analysis, also approve the source in the separate [native PDF analysi
 For scanned pages, add the approved source IDs to `SECOND_BRAIN_TELEGRAM_PDF_OCR_SOURCES` and configure `SECOND_BRAIN_OCR_EXECUTABLE` in the reader. These source IDs must also be on the local PDF list. On opting in, the reader can retry text-only jobs that previously returned no usable text. Stored text editions remain intact. Sending OCR text to a model requires the [separate hosted OCR approval](analysis.md#scanned-pdf-pages).
 
 To turn off the pilot, stop the reader and restart the owner API without the two bridge settings. The Telegram account holder can terminate the dedicated session in Telegram's Devices settings.
+
+## Personal bot pairing
+
+Personal pairing uses a dedicated Bot API account and the local owner session. The source reader can continue independently. This implementation verifies the pairing flow with synthetic updates. Sending proposal cards, processing replies to proposals and delivery monitoring are subsequent steps.
+
+1. Apply migration `017_personal_bot` or newer and rerun `python tools/grant_db_runtime.py`.
+2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
+3. Keep `SECOND_BRAIN_PERSONAL_BOT_TOKEN` in the poller environment. The API requires only the three identity settings. Use a dedicated bot without a webhook or another consumer of its updates. When authorized to make a live connection, launch one `uv run --frozen python -m second_brain.telegram.bot_poll`. [Telegram getUpdates](https://core.telegram.org/bots/api#getupdates)
+4. Open **Telegram** in Web. Select **Открыть личного бота**, then **Запустить** in the private chat. Return to the same Web session, select **Проверить привязку**, then **Подтвердить привязку**. The link can be used once within ten minutes or until the issuing Web session ends. [Telegram deep links](https://core.telegram.org/bots/features#deep-linking)
+5. To stop pairing, cancel the pending request or use **Отвязать** for a confirmed connection. Recovered databases require a fresh Web sign-in and pairing.
+
+The poller acknowledges a batch up to the last committed update. It deduplicates recent update IDs after a restart. Receiving the start command consumes the URL token and records the update ID in the same transaction. The token is stored as a digest. The database retains the configured bot and owner IDs, the private chat ID once observed, and recent update IDs and receipt times. If the short acknowledgement in Telegram is uncertain, check the pairing state in Web. The poller does not resend that acknowledgement on redelivery.
+
+Run the local smoke test with `uv run --frozen pytest tests/test_personal_bot.py` and `pnpm --dir web exec playwright test personal-bot.spec.ts` after preparing the disposable PostgreSQL test database, installing Chromium for Playwright and building Web. The browser test uses a local Bot API emulator and intercepts the external Telegram URL.

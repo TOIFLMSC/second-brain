@@ -129,6 +129,8 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "telegram_capture_photos": "SELECT, INSERT",
         "telegram_capture_pdfs": "SELECT, INSERT",
         "telegram_pdf_snapshots": "SELECT, INSERT",
+        "personal_bot_links": "SELECT, INSERT, UPDATE (challenge_digest, session_digest, expires_at, user_id, chat_id), DELETE",
+        "personal_bot_updates": "SELECT, INSERT, DELETE",
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

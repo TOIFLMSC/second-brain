@@ -98,6 +98,9 @@ h3 { font-size: 1rem; }
 .preserve-lines { white-space: pre-wrap; overflow-wrap: anywhere; }
 .case-actions { border-top: 1px solid var(--rule); margin-top: 23px; padding-top: 16px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.telegram-connection { max-width: 43rem; background: var(--surface); border-top: 1px solid var(--rule); padding: 18px 16px; }
+.telegram-connection h2 { margin-bottom: 8px; }
+.telegram-connection .actions { margin-top: 12px; }
 .mobile-back { display: none; }
 .notice { background: var(--alert-paper); color: var(--alert); padding: 12px 14px; margin: 12px 0; border-left: 3px solid var(--alert); }
 .notice p + a, .notice p + button { margin-top: 7px; }

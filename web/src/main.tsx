@@ -7,6 +7,7 @@ import { Inbox, CaptureForm } from "./Inbox";
 import { Compare, Finding } from "./Idea";
 import { DecisionEntry, DecisionJournal } from "./Decisions";
 import { Projects } from "./Projects";
+import { PersonalBot } from "./PersonalBot";
 import { AddSource, Sources } from "./Sources";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
@@ -50,7 +51,7 @@ function Login({ expired, signIn }: { expired: boolean; signIn: (session: Sessio
 
 const tabs = [
   ["inbox", "Входящие"], ["projects", "Проекты"], ["journal", "Решения"],
-  ["sources", "Источники"],
+  ["sources", "Источники"], ["telegram", "Telegram"],
 ] as const;
 
 function App() {
@@ -59,7 +60,7 @@ function App() {
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
     : ["sources", "source", "source-add"].includes(view) ? "sources"
-    : view === "projects" ? view : "inbox";
+    : view === "projects" || view === "telegram" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
   const [boot, retry] = useState(0);
   const [coverage, recheck] = useState(0);
@@ -128,6 +129,7 @@ function App() {
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {(view === "sources" || view === "source") && <Sources key={location} id={view === "source" ? id : ""} />}
         {view === "source-add" && <AddSource key={location} />}
+        {view === "telegram" && <PersonalBot key={location} />}
       </ClientProvider>}
     </main>
   </>;

@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.engine import URL, make_url
 
 from second_brain.revocation_journal import JournalConfig
+from second_brain.telegram.bot_config import BotConfig
 
 
 def local_database_url(value: str) -> URL:
@@ -50,6 +51,7 @@ class Settings:
     telegram_photo_sources: frozenset[UUID] = frozenset()
     telegram_pdf_sources: frozenset[UUID] = frozenset()
     telegram_pdf_ocr_sources: frozenset[UUID] = frozenset()
+    personal_bot: BotConfig | None = None
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
