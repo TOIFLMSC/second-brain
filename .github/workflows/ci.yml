@@ -17,16 +17,69 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - run: python3.12 -m unittest discover -s tests
+      - run: python3.12 -m unittest discover -s tests -p test_public.py
       - run: python3.12 tools/check_public.py
+      - run: python3.12 tools/check_cases.py fixtures/demo.jsonl
+
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      db:
+        image: postgres:17.12-bookworm
+        env:
+          POSTGRES_DB: second_brain_test
+          POSTGRES_USER: sb_ci
+          POSTGRES_PASSWORD: local-ci-fixture
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U sb_ci -d second_brain_test"
+          --health-interval 3s --health-timeout 3s --health-retries 10
+    env:
+      SECOND_BRAIN_DATABASE_URL: postgresql+psycopg://sb_ci:local-ci-fixture@127.0.0.1:5432/second_brain_test
+      SECOND_BRAIN_TEST_DATABASE_URL: postgresql+psycopg://sb_ci:local-ci-fixture@127.0.0.1:5432/second_brain_test
+      SECOND_BRAIN_TEST_RUNTIME_PASSWORD: local-ci-runtime
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: |
+          python3.12 -m venv "$RUNNER_TEMP/uv-tool"
+          "$RUNNER_TEMP/uv-tool/bin/python" -m pip install uv==0.13.11
+          echo "$RUNNER_TEMP/uv-tool/bin" >> "$GITHUB_PATH"
+      - run: uv sync --frozen --python 3.12
+      - run: uv run --frozen alembic upgrade head
+      - name: Create restricted test role
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.db.id }}
+        run: >-
+          docker exec "$POSTGRES_CONTAINER" psql -U sb_ci -d second_brain_test
+          -v ON_ERROR_STOP=1 -c "CREATE ROLE sb_runtime LOGIN NOSUPERUSER
+          NOCREATEDB NOCREATEROLE PASSWORD 'local-ci-runtime'"
+      - name: Expose matching PostgreSQL backup tools
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.db.id }}
+        run: |
+          tools="$RUNNER_TEMP/second-brain-pg"
+          mkdir -p "$tools"
+          for tool in pg_dump pg_restore; do
+            printf '#!/usr/bin/env bash\nexec docker exec -i -e PGHOST -e PGPORT -e PGUSER -e PGDATABASE -e PGPASSWORD -e PGCONNECT_TIMEOUT -e PGCLIENTENCODING -e PGPASSFILE %q %q "$@"\n' "$POSTGRES_CONTAINER" "$tool" > "$tools/$tool"
+            chmod +x "$tools/$tool"
+          done
+          printf 'SECOND_BRAIN_PG_BIN_DIR=%s\n' "$tools" >> "$GITHUB_ENV"
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen mypy src
+      - run: uv run --frozen pytest -q
 
   ci-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     if: always()
-    needs: [public]
+    needs: [public, backend]
     steps:
       - name: Require successful checks
         env:
           PUBLIC_RESULT: ${{ needs.public.result }}
-        run: test "$PUBLIC_RESULT" = success
+          BACKEND_RESULT: ${{ needs.backend.result }}
+        run: test "$PUBLIC_RESULT" = success && test "$BACKEND_RESULT" = success
