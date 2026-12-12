@@ -130,8 +130,19 @@ def verify_repeat(
 def decline_proposal(
     body: DeclineRequest, db: Db, identity: MutationIdentity, request: Request, response: Response
 ) -> DecisionView:
-    workspace_id = identity.workspace_id
-    config = settings_for(request).revocations
+    result, created = record_decline(db, settings_for(request).revocations, identity.workspace_id, body)
+    response.headers["Cache-Control"] = "no-store"
+    if created:
+        db.commit()
+    else:
+        response.status_code = 200
+    return result
+
+
+def record_decline(
+    db: Session, config: JournalConfig | None, workspace_id: UUID, body: DeclineRequest
+) -> tuple[DecisionView, bool]:
+    """Record an authorized decline inside the caller's transaction."""
     proposal = db.scalar(
         select(Proposal).where(Proposal.workspace_id == workspace_id, Proposal.id == body.proposal_id)
     )
@@ -151,10 +162,8 @@ def decline_proposal(
     if proposal.version != body.expected_version:
         raise HTTPException(409, {"code": "stale_proposal", "current_version": latest.version})
     existing = stored_decision(db, workspace_id, body.action_key)
-    response.headers["Cache-Control"] = "no-store"
     if existing is not None:
-        response.status_code = 200
-        return verify_repeat(db, existing, idea, body, content)
+        return verify_repeat(db, existing, idea, body, content), False
     if latest.version != proposal.version:
         raise HTTPException(409, {"code": "stale_proposal", "current_version": latest.version})
     if content.missing_evidence is not None:
@@ -183,8 +192,7 @@ def decline_proposal(
         existing = stored_decision(db, workspace_id, body.action_key)
         if existing is None:
             raise HTTPException(409, "A decision already exists for this proposal")
-        response.status_code = 200
-        return verify_repeat(db, existing, idea, body, content)
+        return verify_repeat(db, existing, idea, body, content), False
     db.add(
         DecisionDetail(
             workspace_id=workspace_id,
@@ -195,9 +203,7 @@ def decline_proposal(
         )
     )
     db.flush()
-    view = view_decision(db, receipt, idea, content)
-    db.commit()
-    return view
+    return view_decision(db, receipt, idea, content), True
 
 
 @router.get("")

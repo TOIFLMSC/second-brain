@@ -87,7 +87,7 @@ def lock_project(db: Session, workspace_id: UUID, project_id: UUID) -> Project:
     project = db.scalar(
         select(Project).where(
             Project.workspace_id == workspace_id, Project.id == project_id
-        ).with_for_update()
+        ).with_for_update().execution_options(populate_existing=True)
     )
     if project is None:
         raise HTTPException(404, "Project not found")
