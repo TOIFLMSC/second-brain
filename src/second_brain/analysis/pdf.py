@@ -27,7 +27,7 @@ async def extract_pdf_pages(data: bytes | bytearray) -> list[str] | None:
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-m", "second_brain.analysis.pdf",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        env=environment, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         async with asyncio.timeout(PDF_PARSE_SECONDS):
