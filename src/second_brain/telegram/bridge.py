@@ -48,7 +48,7 @@ class RemoteDirectory:
     def post(self, endpoint: str, payload: dict[str, object]) -> tuple[int, dict[str, Any]]:
         with httpx.Client(
             base_url=self.bridge.url, transport=self.transport, trust_env=False, follow_redirects=False,
-            timeout=httpx.Timeout(90, connect=2), headers={KEY_HEADER: self.bridge.key},
+            timeout=httpx.Timeout(140, connect=2), headers={KEY_HEADER: self.bridge.key},
         ) as client:
             response = client.post(endpoint, json=payload)
         result = response.json()

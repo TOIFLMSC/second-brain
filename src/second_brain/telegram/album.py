@@ -4,6 +4,26 @@ from dataclasses import dataclass
 
 from second_brain.telegram.normalize import Intent, Observation
 
+MAX_ALBUM_MEMBERS = 10
+
+
+@dataclass(frozen=True)
+class PendingPart:
+    message_id: int
+    first: int
+    latest: int
+    intent: str
+    revision_order: int | None
+    edited_at: str | None
+
+
+@dataclass(frozen=True)
+class AlbumProbe:
+    grouped_id: int
+    through: int
+    member_ids: tuple[int, ...]
+    pending: tuple[PendingPart, ...]
+
 
 @dataclass(frozen=True)
 class Album:

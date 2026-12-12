@@ -24,10 +24,11 @@ from second_brain.policy import AccessMode
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
 from second_brain.sources import reconcile_binding
+from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.bridge import KEY_HEADER, SOURCE, Bridge
 from second_brain.telegram.directory import DirectoryError, ResolvedSource, SourceDirectory
 from second_brain.telegram.mtproto_directory import TRANSPORT_COOLDOWN_SECONDS, MtprotoDirectory
-from second_brain.telegram.normalize import Peer, SourceRule, public_handle
+from second_brain.telegram.normalize import Peer, SourceRule, Update, public_handle
 from second_brain.telegram.passive import PassiveReader
 from second_brain.telegram.reader import ReadBatch
 from second_brain.telegram.scoped_client import ScopedTelegramClient
@@ -92,6 +93,13 @@ class LoopDirectory:
     ) -> ReadBatch:
         return asyncio.run_coroutine_threadsafe(
             self.client.reconcile(rule, peer, generation, after, mode=mode), self.loop,
+        ).result()
+
+    def confirm_album(
+        self, rule: SourceRule, peer: Peer, probe: AlbumProbe, *, mode: AccessMode,
+    ) -> tuple[Update, ...] | None:
+        return asyncio.run_coroutine_threadsafe(
+            self.client.confirm_album(rule, peer, probe, mode=mode), self.loop,
         ).result()
 
 

@@ -1,7 +1,7 @@
 """Persist closed album snapshots through the existing capture pipeline."""
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -10,15 +10,50 @@ from sqlalchemy import func, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Capture, Document, Revision
+from second_brain.capture_models import Capture, Cursor, Document, Revision
 from second_brain.captures import Envelope, capture, digest
 from second_brain.policy import AccessMode, CaptureScope
 from second_brain.revocation_journal import JournalConfig
-from second_brain.telegram.album import Album
+from second_brain.telegram.album import MAX_ALBUM_MEMBERS, Album, AlbumProbe, PendingPart
 from second_brain.telegram.models import TelegramAlbumPart
 from second_brain.telegram.normalize import Intent, MessageKey, Observation, Peer
 
 PartKey = tuple[int, AccessMode, str | None]
+
+
+def probe_key(probe: AlbumProbe) -> str:
+    return digest(asdict(probe))
+
+
+def saturated_albums(
+    db: Session, scope: CaptureScope, cursor: Cursor, *, only_group: int | None = None,
+) -> tuple[AlbumProbe, ...]:
+    through = cursor.transport_through
+    if through is None or not cursor.unsettled_albums:
+        return ()
+    groups = {int(group): marker for group, marker in cursor.unsettled_albums.items()
+              if only_group is None or only_group == int(group)}
+    if not groups:
+        return ()
+    part = TelegramAlbumPart
+    known: dict[int, set[int]] = {group: set() for group in groups}
+    for group, message in db.execute(select(part.grouped_id, part.message_id).where(
+        part.workspace_id == scope.workspace_id, part.source_id == scope.source_id,
+        part.policy_ref == scope.policy_ref, part.grouped_id.in_(groups),
+    )):
+        known[group].add(message)
+    probes = []
+    for group, marker in sorted(groups.items()):
+        members = known[group] | {int(message) for message in marker}
+        if len(members) != MAX_ALBUM_MEMBERS or any(item["latest"] > through for item in marker.values()):
+            continue
+        pending = tuple(sorted((
+            PendingPart(int(message), item["first"], item["latest"], item["intent"],
+                        item.get("revision_order"), item.get("edited_at"))
+            for message, item in marker.items()
+        ), key=lambda item: item.message_id))
+        probes.append(AlbumProbe(group, through, tuple(sorted(members)), pending))
+    return tuple(probes)
 
 
 def signature(parts: Sequence[Observation]) -> tuple[PartKey, ...]:
@@ -84,7 +119,7 @@ def capture_album(
     album = Album(peer.id, grouped_id, parts=previous)
     editions = [replace(
         member, position=member.revision_order if member.revision_order is not None else member.position,
-        first_possible_position=None, revision_order=None,
+        first_possible_position=None, revision_order=None, edited_at=None,
     ) for member in observations]
     for part in sorted(editions, key=lambda member: member.position):
         album = album.apply(part)

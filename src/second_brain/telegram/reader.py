@@ -22,7 +22,12 @@ from second_brain.revoke import (
     publication_deleted,
 )
 from second_brain.source_access import load_grant, lock_source, lock_telegram_peer
-from second_brain.telegram.album_store import capture_album, remember_grouped_action
+from second_brain.telegram.album import AlbumProbe
+from second_brain.telegram.album_store import (
+    capture_album,
+    remember_grouped_action,
+    saturated_albums,
+)
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, TelegramObservation
 from second_brain.telegram.normalize import (
@@ -56,6 +61,7 @@ class ReadBatch:
     requested_after: int | None = None
     deletions_only: bool = False
     has_more: bool = False
+    album_probe: AlbumProbe | None = None
 
 
 @dataclass(frozen=True)
@@ -189,6 +195,31 @@ def verified_group(
         and positions.get(message, -1) >= member["latest"]
         for message, member in marker.items()
     )
+
+
+def check_album_replay(
+    db: Session, scope: CaptureScope, cursor: Cursor, batch: ReadBatch, probe: AlbumProbe,
+) -> None:
+    if (
+        not batch.track_transport or batch.verified is not None or probe.through != batch.requested_after
+        or saturated_albums(db, scope, cursor, only_group=probe.grouped_id) != (probe,)
+    ):
+        raise CoverageChanged("Album membership changed during verification")
+    pending = {item.message_id: item for item in probe.pending}
+    if len(batch.updates) != len(pending) or {item.message.message_id for item in batch.updates} != pending.keys():
+        raise CoverageChanged("Album verification did not replay the exact pending members")
+    for update in batch.updates:
+        expected = pending[update.message.message_id]
+        if update.edited_at is not None and update.edited_at.utcoffset() is None:
+            raise CoverageChanged("Album member revision time has no timezone")
+        edited_at = update.edited_at.astimezone(UTC).isoformat() if update.edited_at is not None else None
+        if (
+            update.kind is EventKind.DELETE or update.grouped_id != probe.grouped_id
+            or update.position != expected.latest or update.first_possible_position != expected.first
+            or update.revision_order != (expected.revision_order or 1)
+            or edited_at != expected.edited_at
+        ):
+            raise CoverageChanged("Album verification did not replay the recorded member revision")
 
 
 def remember_observation(
@@ -332,7 +363,9 @@ def read_batch(
     if any(update.message.peer_id != batch.peer.id for update in batch.updates):
         return ReadResult(None, stopped="peer_mismatch")
     # This durable denial precedes the PostgreSQL transaction, including eventual ingest rollback.
-    cleaned = apply_deletions(db, journal, snapshot, batch)
+    # Album snapshots only rehydrate known members. They do not prove new deletion associations.
+    deletion_batch = replace(batch, updates=()) if batch.album_probe is not None else batch
+    cleaned = apply_deletions(db, journal, snapshot, deletion_batch)
     if stale:
         if cleaned:
             return ReadResult(None, stopped="settings_changed")
@@ -373,6 +406,9 @@ def read_batch(
             current_after = int(cursor.confirmed_through) if cursor.confirmed_through is not None else cursor.initial_after
         if batch.requested_after != current_after:
             raise CoverageChanged("Source coverage advanced during verification")
+    probe = batch.album_probe
+    if probe is not None:
+        check_album_replay(db, scope, cursor, batch, probe)
     unsettled: dict[str, dict[str, PendingAlbumMember]] = {}
     if cursor.confirmed_through is None and cursor.highest_seen is None and batch.start_after is not None:
         coverage = Coverage(batch.start_after, batch.start_after)
@@ -401,6 +437,8 @@ def read_batch(
         normalized = normalize(event, rule, batch.peer, mode)
         if normalized is not None:
             normalized_updates.append(normalized)
+    if probe is not None and len(normalized_updates) != len(probe.pending):
+        raise CoverageChanged("An album member is no longer available for this scope")
     verify_membership(db, scope, unsettled, normalized_updates)
     changes = []
     groups: dict[int, list[Observation]] = {}
@@ -415,14 +453,20 @@ def read_batch(
         first = item.first_possible_position if item.first_possible_position is not None else item.position
         if not 0 < first <= item.position:
             raise CoverageChanged("Album observation has an invalid coverage window")
-        marker[message] = {
-            "first": min(previous["first"], first) if previous else first,
-            "latest": max(previous["latest"], item.position) if previous else item.position,
-            "intent": item.intent.value,
+        details: PendingAlbumMember = previous.copy() if previous else {
+            "first": first, "latest": item.position, "intent": item.intent.value,
         }
+        details["first"] = min(details["first"], first)
+        details["latest"] = max(details["latest"], item.position)
+        if item.revision_order is not None and item.revision_order >= details.get("revision_order", 0):
+            details["revision_order"] = item.revision_order
+            details["edited_at"] = item.edited_at.astimezone(UTC).isoformat() if item.edited_at is not None else None
+        marker[message] = details
     for grouped_id, observations in groups.items():
         marker = unsettled[str(grouped_id)]
-        if not verified_group(grouped_id, observations, marker, batch):
+        if (probe is None or probe.grouped_id != grouped_id) and not verified_group(
+            grouped_id, observations, marker, batch,
+        ):
             continue
         publications = [item for item in observations if item.intent is Intent.PUBLICATION]
         if publications:
@@ -494,4 +538,6 @@ def read_batch(
     cursor.has_gap = coverage.gap is not None
     cursor.verified_later = [[span.after, span.through] for span in coverage.verified_later]
     cursor.unsettled_albums = unsettled or None
+    if cursor.album_attempts:
+        cursor.album_attempts = {group: key for group, key in cursor.album_attempts.items() if group in unsettled} or None
     return ReadResult(coverage, accepted, repeats)

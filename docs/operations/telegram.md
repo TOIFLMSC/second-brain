@@ -15,4 +15,6 @@ Set `SECOND_BRAIN_TELEGRAM_PASSIVE=1` in the reader's environment to receive bac
 
 The pilot does not download media or discover additional collection authors. Topic discovery is limited to the first response. An old binding without a registration position needs an explicit access recheck to start from a current position. If Telegram truncates a difference or an album has no independently confirmed member list, the coverage panel keeps the gap visible. The reader can keep checking subsequent updates after an open album where the underlying Telegram interval was confirmed.
 
+The reader can confirm an album once it knows ten distinct member message IDs, the [documented Telegram limit](https://core.telegram.org/api/files#albums-grouped-media). It re-reads those IDs at the saved channel position and checks that every member belongs to the selected scope. The snapshot does not advance transport coverage. Albums below the limit still need independent membership evidence. A manual coverage check can retry earlier album checks, while the background reader gives albums that have not yet been checked priority.
+
 To turn off the pilot, stop the reader and restart the owner API without the two bridge settings. The Telegram account holder can terminate the dedicated session in Telegram's Devices settings.

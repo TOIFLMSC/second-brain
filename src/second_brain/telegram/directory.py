@@ -5,6 +5,7 @@ from typing import Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from second_brain.policy import AccessMode
+from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.normalize import Peer, Role, SourceRule, Update
 from second_brain.telegram.reader import ReadBatch
 
@@ -30,6 +31,7 @@ class DirectoryError(Exception):
     def __init__(
         self, reason: Literal[
             "not_public", "session_expired", "rate_limited", "unavailable", "scope_unavailable", "address_reassigned",
+            "copy_restricted", "message_copy_restricted",
         ], *, deletions: tuple[Update, ...] = (),
     ) -> None:
         super().__init__(reason)
@@ -46,6 +48,14 @@ class SourceDirectory(Protocol):
         mode: AccessMode = AccessMode.REFERENCE,
     ) -> ReadBatch:
         """Return updates and a verified range, with a starting position for a new scope."""
+
+
+@runtime_checkable
+class AlbumDirectory(Protocol):
+    def confirm_album(
+        self, rule: SourceRule, peer: Peer, probe: AlbumProbe, *, mode: AccessMode,
+    ) -> tuple[Update, ...] | None:
+        """Rehydrate a proven roster at the saved transport position."""
 
 
 @runtime_checkable

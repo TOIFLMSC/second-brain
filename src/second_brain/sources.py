@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import Capture, Cursor, Grant, Revision, Source
+from second_brain.capture_models import AlbumAttempt, Capture, Cursor, Grant, Revision, Source
 from second_brain.db import Db
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
 from second_brain.revocation_journal import JournalSnapshot
@@ -27,8 +27,10 @@ from second_brain.source_access import (
     lock_telegram_peer,
     telegram_scope_id,
 )
+from second_brain.telegram.album_store import probe_key, saturated_albums
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.directory import (
+    AlbumDirectory,
     DirectoryError,
     RegisteredDirectory,
     ResolvedSource,
@@ -475,6 +477,7 @@ def edit_source(
                 cursor.initial_after = found.start_after
                 cursor.transport_through = None
                 cursor.unsettled_albums = None
+                cursor.album_attempts = None
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
     return result
@@ -531,6 +534,7 @@ def reconcile_binding(
     db: Session, settings: Settings, workspace_id: UUID, source_id: UUID, generation: int,
     adapter: SourceDirectory, *,
     receive: Callable[[SourceRule, ResolvedSource, int | None, AccessMode], ReadBatch | None] | None = None,
+    retry_albums: Callable[[], None] | None = None,
 ) -> SourceView:
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     binding = editable(db, workspace_id, source_id, generation, snapshot)
@@ -587,7 +591,10 @@ def reconcile_binding(
         raise HTTPException(503, "Telegram could not verify coverage") from exc
     if batch is None:
         _, snapshot = checked_journal(db, settings.revocations, workspace_id)
-        return source_view(db, workspace_id, snapshot, source_id)
+        result = source_view(db, workspace_id, snapshot, source_id)
+        if result.generation != generation:
+            raise HTTPException(409, "Source settings changed")
+        return confirm_registered_albums(db, settings, result, workspace_id, found, adapter, retry_albums)
     if batch.generation != generation:
         raise HTTPException(409, "Source verification changed")
     if batch.peer != found.peer:
@@ -610,7 +617,93 @@ def reconcile_binding(
     db.commit()
     if outcome.stopped in ("revoked", "source_unavailable", "grant_unavailable", "paused"):
         raise HTTPException(409, "Source is not available for reconciliation")
-    return result
+    return confirm_registered_albums(db, settings, result, workspace_id, found, adapter, retry_albums)
+
+
+def confirm_registered_albums(
+    db: Session, settings: Settings, source: SourceView, workspace_id: UUID,
+    found: ResolvedSource, adapter: SourceDirectory, retry_albums: Callable[[], None] | None,
+) -> SourceView:
+    if not isinstance(adapter, AlbumDirectory) or source.coverage is None or source.coverage.gap_after is None:
+        return source
+    lock_source(db, workspace_id, source.id)
+    _, snapshot = checked_journal(db, settings.revocations, workspace_id)
+    binding = editable(db, workspace_id, source.id, source.generation, snapshot)
+    rule = current_rule(binding)
+    scope = CaptureScope(workspace_id, source.id, binding.policy_ref)
+    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
+    if rule.paused or mode is AccessMode.DENY or cursor is None or cursor.generation != source.generation:
+        db.rollback()
+        return source
+    probes = saturated_albums(db, scope, cursor)
+    attempts = cursor.album_attempts or {}
+    never_attempted: AlbumAttempt = {"key": "", "through": -1}
+    candidates = sorted((
+        probe for probe in probes if attempts.get(str(probe.grouped_id), never_attempted)["key"] != probe_key(probe)
+    ), key=lambda probe: attempts.get(str(probe.grouped_id), never_attempted)["through"])
+    if not candidates and probes and retry_albums is None:
+        # A manual check can revisit an unchanged group after one pass over the backlog.
+        cursor.album_attempts = None
+        db.commit()
+        candidates = list(probes)
+    else:
+        db.rollback()
+    if not candidates:
+        return source
+    if len(candidates) > 2 and retry_albums is not None:
+        retry_albums()
+    for candidate in candidates[:2]:
+        lock_source(db, workspace_id, source.id)
+        _, snapshot = checked_journal(db, settings.revocations, workspace_id)
+        current = editable(db, workspace_id, source.id, source.generation, snapshot)
+        cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
+        mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+        if current.paused or mode is AccessMode.DENY or cursor is None:
+            db.rollback()
+            break
+        if saturated_albums(db, scope, cursor, only_group=candidate.grouped_id) != (candidate,):
+            db.rollback()
+            continue
+        db.rollback()
+        try:
+            updates = adapter.confirm_album(rule, found.peer, candidate, mode=mode)
+        except DirectoryError as exc:
+            if exc.reason not in ("rate_limited", "unavailable"):
+                return apply_access_check(
+                    db, settings, workspace_id, source.id, source.generation, None, exc.reason,
+                )
+            if retry_albums is not None:
+                retry_albums()
+            break
+        if updates is None:
+            lock_source(db, workspace_id, source.id)
+            cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
+            if cursor is not None and cursor.generation == source.generation and saturated_albums(
+                db, scope, cursor, only_group=candidate.grouped_id,
+            ) == (candidate,):
+                cursor.album_attempts = (cursor.album_attempts or {}) | {
+                    str(candidate.grouped_id): {"key": probe_key(candidate), "through": candidate.through},
+                }
+                db.commit()
+            else:
+                db.rollback()
+            continue
+        try:
+            result = read_batch(db, workspace_id, source.id, settings.revocations, ReadBatch(
+                found.peer, source.generation, updates, track_transport=True, requested_after=candidate.through,
+                album_probe=candidate,
+            ))
+        except CoverageChanged:
+            db.rollback()
+            if retry_albums is not None:
+                retry_albums()
+            break
+        db.commit()
+        if result.stopped is not None:
+            break
+    _, snapshot = checked_journal(db, settings.revocations, workspace_id)
+    return source_view(db, workspace_id, snapshot, source.id)
 
 
 @router.get("/{source_id}/preview")

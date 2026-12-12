@@ -132,13 +132,22 @@ def read_target(
     db: Session, settings: Settings, adapter: SourceDirectory, target: Target,
     pushed: PushBatch | None,
 ) -> bool:
+    album_retry = False
+
+    def schedule_albums() -> None:
+        nonlocal album_retry
+        album_retry = True
+
     if pushed is not None:
         def receive(rule: SourceRule, found: ResolvedSource, after: int | None, mode: AccessMode) -> ReadBatch | None:
             return pushed.receive(rule, found, after, mode, generation=target.generation)
 
-        reconcile_binding(db, settings, target.workspace_id, target.source_id, target.generation, adapter, receive=receive)
+        reconcile_binding(
+            db, settings, target.workspace_id, target.source_id, target.generation, adapter,
+            receive=receive, retry_albums=schedule_albums,
+        )
         if pushed.gap_through is None:
-            return False
+            return album_retry
         if not pushed.immediate_recovery:
             return True
 
@@ -156,8 +165,11 @@ def read_target(
         has_more = batch.has_more
         return replace(batch, observed_through=max(remote, batch.observed_through or after))
 
-    reconcile_binding(db, settings, target.workspace_id, target.source_id, target.generation, adapter, receive=recover)
-    return has_more
+    reconcile_binding(
+        db, settings, target.workspace_id, target.source_id, target.generation, adapter,
+        receive=recover, retry_albums=schedule_albums,
+    )
+    return has_more or album_retry
 
 
 class PassiveReader:

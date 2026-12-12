@@ -69,6 +69,7 @@ def decode_message(
         actor_id=actor_id, topic_id=topic, text=body, forwarded=forwarded, original=original,
         reply_to=reply_to, grouped_id=message.grouped_id, copy_protected=protected,
         revision_order=revision_order, first_possible_position=first_possible_position,
+        edited_at=message.edit_date,
     )
 
 

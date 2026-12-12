@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from uuid import UUID
 
 from sqlalchemy import (
@@ -52,6 +52,13 @@ class PendingAlbumMember(TypedDict):
     first: int
     latest: int
     intent: str
+    revision_order: NotRequired[int]
+    edited_at: NotRequired[str | None]
+
+
+class AlbumAttempt(TypedDict):
+    key: str
+    through: int
 
 
 class Cursor(Base):
@@ -72,6 +79,7 @@ class Cursor(Base):
     highest_seen: Mapped[int | None] = mapped_column(BigInteger)
     verified_later: Mapped[list[list[int]] | None] = mapped_column(JSONB)
     unsettled_albums: Mapped[dict[str, dict[str, PendingAlbumMember]] | None] = mapped_column(JSONB)
+    album_attempts: Mapped[dict[str, AlbumAttempt] | None] = mapped_column(JSONB)
     generation: Mapped[int | None]
 
 

@@ -1,14 +1,17 @@
 """Bounded Telegram metadata and reconciliation calls for the dedicated reader."""
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import UTC
 from time import monotonic
 
 from telethon import errors, functions, types
 
 from second_brain.policy import AccessMode
+from second_brain.telegram.album import MAX_ALBUM_MEMBERS, AlbumProbe
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
-from second_brain.telegram.mtproto_events import decode_difference
+from second_brain.telegram.mtproto_events import channel_id, decode_difference, decode_message
 from second_brain.telegram.normalize import (
     EventKind,
     Peer,
@@ -16,6 +19,7 @@ from second_brain.telegram.normalize import (
     Role,
     SourceRule,
     Update,
+    normalize,
     public_handle,
 )
 from second_brain.telegram.reader import ReadBatch
@@ -122,6 +126,73 @@ class MtprotoDirectory:
                                    if isinstance(topic, types.ForumTopic) and topic.id > 0 and not topic.hidden)
         return ResolvedSource(peer, channel.title, roles, self.account_id if Role.COLLECTION in roles else None,
                               topics=topics, start_after=start)
+
+    async def confirm_album(
+        self, rule: SourceRule, peer: Peer, probe: AlbumProbe, *, mode: AccessMode,
+    ) -> tuple[Update, ...] | None:
+        members = set(probe.member_ids)
+        if (
+            len(probe.member_ids) != MAX_ALBUM_MEMBERS or len(members) != MAX_ALBUM_MEMBERS
+            or any(not 0 < message <= 2**31 - 1 for message in members)
+            or {item.message_id for item in probe.pending} - members
+        ):
+            return None
+        channel = await self.album_channel(rule, peer)
+        response = await self.call(functions.channels.GetMessagesRequest(
+            self.input_channel(channel), [types.InputMessageID(message) for message in probe.member_ids],
+        ))
+        await self.album_channel(rule, peer)
+        if (
+            not isinstance(response, types.messages.ChannelMessages) or response.inexact
+            or response.pts != probe.through or response.count != MAX_ALBUM_MEMBERS
+        ):
+            return None
+        found = {}
+        for message in response.messages:
+            if (
+                isinstance(message, (types.MessageEmpty, types.MessageService))
+                or not isinstance(message, types.Message) or channel_id(message) != peer.id
+                or message.id not in members or message.id in found or message.grouped_id != probe.grouped_id
+                or not isinstance(message.media, (types.MessageMediaPhoto, types.MessageMediaDocument))
+            ):
+                return None
+            metadata = decode_message(message, peer, probe.through, AccessMode.REFERENCE, revision_order=1)
+            if metadata is None or normalize(
+                replace(metadata, copy_protected=False), rule, peer, AccessMode.REFERENCE,
+            ) is None:
+                return None
+            if metadata.copy_protected:
+                raise DirectoryError("message_copy_restricted")
+            found[message.id] = message
+        if found.keys() != members:
+            return None
+        updates = []
+        for item in probe.pending:
+            message = found[item.message_id]
+            edit = message.edit_date
+            if edit is not None and (item.revision_order is None or edit.utcoffset() is None):
+                return None
+            if (edit.astimezone(UTC).isoformat() if edit is not None else None) != item.edited_at:
+                return None
+            decoded = decode_message(
+                message, peer, item.latest, mode, revision_order=item.revision_order or 1,
+                first_possible_position=item.first,
+            )
+            if decoded is None:
+                return None
+            updates.append(decoded)
+        return tuple(updates)
+
+    async def album_channel(self, rule: SourceRule, peer: Peer) -> types.Channel:
+        channel = await self.channel(rule.username)
+        actual = self.peer(rule.username, channel)
+        if actual.id != peer.id:
+            raise DirectoryError("address_reassigned")
+        if actual.copy_protected:
+            raise DirectoryError("copy_restricted")
+        if actual != peer or rule.role not in self.roles(channel):
+            raise DirectoryError("scope_unavailable")
+        return channel
 
     async def reconcile(
         self, rule: SourceRule, peer: Peer, generation: int, after: int | None, *,
