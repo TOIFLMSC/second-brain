@@ -12,10 +12,13 @@ function casePath(id: string, version?: number | string | null) {
 function Article({ children, query, ready }: PropsWithChildren<{ query: URLSearchParams; ready: boolean }>) {
   const { back, location } = useNavigation();
   const card = useRef<HTMLElement>(null);
-  const from = query.get("from") === "entry" && query.get("decision") ? "entry" : "inbox";
+  const origin = query.get("from");
+  const from = origin === "entry" && query.get("decision") ? "entry"
+    : origin === "journal" || origin === "telegram" ? origin : "inbox";
   const destination = from === "entry"
     ? locationFor("entry", { id: query.get("decision"), q: query.get("q"), date: query.get("date") })
-    : locationFor("inbox", { project: query.get("project") });
+    : from === "journal" ? locationFor("journal", { q: query.get("q") })
+    : from === "telegram" ? locationFor("telegram") : locationFor("inbox", { project: query.get("project") });
   const exit = () => back(destination, from);
   useLayoutEffect(() => {
     const view = new URLSearchParams(location).get("view");
@@ -31,9 +34,9 @@ function Article({ children, query, ready }: PropsWithChildren<{ query: URLSearc
     }
   }}>
     <div className="case-inner">
-      <Link className="mobile-back" href={destination} onClick={(event) => {
+      <Link className={from === "journal" || from === "telegram" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
         event.preventDefault(); exit();
-      }}>{from === "entry" ? "К записи решения" : "К входящим"}</Link>
+      }}>{{ entry: "К записи решения", journal: "К результатам поиска", telegram: "К настройкам Telegram", inbox: "К входящим" }[from]}</Link>
       {children}
     </div>
   </article>;

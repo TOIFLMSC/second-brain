@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
+import type { TelegramCard } from "./api";
+import { Link, locationFor } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
 
 const path = "/owner/telegram/connection";
@@ -10,7 +12,7 @@ type Connection = {
 };
 type Start = Connection & { url: string };
 
-function Pairing({ initial, refresh }: { initial: Connection; refresh: () => void }) {
+function Pairing({ initial, refresh, changed }: { initial: Connection; refresh: () => void; changed: () => void }) {
   const mutate = useMutation();
   const [connection, setConnection] = useState(initial);
   const [deepLink, setDeepLink] = useState<string | null>(null);
@@ -54,6 +56,7 @@ function Pairing({ initial, refresh }: { initial: Connection; refresh: () => voi
         setDeepLink(null);
         setConfirmUnlink(false);
       }
+      changed();
       focusHeading.current = true;
     } catch (error) {
       telegram?.close();
@@ -136,10 +139,66 @@ function Pairing({ initial, refresh }: { initial: Connection; refresh: () => voi
 
 export function PersonalBot() {
   const read = useLoad<Connection>(path);
+  const [deliveryRevision, setDeliveryRevision] = useState(0);
   return <>
     <Page title="Telegram" />
     {read.state === "loading" && <Notice>Проверяем состояние привязки…</Notice>}
     {read.state === "error" && <RequestFailure subject="Состояние привязки недоступно" error={read.error} retry={read.retry} />}
-    {read.state === "ready" && <Pairing initial={read.data} refresh={read.retry} />}
+    {read.state === "ready" && <div className="telegram-panels">
+      <Pairing initial={read.data} refresh={read.retry} changed={() => setDeliveryRevision((value) => value + 1)} />
+      {read.data.state !== "unconfigured" && <DeliveryStatus key={deliveryRevision} />}
+    </div>}
   </>;
+}
+
+type Delivery = {
+  state: "queued" | "sent" | "unknown" | "unavailable";
+  attempted_at: string | null;
+  card: TelegramCard | null;
+};
+type Status = {
+  delivery: Delivery | null;
+  last_poll: string | null;
+  gap_after: string | null;
+  gap_until: string | null;
+  source_checked_at: string | null;
+  source_status_available: boolean;
+};
+const deliveryLabel: Record<Delivery["state"], string> = {
+  queued: "Ожидает отправки", sent: "Последняя доставка", unknown: "Доставка неизвестна", unavailable: "Доставка остановлена",
+};
+const utcMoment = new Intl.DateTimeFormat("ru", {
+  timeZone: "UTC", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit",
+});
+
+function DeliveryStatus() {
+  const read = useLoad<Status>("/owner/telegram/delivery-status");
+  const status = read.state === "ready" ? read.data : null;
+  const delivery = status?.delivery;
+  const card = delivery?.card;
+  const duration = status?.gap_after ? Math.floor(((status.gap_until ? Date.parse(status.gap_until) : Date.now())
+    - Date.parse(status.gap_after)) / 3_600_000) : null;
+  const hours = duration === null ? null : new Intl.NumberFormat("ru", {
+    style: "unit", unit: "hour", unitDisplay: "long",
+  }).format(duration);
+  return <section className="telegram-connection" aria-labelledby="delivery-heading">
+    <h2 id="delivery-heading">Доставка и чтение</h2>
+    {read.state === "loading" && <Notice>Загружаем состояние доставки…</Notice>}
+    {read.state === "error" && <RequestFailure subject="Состояние доставки недоступно" error={read.error} retry={read.retry} />}
+    {status && <>
+      <dl className="telegram-delivery-facts">
+        <dt>Карточка в личном чате</dt>
+        <dd>{delivery ? deliveryLabel[delivery.state] : "Карточек пока нет"}
+          {delivery?.attempted_at && <> · <time dateTime={delivery.attempted_at}>{utcMoment.format(new Date(delivery.attempted_at))} UTC</time></>}</dd>
+        <dt>Чтение источников</dt>
+        <dd>{!status.source_status_available ? "Состояние чтения недоступно" : status.source_checked_at
+          ? <>Последняя проверка · <time dateTime={status.source_checked_at}>{utcMoment.format(new Date(status.source_checked_at))} UTC</time></>
+          : "Подтверждённых проверок пока нет"}</dd>
+      </dl>
+      {hours && <Notice>{status.gap_until ? `Опрос бота прерывался на ${hours}.` : `Бот не получал обновления ${hours}.`}
+        {" Часть входящих действий могла не сохраниться."}</Notice>}
+      {card && <Link className="source-link" href={locationFor("idea", { id: card.idea_id, version: card.version, from: "telegram" })}>
+        Открыть редакцию в Web</Link>}
+    </>}
+  </section>;
 }

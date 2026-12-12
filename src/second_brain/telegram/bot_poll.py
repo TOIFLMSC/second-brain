@@ -1,5 +1,6 @@
 """Poll a dedicated Bot API account for personal-chat events."""
 
+import asyncio
 import logging
 import os
 import re
@@ -14,13 +15,21 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.db import Owner
+from second_brain.revocation_journal import JournalConfig
 from second_brain.settings import Settings
 from second_brain.telegram.bot import BotUpdate, receive_start
 from second_brain.telegram.bot_config import BotConfig
+from second_brain.telegram.delivery import (
+    BotSendUnknown,
+    SendCard,
+    dispatch_next,
+    record_poll_success,
+)
 
 OFFSET_WINDOW_SECONDS = 24 * 60 * 60
 UPDATES = TypeAdapter(list[BotUpdate])
 CONFIRM_IN_WEB = "Подтвердите привязку в разделе «Telegram» в Second Brain."
+CARD_SEND_SECONDS = 3
 log = logging.getLogger(__name__)
 
 
@@ -69,22 +78,51 @@ class TelegramBotAPI:
         self.call("sendMessage", {"chat_id": chat_id, "text": CONFIRM_IN_WEB, "protect_content": True})
 
 
+async def send_proposal_card(client: httpx.AsyncClient, chat_id: int, message: str) -> int:
+    try:
+        async with asyncio.timeout(CARD_SEND_SECONDS):
+            reply = await client.post("sendMessage", json={
+                "chat_id": chat_id, "text": message, "protect_content": True,
+                "link_preview_options": {"is_disabled": True},
+            })
+            data = reply.json()
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        raise BotSendUnknown("Could not confirm Telegram card delivery") from None
+    if reply.is_success and isinstance(data, dict) and data.get("ok") is True:
+        result = data.get("result")
+        if isinstance(result, dict):
+            message_id, chat = result.get("message_id"), result.get("chat")
+            if (
+                type(message_id) is int and 0 < message_id < 2**63
+                and isinstance(chat, dict) and chat.get("type") == "private" and chat.get("id") == chat_id
+            ):
+                return message_id
+    raise BotSendUnknown("Could not confirm Telegram card delivery")
+
+
 class PersonalBotPoller:
     def __init__(
         self, factory: sessionmaker[Session], workspace_id: UUID, config: BotConfig, transport: BotTransport,
+        *, journal: JournalConfig | None = None, send_card: SendCard | None = None,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
         self.config = config
         self.transport = transport
+        self.journal = journal
+        self.send_card = send_card
         self.offset: int | None = None
         self.offset_until = 0.0
 
     def poll_once(self) -> None:
+        if self.send_card is not None:
+            dispatch_next(self.factory, self.journal, self.workspace_id, self.config, self.send_card)
         # A previously confirmed ID can be larger than the first ID after idle reset.
         batch = self.transport.updates(self.offset if monotonic() < self.offset_until else None)
         self.offset = None
         offset_until = monotonic() + OFFSET_WINDOW_SECONDS
+        with self.factory.begin() as db:
+            record_poll_success(db, self.workspace_id, self.config, datetime.now(UTC))
         for update in sorted(batch, key=lambda event: event.update_id):
             with self.factory.begin() as db:
                 chat_id = receive_start(db, self.workspace_id, self.config, update, datetime.now(UTC))
@@ -118,19 +156,29 @@ def main() -> None:
             with httpx.Client(
                 base_url=f"https://api.telegram.org/bot{bot_credential}/", timeout=httpx.Timeout(32, connect=5),
                 trust_env=False, follow_redirects=False,
-            ) as client:
+            ) as client, asyncio.Runner() as runner:
                 transport = TelegramBotAPI(client)
                 transport.verify_identity(config)
-                poller = PersonalBotPoller(sessionmaker(engine), workspace_id, config, transport)
-                while True:
-                    # Check the lock connection before allowing a network poll. Explicit invalidation ends this worker.
-                    control.execute(text("SELECT 1")).close()
-                    control.commit()
-                    try:
-                        poller.poll_once()
-                    except BotTransportError:
-                        log.warning("Telegram Bot API poll unavailable")
-                        sleep(5)
+                sender = httpx.AsyncClient(base_url=client.base_url, trust_env=False, follow_redirects=False)
+                try:
+                    def send_card(chat_id: int, message: str) -> int:
+                        return runner.run(send_proposal_card(sender, chat_id, message))
+
+                    poller = PersonalBotPoller(
+                        sessionmaker(engine), workspace_id, config, transport,
+                        journal=settings.revocations, send_card=send_card,
+                    )
+                    while True:
+                        # A lost connection ends this worker along with its session lock.
+                        control.execute(text("SELECT 1")).close()
+                        control.commit()
+                        try:
+                            poller.poll_once()
+                        except BotTransportError:
+                            log.warning("Telegram Bot API poll unavailable")
+                            sleep(5)
+                finally:
+                    runner.run(sender.aclose())
     finally:
         engine.dispose()
 

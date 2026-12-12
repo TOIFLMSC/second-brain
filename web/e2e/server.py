@@ -1,5 +1,6 @@
 """Start the Web acceptance API against an isolated synthetic PostgreSQL schema."""
 
+import asyncio
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -25,8 +26,9 @@ from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.bot_config import BotConfig
-from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI
+from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
 from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
@@ -190,6 +192,46 @@ def main() -> None:
                         app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
                     ).poll_once()
                 return {"replies": replies}
+
+            @app.post("/testing/personal-card-lost-ack", include_in_schema=False)
+            def personal_card_lost_ack(_: MutationIdentity) -> dict[str, list[str]]:
+                messages = []
+
+                async def emulate(request: httpx.Request) -> httpx.Response:
+                    messages.append(json.loads(request.content)["text"])
+                    raise httpx.ReadTimeout("synthetic lost reply")
+
+                with asyncio.Runner() as runner:
+                    async_client = httpx.AsyncClient(
+                        base_url="https://api.telegram.org/synthetic/", transport=httpx.MockTransport(emulate),
+                    )
+                    try:
+                        def send(chat_id: int, message: str) -> int:
+                            return runner.run(send_proposal_card(async_client, chat_id, message))
+
+                        dispatch_next(app.state.session_factory, settings.revocations, workspace_id, PERSONAL_BOT, send)
+                    finally:
+                        runner.run(async_client.aclose())
+                return {"messages": messages}
+
+            @app.post("/testing/personal-bot-gap", include_in_schema=False)
+            def personal_bot_gap(_: MutationIdentity) -> None:
+                with app.state.session_factory.begin() as db:
+                    record_poll_success(db, workspace_id, PERSONAL_BOT, datetime.now(UTC) + timedelta(hours=26))
+
+            @app.post("/testing/personal-delivery-source", include_in_schema=False)
+            def personal_delivery_source(identity: MutationIdentity) -> dict[str, UUID]:
+                # The decision scenario revokes its own fixture. This scenario uses a separate public source.
+                source_id, grant_id = uuid4(), uuid4()
+                with Session(engine) as db, db.begin():
+                    db.add(Source(workspace_id=identity.workspace_id, id=source_id, kind="manual", enabled=True, is_public=True))
+                    db.flush()
+                    now = datetime.now(UTC)
+                    db.add(Grant(
+                        workspace_id=identity.workspace_id, source_id=source_id, id=grant_id,
+                        mode="analyze", starts_at=now - timedelta(days=1), expires_at=now + timedelta(days=30),
+                    ))
+                return {"source_id": source_id, "policy_ref": grant_id}
 
             uvicorn.run(app, host="127.0.0.1", port=8737, access_log=False)
         finally:

@@ -2,7 +2,8 @@
 
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from json import dumps, loads
@@ -156,6 +157,22 @@ class Journal:
                 return JournalSnapshot(epoch, entries, deletions=deletions)
         except (sqlite3.Error, ValueError, TypeError):
             raise JournalUnavailable("Revocation journal could not be read") from None
+
+    @contextmanager
+    def guard_epoch(self, expected: int) -> Iterator[None]:
+        """Prevent an independent deletion from crossing a bounded outbound operation."""
+        try:
+            conn = self._connect(writable=True)
+        except sqlite3.Error:
+            raise JournalUnavailable("Revocation journal could not be locked") from None
+        with closing(conn):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if self._epoch(conn) != expected:
+                    raise JournalUnavailable("Revocation journal advanced before delivery")
+            except sqlite3.Error:
+                raise JournalUnavailable("Revocation journal could not be locked") from None
+            yield
 
     def record(
         self, source_id: UUID, *, now: datetime, source_scope_id: UUID | None = None,

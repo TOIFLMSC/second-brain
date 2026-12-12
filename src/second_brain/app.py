@@ -27,7 +27,7 @@ from second_brain.analysis.ocr import OCREngine, TesseractEngine
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
-from second_brain.telegram import bot
+from second_brain.telegram import bot, delivery
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bridge import Bridge, RemoteDirectory
 from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
@@ -62,6 +62,7 @@ def create_app(
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)
     app.include_router(bot.router)
+    app.include_router(delivery.router)
     app.include_router(projects.router)
     app.include_router(captures.router)
     app.include_router(ocr_capture.router)

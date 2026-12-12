@@ -39,9 +39,9 @@ To turn off the pilot, stop the reader and restart the owner API without the two
 
 ## Personal bot pairing
 
-Personal pairing uses a dedicated Bot API account and the local owner session. The source reader can continue independently. This implementation verifies the pairing flow with synthetic updates. Sending proposal cards, processing replies to proposals and delivery monitoring are subsequent steps.
+Personal pairing and proposal delivery use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic. Replying to a card and recording a refusal inside the bot remain subsequent steps.
 
-1. Apply migration `017_personal_bot` or newer and rerun `python tools/grant_db_runtime.py`.
+1. Apply the latest migration and rerun `python tools/grant_db_runtime.py`.
 2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
 3. Keep `SECOND_BRAIN_PERSONAL_BOT_TOKEN` in the poller environment. The API requires only the three identity settings. Use a dedicated bot without a webhook or another consumer of its updates. When authorized to make a live connection, launch one `uv run --frozen python -m second_brain.telegram.bot_poll`. [Telegram getUpdates](https://core.telegram.org/bots/api#getupdates)
 4. Open **Telegram** in Web. Select **Открыть личного бота**, then **Запустить** in the private chat. Return to the same Web session, select **Проверить привязку**, then **Подтвердить привязку**. The link can be used once within ten minutes or until the issuing Web session ends. [Telegram deep links](https://core.telegram.org/bots/features#deep-linking)
@@ -50,3 +50,13 @@ Personal pairing uses a dedicated Bot API account and the local owner session. T
 The poller acknowledges a batch up to the last committed update. It deduplicates recent update IDs after a restart. Receiving the start command consumes the URL token and records the update ID in the same transaction. The token is stored as a digest. The database retains the configured bot and owner IDs, the private chat ID once observed, and recent update IDs and receipt times. If the short acknowledgement in Telegram is uncertain, check the pairing state in Web. The poller does not resend that acknowledgement on redelivery.
 
 Run the local smoke test with `uv run --frozen pytest tests/test_personal_bot.py` and `pnpm --dir web exec playwright test personal-bot.spec.ts` after preparing the disposable PostgreSQL test database, installing Chromium for Playwright and building Web. The browser test uses a local Bot API emulator and intercepts the external Telegram URL.
+
+## Personal proposal delivery
+
+After the owner confirms the chat, explicitly enqueue an edition with `POST /owner/telegram/deliveries`. Use the owner cookie and CSRF header. The request names `recipient_id` (the configured numeric owner user ID), `proposal_id` (the exact proposal UUID from the idea view) and `version`. The poller resolves the destination from the confirmed pairing and verifies the current proposal, project and source grant again before sending. Telegram displays the proposal summary, project question, source and edition. The owner can enter the card code in **Решения** to open that edition or its saved decision.
+
+The system commits one attempt before calling `sendMessage`. A crash or uncertain reply leaves its status unknown. The worker does not resend that edition for the same pairing. A verified Bot API reply from the exact recipient turns the existing attempt into a confirmed delivery. The Web status panel gives unknown attempts priority and shows the latest delivery state when there are none. [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
+
+The same panel shows possible Bot API gaps longer than 24 hours independently of the registered sources' last verified reader check. The outage can remain visible after polling recovers. [Telegram update retention](https://core.telegram.org/bots/api#getting-updates)
+
+Exercise the lost acknowledgement and keyboard search locally with `uv run --frozen pytest tests/test_personal_delivery.py` and `pnpm --dir web exec playwright test personal-delivery.spec.ts` using the same disposable database and browser setup as pairing.

@@ -76,6 +76,13 @@ export interface Decision {
   return_condition: string | null;
 }
 
+export interface TelegramCard {
+  idea_id: string;
+  version: number;
+  title: string;
+  decision_id: string | null;
+}
+
 export interface Session {
   csrf_token: string;
 }
