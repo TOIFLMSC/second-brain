@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from json import dumps, loads
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -23,10 +24,37 @@ class Tombstone:
 
 
 @dataclass(frozen=True)
+class PublicationDeletion:
+    peer_kind: str
+    peer_id: int
+    message_id: int
+    grouped_ids: tuple[int, ...]
+    receipt_id: UUID
+    epoch: int
+    revoked_at: datetime
+    standalone: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            self.peer_kind not in ("channel", "supergroup")
+            or not 1 <= self.peer_id <= 2**63 - 1
+            or not 1 <= self.message_id <= 2**63 - 1
+            or self.grouped_ids != tuple(sorted(set(self.grouped_ids)))
+            or self.standalone and self.grouped_ids
+            or any(type(group) is not int or not -(2**63) <= group <= 2**63 - 1 for group in self.grouped_ids)
+            or self.revoked_at.utcoffset() is None
+        ):
+            raise ValueError("Invalid publication deletion")
+
+
+@dataclass(frozen=True)
 class JournalSnapshot:
     epoch: int
     entries: tuple[Tombstone, ...]
     scope_denials: frozenset[UUID] = frozenset()
+    deletions: tuple[PublicationDeletion, ...] = ()
+    document_denials: frozenset[tuple[UUID, UUID]] = frozenset()
+    album_denials: frozenset[tuple[str, int, int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -100,8 +128,13 @@ class Journal:
         if row is None or row[:2] != (self.workspace_id.hex, self.journal_id.hex):
             raise JournalUnavailable("Revocation journal identity does not match")
         epoch = row[2]
-        count, newest = conn.execute("SELECT COUNT(*), MAX(epoch) FROM tombstones").fetchone()
-        if epoch != count or epoch != (newest or 0):
+        entries = "SELECT epoch, receipt_id FROM tombstones"
+        if self._has_deletions(conn):
+            entries += " UNION ALL SELECT epoch, receipt_id FROM publication_deletions"
+        count, epochs, receipts, newest = conn.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT epoch), COUNT(DISTINCT receipt_id), MAX(epoch) FROM ({entries})"
+        ).fetchone()
+        if epoch != count or count != epochs or count != receipts or epoch != (newest or 0):
             raise JournalUnavailable("Revocation journal has an incomplete history")
         return int(epoch)
 
@@ -115,8 +148,13 @@ class Journal:
                 scope = "source_scope_id" if self._has_scope_ids(conn) else "NULL"
                 rows = conn.execute(f"SELECT epoch, source_id, receipt_id, revoked_at, {scope} "
                                     "FROM tombstones ORDER BY epoch")
-                return JournalSnapshot(epoch, tuple(self._entry(row) for row in rows))
-        except (sqlite3.Error, ValueError):
+                entries = tuple(self._entry(row) for row in rows)
+                deletions = tuple(self._deletion(row) for row in conn.execute(
+                    "SELECT peer_kind, peer_id, message_id, grouped_ids, receipt_id, epoch, revoked_at, standalone "
+                    "FROM publication_deletions ORDER BY epoch"
+                )) if self._has_deletions(conn) else ()
+                return JournalSnapshot(epoch, entries, deletions=deletions)
+        except (sqlite3.Error, ValueError, TypeError):
             raise JournalUnavailable("Revocation journal could not be read") from None
 
     def record(
@@ -157,6 +195,76 @@ class Journal:
     @staticmethod
     def _has_scope_ids(conn: sqlite3.Connection) -> bool:
         return any(column[1] == "source_scope_id" for column in conn.execute("PRAGMA table_info(tombstones)"))
+
+    @staticmethod
+    def _has_deletions(conn: sqlite3.Connection) -> bool:
+        return conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'publication_deletions'").fetchone() is not None
+
+    def record_publication(
+        self, peer_kind: str, peer_id: int, message_id: int, grouped_ids: tuple[int, ...], *,
+        now: datetime, standalone: bool = False,
+    ) -> PublicationDeletion:
+        try:
+            with closing(self._connect(writable=True)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                epoch = self._epoch(conn)
+                if not self._has_deletions(conn):
+                    conn.execute("""
+                        CREATE TABLE publication_deletions (
+                            epoch INTEGER PRIMARY KEY CHECK (epoch > 0), receipt_id TEXT NOT NULL UNIQUE,
+                            peer_kind TEXT NOT NULL CHECK (peer_kind IN ('channel', 'supergroup')),
+                            peer_id INTEGER NOT NULL CHECK (peer_id > 0),
+                            message_id INTEGER NOT NULL CHECK (message_id > 0),
+                            grouped_ids TEXT NOT NULL, revoked_at TEXT NOT NULL,
+                            standalone INTEGER NOT NULL CHECK (standalone IN (0, 1))
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER publication_deletions_no_update BEFORE UPDATE ON publication_deletions
+                        BEGIN SELECT RAISE(ABORT, 'revocation entries are immutable'); END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER publication_deletions_no_delete BEFORE DELETE ON publication_deletions
+                        BEGIN SELECT RAISE(ABORT, 'revocation entries are immutable'); END
+                    """)
+                    conn.execute("""
+                        CREATE INDEX publication_deletions_identity
+                        ON publication_deletions(peer_kind, peer_id, message_id, epoch)
+                    """)
+                current = conn.execute(
+                    "SELECT peer_kind, peer_id, message_id, grouped_ids, receipt_id, epoch, revoked_at, standalone "
+                    "FROM publication_deletions WHERE peer_kind = ? AND peer_id = ? AND message_id = ? "
+                    "ORDER BY epoch DESC LIMIT 1",
+                    (peer_kind, peer_id, message_id),
+                ).fetchone()
+                previous = self._deletion(current) if current is not None else None
+                if previous is not None:
+                    grouped_ids = () if previous.standalone else tuple(sorted(set(previous.grouped_ids) | set(grouped_ids)))
+                    standalone = not grouped_ids and (previous.standalone or standalone)
+                    if previous.grouped_ids == grouped_ids and previous.standalone == standalone:
+                        return previous
+                standalone = standalone and not grouped_ids
+                entry = PublicationDeletion(peer_kind, peer_id, message_id, grouped_ids, uuid4(), epoch + 1, now, standalone)
+                conn.execute("""
+                    INSERT INTO publication_deletions
+                    (peer_kind, peer_id, message_id, grouped_ids, receipt_id, epoch, revoked_at, standalone)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (peer_kind, peer_id, message_id, dumps(grouped_ids), entry.receipt_id.hex,
+                       entry.epoch, now.astimezone(UTC).isoformat(), standalone))
+                conn.execute("UPDATE identity SET epoch = ? WHERE singleton = 1", (entry.epoch,))
+                return entry
+        except (sqlite3.Error, ValueError, TypeError):
+            raise JournalUnavailable("Revocation journal could not record the publication deletion") from None
+
+    @staticmethod
+    def _deletion(row: tuple[str, int, int, str, str, int, str, int]) -> PublicationDeletion:
+        kind, peer, message, groups, receipt, epoch, when, standalone = row
+        grouped_ids = loads(groups)
+        if not isinstance(grouped_ids, list):
+            raise TypeError("Invalid publication group list")
+        return PublicationDeletion(
+            kind, peer, message, tuple(grouped_ids), UUID(receipt), epoch, datetime.fromisoformat(when), bool(standalone),
+        )
 
     @staticmethod
     def _entry(row: tuple[int, str, str, str, str | None]) -> Tombstone:

@@ -3,14 +3,15 @@ import logging
 from datetime import UTC, datetime, timedelta
 from time import sleep
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from second_brain.db import Owner
 from second_brain.jobs import Lease, claim, complete, retry, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
-from second_brain.revoke import can_publish
+from second_brain.revoke import can_publish, checked_journal
 from second_brain.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,14 @@ def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None
     if config is None:
         return False
     with factory.begin() as db:
-        lease = claim(db, now=datetime.now(UTC))
+        workspace_id = db.scalar(select(Owner.workspace_id))
+        snapshot = None
+        if workspace_id is not None:
+            try:
+                _, snapshot = checked_journal(db, config, workspace_id)
+            except JournalUnavailable:
+                pass  # The leased job is postponed by the existing journal failure path below.
+        lease = claim(db, now=datetime.now(UTC), snapshot=snapshot)
     if lease is None:
         return False
     try:

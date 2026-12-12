@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from alembic import command
+from alembic.config import Config
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine, select, text
@@ -307,6 +309,10 @@ def restore_backup(
                 archive=dump,
             )
             require_isolated(control, empty=False)
+            migration = Config()
+            migration.set_main_option("script_location", str(Path(__file__).resolve().parents[2] / "migrations"))
+            migration.attributes["connection"] = control
+            command.upgrade(migration, "head")
             control.execute(
                 text(
                     "REVOKE ALL ON FUNCTION public.purge_capture_source("

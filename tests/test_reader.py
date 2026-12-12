@@ -256,18 +256,18 @@ def test_changed_delivery_intent_does_not_confirm_coverage(capture_context, comm
         assert cursor and cursor.confirmed_through == "10"
 
 
-def test_unapplied_deletion_does_not_confirm_a_batch(capture_context):
+def test_unknown_deletion_and_normal_post_are_reconciled_together(capture_context):
     source = register(capture_context, FEED)
     result = apply(
         capture_context, source, FEED,
         (event(), event(message=102, position=13, kind=EventKind.DELETE)),
         VerifiedRange(10, 15),
     )
-    assert result.stopped == "requires_reconciliation"
+    assert result.accepted == 1 and result.coverage and result.coverage.through == 15
     with Session(capture_context[2]) as db:
         cursor = db.get(Cursor, source[:2])
-        assert cursor and cursor.confirmed_through == "10"
-        assert db.scalars(select(Capture)).all() == []
+        assert cursor and cursor.confirmed_through == "15"
+        assert len(db.scalars(select(Capture)).all()) == 1
 
 
 def test_forwarded_album_does_not_advance_before_assembly(capture_context):

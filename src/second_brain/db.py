@@ -99,6 +99,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "lease_key, last_error)"
         ),
         "revocation_receipts": "SELECT",
+        "publication_deletion_receipts": "SELECT",
         "ideas": "SELECT, INSERT",
         "proposals": "SELECT, INSERT",
         "proposal_contents": "SELECT, INSERT",
@@ -128,3 +129,5 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         f"GRANT EXECUTE ON FUNCTION {namespace}.replace_telegram_scope("
         f"uuid, uuid, integer, uuid, bigint, jsonb, timestamptz) TO {principal}"
     )
+    for function in ("telegram_deletion_groups", "telegram_deletion_documents", "purge_telegram_publication"):
+        connection.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {namespace}.{function} TO {principal}")

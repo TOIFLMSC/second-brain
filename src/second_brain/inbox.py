@@ -175,7 +175,7 @@ def post_manual_capture(
 def capture_view(
     db: Session, snapshot: JournalSnapshot, row: Capture, *, include_note: bool = False
 ) -> tuple[CaptureDetail, UUID | None] | None:
-    if is_revoked(snapshot, row.source_id):
+    if is_revoked(snapshot, row.source_id) or (row.source_id, row.document_id) in snapshot.document_denials:
         return None
     scope = CaptureScope(row.workspace_id, row.source_id, row.policy_ref)
     grant = load_grant(db, scope)
@@ -391,7 +391,8 @@ def inbox_candidates(
             proposal_evidence.source_id == Idea.source_id,
             proposal_evidence.id == ProposalContent.revision_id,
         ))
-        .where(Idea.workspace_id == workspace_id)
+        .where(Idea.workspace_id == workspace_id,
+               tuple_(proposal_evidence.source_id, proposal_evidence.document_id).not_in(snapshot.document_denials))
     ).cte("visible_inbox_ideas")
     latest = (
         select(
@@ -409,7 +410,8 @@ def inbox_candidates(
             capture_evidence.source_id == Capture.source_id,
             capture_evidence.id == Capture.revision_id,
         ))
-        .where(Capture.workspace_id == workspace_id)
+        .where(Capture.workspace_id == workspace_id,
+               tuple_(Capture.source_id, Capture.document_id).not_in(snapshot.document_denials))
     ).subquery()
     scheduled = select(Job.id).where(
         Job.workspace_id == workspace_id, Job.source_id == latest.c.source_id,

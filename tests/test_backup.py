@@ -1,4 +1,5 @@
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
@@ -17,6 +18,7 @@ from second_brain.backup import (
     backup_url,
     create_key,
     pg_env,
+    pg_execute,
     read_key,
     restore_backup,
     seal,
@@ -27,6 +29,7 @@ from second_brain.db import grant_runtime_privileges
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.settings import local_database_url
 from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.normalize import EventKind
 
 
 def test_authenticated_backup_hides_manifest_and_payload(tmp_path):
@@ -79,8 +82,8 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("telegram_album", [False, True])
-def test_real_encrypted_restore_replays_later_revocations(tmp_path, telegram_album):
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication"])
+def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
         pytest.skip("Set SECOND_BRAIN_PG_BIN_DIR to run the native pg_dump/pg_restore check")
@@ -117,38 +120,63 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, telegram_alb
         create_key(key_path)
         key = read_key(key_path)
         with seeded_capture(runtime, tmp_path) as context:
-            if telegram_album:
+            if kind.startswith("album"):
                 album_source = register(context, FEED)
                 result = apply(context, album_source, FEED, (
                     event(message=101, position=12, grouped_id=71, text="synthetic restore body"),
                     event(message=102, position=13, grouped_id=71, text=None),
-                ), VerifiedRange(10, 13), closed_albums={71})
+                    event(message=103, position=14, grouped_id=71, text=None),
+                ), VerifiedRange(10, 14), closed_albums={71})
                 assert result.accepted == 1
                 source_id = album_source[1]
             else:
                 assert send(context, note="synthetic restore body").status_code == 201
                 source_id = context[3]["source_id"]
             journal = context[0].app.state.settings.revocations
-            manifest = write_backup(source, artifact, key, journal, bin_dir=bin_dir)
+            if kind == "album_publication":
+                # Create an archive from the schema immediately before publication receipts existed.
+                with source_engine.begin() as conn:
+                    config.attributes["connection"] = conn
+                    command.downgrade(config, "005_albums")
+                manifest = Manifest(album_source[0], journal.journal_id, 0, source_name)
+                archive = pg_execute(source_url, "pg_dump", [
+                    "--format=custom", "--no-owner", "--no-acl", "--schema=public",
+                ], bin_dir=bin_dir)
+                artifact.write_bytes(seal(key, manifest, archive))
+                with source_engine.begin() as conn:
+                    config.attributes["connection"] = conn
+                    command.upgrade(config, "head")
+                    grant_runtime_privileges(conn, "sb_runtime")
+            else:
+                manifest = write_backup(source, artifact, key, journal, bin_dir=bin_dir)
             assert manifest.epoch == 0 and b"synthetic restore body" not in artifact.read_bytes()
             old_path = tmp_path / "old-journal.sqlite3"
             copyfile(journal.path, old_path)
-            response = context[0].post(
-                f"/sources/{source_id}/revoke",
-                headers=context[1],
-            )
-            response.raise_for_status()
-            assert response.json()["epoch"] == 1
+            expected_epoch = 1
+            if kind == "album_publication":
+                ledger = journal.open(album_source[0])
+                original = ledger.record_publication(FEED.kind.value, FEED.id, 102, (), now=datetime.now(UTC))
+                outcome = apply(context, album_source, FEED, (
+                    event(message=102, position=13, grouped_id=71, text=None),
+                    event(message=102, position=16, kind=EventKind.DELETE),
+                ), VerifiedRange(10, 16), closed_albums={71})
+                assert outcome.coverage and outcome.coverage.through == 16
+                assert original.epoch == 1 and [entry.grouped_ids for entry in ledger.snapshot().deletions] == [(), (71,)]
+                expected_epoch = 2
+            else:
+                response = context[0].post(f"/sources/{source_id}/revoke", headers=context[1])
+                response.raise_for_status()
+                assert response.json()["epoch"] == 1
             unavailable = JournalConfig(tmp_path / "missing.sqlite3", journal.journal_id)
             with pytest.raises(JournalUnavailable):
-                restore_backup(target, artifact, key, unavailable, minimum_epoch=1, bin_dir=bin_dir)
+                restore_backup(target, artifact, key, unavailable, minimum_epoch=expected_epoch, bin_dir=bin_dir)
             old = JournalConfig(old_path, journal.journal_id)
             with pytest.raises(JournalUnavailable):
-                restore_backup(target, artifact, key, old, minimum_epoch=1, bin_dir=bin_dir)
+                restore_backup(target, artifact, key, old, minimum_epoch=expected_epoch, bin_dir=bin_dir)
             with admin.connect() as conn:
                 conn.execute(text(f"GRANT CONNECT ON DATABASE {target_name} TO sb_runtime"))
             with pytest.raises(BackupError, match="isolated"):
-                restore_backup(target, artifact, key, journal, minimum_epoch=1, bin_dir=bin_dir)
+                restore_backup(target, artifact, key, journal, minimum_epoch=expected_epoch, bin_dir=bin_dir)
             with admin.connect() as conn:
                 conn.execute(text(f"REVOKE CONNECT ON DATABASE {target_name} FROM sb_runtime"))
             with target_engine.connect() as conn:
@@ -156,14 +184,21 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, telegram_alb
             # Release the observer connection before the staging isolation check.
             target_engine.dispose()
             assert (
-                restore_backup(target, artifact, key, journal, minimum_epoch=1, bin_dir=bin_dir)
-                == 1
+                restore_backup(target, artifact, key, journal, minimum_epoch=expected_epoch, bin_dir=bin_dir)
+                == expected_epoch
             )
             with target_engine.connect() as conn:
                 for table in ("capture_revisions", "capture_jobs", "captures", "telegram_album_parts", "owner_sessions"):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1
-                assert conn.scalar(text("SELECT epoch FROM public.revocation_receipts")) == 1
+                table = "publication_deletion_receipts" if kind == "album_publication" else "revocation_receipts"
+                assert conn.scalars(text(f"SELECT epoch FROM public.{table} ORDER BY epoch")).all() == list(
+                    range(1, expected_epoch + 1)
+                )
+                if kind == "album_publication":
+                    assert conn.scalars(text("SELECT affected_groups FROM public.publication_deletion_receipts")).all() == [
+                        [71], [71],
+                    ]
                 assert not conn.scalar(
                     text(
                         "SELECT has_database_privilege('sb_runtime', current_database(), 'CONNECT')"

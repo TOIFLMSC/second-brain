@@ -281,6 +281,5 @@ def list_failed_jobs(db: Db, identity: OwnerIdentity, request: Request) -> list[
     config = cast(Settings, request.app.state.settings).revocations
     _, snapshot = checked_journal(db, config, identity.workspace_id)
     return [
-        FailedCaptureJob.model_validate(job) for job in failed_jobs(db, identity.workspace_id)
-        if not is_revoked(snapshot, job.source_id)
+        FailedCaptureJob.model_validate(job) for job in failed_jobs(db, identity.workspace_id, snapshot)
     ]

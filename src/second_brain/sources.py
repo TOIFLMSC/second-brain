@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, literal, select, text
+from sqlalchemy import and_, func, literal, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,7 +21,12 @@ from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
-from second_brain.source_access import load_grant, lock_source, telegram_scope_id
+from second_brain.source_access import (
+    load_grant,
+    lock_source,
+    lock_telegram_peer,
+    telegram_scope_id,
+)
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.directory import DirectoryError, ResolvedSource, SourceDirectory
 from second_brain.telegram.models import TelegramBinding
@@ -208,6 +213,7 @@ def source_views(
     latest = select(func.max(Capture.observed_at)).where(
         Capture.workspace_id == binding.workspace_id, Capture.source_id == binding.source_id,
         Capture.policy_ref == binding.policy_ref, Capture.observed_at >= binding.since,
+        tuple_(Capture.source_id, Capture.document_id).not_in(snapshot.document_denials),
     ).correlate(binding).scalar_subquery()
     stmt = select(binding, Cursor, Source, Grant, latest).join(Source, and_(
         Source.workspace_id == binding.workspace_id, Source.id == binding.source_id,
@@ -379,6 +385,7 @@ def register_source(
     topic, authors = scope_values(found, body.role, body)
     workspace_id = identity.workspace_id
     scope_id = telegram_scope_id(workspace_id, found.peer.kind, found.peer.id, topic)
+    lock_telegram_peer(db, workspace_id, found.peer.kind, found.peer.id)
     lock_source(db, workspace_id, scope_id)
     _, snapshot = checked_journal(db, config(request).revocations, workspace_id)
     if scope_revoked(snapshot, scope_id):
@@ -425,6 +432,7 @@ def edit_source(
         raise HTTPException(409, "Check public access before changing this source")
     topic, authors = scope_values(found, rule.role, body)
     scope_id = telegram_scope_id(workspace_id, kind, rule.peer_id, topic)
+    lock_telegram_peer(db, workspace_id, kind, rule.peer_id)
     lock_source(db, workspace_id, scope_id)
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
@@ -533,8 +541,6 @@ def reconcile_source(
     db.commit()
     if outcome.stopped in ("revoked", "source_unavailable", "grant_unavailable", "paused"):
         raise HTTPException(409, "Source is not available for reconciliation")
-    if outcome.stopped == "requires_reconciliation":
-        raise HTTPException(409, "A deletion still needs reconciliation")
     return result
 
 
@@ -559,6 +565,7 @@ def preview_source(
     ).where(
         Revision.workspace_id == workspace_id, Revision.source_id == source_id,
         Revision.policy_ref == scope.policy_ref,
+        tuple_(Revision.source_id, Revision.document_id).not_in(snapshot.document_denials),
     ).subquery()
     rows = db.execute(select(ranked).where(ranked.c.position == 1)
         .order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20))

@@ -5,20 +5,28 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.capture_models import Capture, Cursor, Document, PendingAlbumMember
 from second_brain.captures import Envelope, capture, digest
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
-from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import can_publish, checked_journal, is_revoked
-from second_brain.source_access import load_grant, lock_source
+from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
+from second_brain.revocation_models import PublicationDeletionReceipt
+from second_brain.revoke import (
+    apply_publication_deletion,
+    can_publish,
+    checked_journal,
+    is_revoked,
+    publication_deleted,
+)
+from second_brain.source_access import load_grant, lock_source, lock_telegram_peer
 from second_brain.telegram.album_store import capture_album, remember_grouped_action
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, TelegramObservation
 from second_brain.telegram.normalize import (
+    EventKind,
     Intent,
     MessageKey,
     Observation,
@@ -94,7 +102,9 @@ def read_original(
         return None, None
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
     _, snapshot = checked_journal(db, config, workspace_id)
-    if is_revoked(snapshot, source_id) or admit(
+    if is_revoked(snapshot, source_id) or publication_deleted(
+        snapshot, binding.peer_kind, binding.peer_id, original.message_id,
+    ) or admit(
         scope, AccessMode.REFERENCE, load_grant(db, scope, source_kind="telegram"), now=datetime.now(UTC)
     ).denied:
         return None, None
@@ -220,14 +230,85 @@ def remember_observation(
     )
 
 
+def peer_sources(db: Session, workspace_id: UUID, peer: Peer) -> set[UUID]:
+    return set(db.scalars(select(TelegramBinding.source_id).where(
+        TelegramBinding.workspace_id == workspace_id, TelegramBinding.peer_kind == peer.kind,
+        TelegramBinding.peer_id == peer.id,
+    )))
+
+
+def native_album_member(update: Update) -> bool:
+    return (
+        update.kind is EventKind.MESSAGE and update.grouped_id is not None
+        and not update.forwarded and update.original is None
+    )
+
+
+def apply_deletions(
+    db: Session, journal: Journal, snapshot: JournalSnapshot, batch: ReadBatch,
+) -> bool:
+    peer = batch.peer
+    entries = [entry for entry in snapshot.deletions if (entry.peer_kind, entry.peer_id) == (peer.kind, peer.id)]
+    latest = {entry.message_id: entry for entry in entries}
+    messages: dict[int, set[int]] = {}
+    for update in batch.updates:
+        if update.kind is not EventKind.DELETE:
+            continue
+        if not 0 < update.position <= 2**63 - 1 or not 0 < update.message.message_id <= 2**63 - 1:
+            raise CoverageChanged("Publication deletion has invalid identity or position")
+        messages.setdefault(update.message.message_id, set())
+    for update in batch.updates:
+        message = update.message.message_id
+        if native_album_member(update) and update.grouped_id is not None and (message in messages or message in latest):
+            # A deletion update often has no group ID. A later replay can establish the association.
+            messages.setdefault(message, set()).add(update.grouped_id)
+    conflicting_group = False
+    for message_id, groups in messages.items():
+        previous = latest.get(message_id)
+        if previous is not None and previous.standalone:
+            continue
+        known = db.scalar(text("""
+            SELECT telegram_deletion_groups(:workspace, :kind, :peer, :message, '{}'::bigint[])
+        """), {"workspace": journal.workspace_id, "kind": peer.kind.value, "peer": peer.id,
+                "message": message_id}) or []
+        standalone = not known and db.scalar(select(Document.id).join(TelegramBinding, and_(
+            Document.workspace_id == TelegramBinding.workspace_id, Document.source_id == TelegramBinding.source_id,
+        )).where(TelegramBinding.workspace_id == journal.workspace_id, TelegramBinding.peer_kind == peer.kind,
+                 TelegramBinding.peer_id == peer.id, Document.external_key == f"telegram:{message_id}").limit(1)) is not None
+        if not known and not standalone:
+            if len(groups) > 1 or any(not -(2**63) <= group <= 2**63 - 1 for group in groups):
+                conflicting_group = True
+            elif groups:
+                known = sorted(groups)
+        if previous is None or not set(known) <= set(previous.grouped_ids) or standalone:
+            entries.append(journal.record_publication(
+                peer.kind.value, peer.id, message_id, tuple(known), now=datetime.now(UTC), standalone=standalone,
+            ))
+    if conflicting_group:
+        raise CoverageChanged("Publication deletion has conflicting album identities")
+    if not entries:
+        return False
+    applied = set(db.scalars(select(PublicationDeletionReceipt.receipt_id).where(
+        PublicationDeletionReceipt.workspace_id == journal.workspace_id,
+        PublicationDeletionReceipt.peer_kind == peer.kind, PublicationDeletionReceipt.peer_id == peer.id,
+    )))
+    remaining = sorted((entry for entry in entries if entry.receipt_id not in applied),
+                       key=lambda entry: entry.epoch)
+    for entry in remaining:
+        apply_publication_deletion(db, journal, entry)
+    return bool(remaining)
+
+
 def read_batch(
     db: Session, workspace_id: UUID, source_id: UUID, config: JournalConfig | None, batch: ReadBatch
 ) -> ReadResult:
     """The caller commits the entire result or rolls it back on conflict."""
+    lock_telegram_peer(db, workspace_id, batch.peer.kind, batch.peer.id)
+    siblings = peer_sources(db, workspace_id, batch.peer)
     originals = original_bindings(db, workspace_id, batch)
-    for participant in sorted({source_id, *originals.values()}):
+    for participant in sorted({source_id, *siblings, *originals.values()}):
         lock_source(db, workspace_id, participant)
-    _, snapshot = checked_journal(db, config, workspace_id)
+    journal, snapshot = checked_journal(db, config, workspace_id)
     if original_bindings(db, workspace_id, batch) != originals:
         raise CoverageChanged("Original bindings changed before capture")
     binding = db.get(TelegramBinding, (workspace_id, source_id), populate_existing=True)
@@ -235,6 +316,19 @@ def read_batch(
         return ReadResult(None, stopped="source_unavailable")
     if binding.generation != batch.generation:
         raise CoverageChanged("Source settings changed before capture")
+    if binding.peer_id != batch.peer.id:
+        if binding.blocked_reason != "message_copy_restricted":
+            binding.blocked_reason = "address_reassigned"
+        return ReadResult(None, stopped="address_reassigned")
+    if binding.peer_kind != batch.peer.kind:
+        if binding.blocked_reason != "message_copy_restricted":
+            binding.blocked_reason = "peer_mismatch"
+        return ReadResult(None, stopped="peer_mismatch")
+    if any(update.message.peer_id != batch.peer.id for update in batch.updates):
+        return ReadResult(None, stopped="peer_mismatch")
+    # This durable denial precedes the PostgreSQL transaction, including eventual ingest rollback.
+    if apply_deletions(db, journal, snapshot, batch):
+        _, snapshot = checked_journal(db, config, workspace_id)
     if is_revoked(snapshot, source_id):
         return ReadResult(None, stopped="revoked")
     if binding.blocked_reason == "message_copy_restricted":
@@ -248,11 +342,6 @@ def read_batch(
         if stopped != "paused":
             binding.blocked_reason = stopped
         return ReadResult(None, stopped=stopped)
-    if binding.peer_kind != batch.peer.kind:
-        binding.blocked_reason = "peer_mismatch"
-        return ReadResult(None, stopped="peer_mismatch")
-    if any(update.message.peer_id != batch.peer.id for update in batch.updates):
-        return ReadResult(None, stopped="peer_mismatch")
     if binding.blocked_reason is not None:
         return ReadResult(None, stopped=binding.blocked_reason)
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
@@ -279,15 +368,17 @@ def read_batch(
     normalized_updates: list[Observation] = []
     for event in batch.updates:
         coverage = coverage.observe(event.position)
+        if event.kind is EventKind.DELETE or publication_deleted(
+            snapshot, binding.peer_kind, binding.peer_id, event.message.message_id,
+            event.grouped_id if native_album_member(event) else None,
+        ):
+            continue
         if event.copy_protected and normalize(replace(event, copy_protected=False), rule, batch.peer, mode):
             binding.blocked_reason = "message_copy_restricted"
             return ReadResult(None, stopped="copy_restricted")
         normalized = normalize(event, rule, batch.peer, mode)
         if normalized is not None:
             normalized_updates.append(normalized)
-    if any(item.intent is Intent.DELETE for item in normalized_updates):
-        # The adapter must keep these in its reconciliation window until they are applied.
-        return ReadResult(None, stopped="requires_reconciliation")
     verify_membership(db, scope, unsettled, normalized_updates)
     changes = []
     groups: dict[int, list[Observation]] = {}

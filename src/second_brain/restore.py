@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 from second_brain.backup import backup_url, create_key, read_key, restore_backup, write_backup
 from second_brain.db import Owner, OwnerSession
 from second_brain.revocation_journal import Journal, JournalUnavailable
-from second_brain.revocation_models import RevocationReceipt
-from second_brain.revoke import apply_tombstone, trusted_snapshot
+from second_brain.revocation_models import PublicationDeletionReceipt, RevocationReceipt
+from second_brain.revoke import apply_publication_deletion, apply_tombstone, trusted_snapshot
 from second_brain.settings import configured_journal
 
 
@@ -21,6 +21,13 @@ def replay(
     if workspace_id != journal.workspace_id:
         raise JournalUnavailable("Restored workspace does not match the revocation journal")
     snapshot = trusted_snapshot(db, journal, minimum_epoch=minimum_epoch)
+    applied_publications = set(db.scalars(
+        select(PublicationDeletionReceipt.receipt_id).where(PublicationDeletionReceipt.workspace_id == workspace_id)
+    ))
+    # Resolve album membership before a source-wide purge removes its document map.
+    for deletion in snapshot.deletions:
+        if deletion.receipt_id not in applied_publications:
+            apply_publication_deletion(db, journal, deletion)
     applied = set(
         db.scalars(
             select(RevocationReceipt.source_id).where(

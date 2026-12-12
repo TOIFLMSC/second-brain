@@ -14,6 +14,12 @@ The authenticated owner submits `POST /sources/{source_id}/revoke` with the CSRF
 
 The API database account can execute a source-scoped purge function. The application is the trusted coordinator that verifies SQLite before calling it. PostgreSQL does not independently authenticate the SQLite receipt. The account has no raw DELETE privilege on captures or revisions. Anyone with operating-system or database-administrator access is outside this application boundary.
 
+## Apply a Telegram publication deletion
+
+When the trusted Telegram reader observes a deletion, it writes the peer type, peer ID and message ID to SQLite before updating PostgreSQL. A verified link to an album is recorded in the same journal. If the reader learns the link after the original deletion, it appends a receipt with the updated group information. Both types of deletion and source revocations share one epoch sequence.
+
+An album member deletion removes the stored album editions and their derived data. A standalone deletion targets the message across all configured scopes of its peer. If PostgreSQL becomes unavailable after the journal write, the API hides the affected material. The next batch for the peer or a restore reapplies outstanding cleanup. Independently authored comments and decision receipts can remain available according to their own evidence.
+
 ## Back up
 
 Use the PostgreSQL 17 tools that match the running database. Either put them on PATH or pass their directory with `--pg-bin`. Use the maintenance account URL and clear libpq environment overrides such as `PGHOSTADDR`, `PGSERVICE` and `PGPORT`.
@@ -29,7 +35,7 @@ Keep the 32-byte key apart from the archive and retain it securely between backu
 
 1. Stop API and workers before switching databases. Create a separate empty PostgreSQL database whose name ends with `_restore`. Use the local migration account as its owner. Revoke CONNECT from PUBLIC and application or other login roles on that staging database. PostgreSQL administrators retain their normal access.
 2. Set `SECOND_BRAIN_RESTORE_DATABASE_URL` to the staged database. Point the journal settings at the authoritative current journal. Independently confirm the latest known epoch using the record kept outside the backup. Pass that number explicitly, including zero for an initialized journal with no revocations.
-3. Run `uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch>`. The utility authenticates the archive before handing its contents to pg_restore. It rejects a missing, different or outdated journal, and leaves app roles without CONNECT during restore.
+3. Run `uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch>` from the checkout containing the current Alembic migrations. The utility authenticates the archive before passing it to pg_restore. It upgrades the isolated schema before replaying the journal. App roles stay without CONNECT throughout the restore. A missing, different or outdated journal stops recovery.
 4. Verify the printed epoch, PostgreSQL receipts and expected rows. Old sessions are cleared. Review cleanup status from any external copy locations separately. Grant access and point the application at the recovered database only after verification. If replay fails, keep the target isolated.
 
 Use `SECOND_BRAIN_PG_BIN_DIR` with `uv run --frozen pytest tests/test_backup.py -q` to exercise a real backup and restore on two disposable databases. PostgreSQL documents the [single-transaction restore](https://www.postgresql.org/docs/17/app-pgrestore.html). The cryptography library documents [AES-GCM authentication](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM).

@@ -2,10 +2,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Job
+from second_brain.capture_models import Job, Revision
+from second_brain.revocation_journal import JournalSnapshot
 
 LEASE_TIME = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
@@ -22,7 +23,17 @@ class Lease:
     attempts: int
 
 
-def claim(db: Session, *, now: datetime) -> Lease | None:
+def visible_job(snapshot: JournalSnapshot) -> ColumnElement[bool]:
+    denied_sources = {entry.source_id for entry in snapshot.entries} | snapshot.scope_denials
+    denied_documents = select(Revision.id).where(
+        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
+        Revision.id == Job.revision_id,
+        tuple_(Revision.source_id, Revision.document_id).in_(snapshot.document_denials),
+    ).correlate(Job).exists()
+    return and_(Job.source_id.not_in(denied_sources), ~denied_documents)
+
+
+def claim(db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None) -> Lease | None:
     row_query = (
         select(Job)
         .where(
@@ -35,6 +46,8 @@ def claim(db: Session, *, now: datetime) -> Lease | None:
         .limit(1)
         .with_for_update(skip_locked=True)
     )
+    if snapshot is not None:
+        row_query = row_query.where(visible_job(snapshot))
     while row := db.scalar(row_query):
         if row.attempts >= MAX_ATTEMPTS:
             row.state = "failed"
@@ -108,11 +121,11 @@ def retry(db: Session, lease: Lease, *, now: datetime | None = None) -> bool:
     return settle(db, lease, now=now, state="ready", reason="transient_error", delay=backoff)
 
 
-def failed_jobs(db: Session, workspace_id: UUID, *, limit: int = 50) -> list[Job]:
+def failed_jobs(db: Session, workspace_id: UUID, snapshot: JournalSnapshot, *, limit: int = 50) -> list[Job]:
     return list(
         db.scalars(
             select(Job)
-            .where(Job.workspace_id == workspace_id, Job.state == "failed")
+            .where(Job.workspace_id == workspace_id, Job.state == "failed", visible_job(snapshot))
             .order_by(Job.available_at.desc(), Job.id)
             .limit(limit)
         )
