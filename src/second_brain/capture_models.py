@@ -12,6 +12,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -59,6 +60,9 @@ class Cursor(Base):
     confirmed_through: Mapped[str | None] = mapped_column(String(255))
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     has_gap: Mapped[bool]
+    highest_seen: Mapped[int | None] = mapped_column(BigInteger)
+    verified_later: Mapped[list[list[int]] | None] = mapped_column(JSONB)
+    generation: Mapped[int | None]
 
 
 class Document(Base):

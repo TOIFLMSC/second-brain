@@ -1,0 +1,184 @@
+"""Normalize trusted adapter observations without ingesting unrelated payloads."""
+
+import re
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from enum import StrEnum
+
+from second_brain.policy import AccessMode
+
+HANDLE = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
+
+
+class Role(StrEnum):
+    COLLECTION = "collection"
+    EDITORIAL = "editorial"
+    FEED = "feed"
+
+
+class PeerKind(StrEnum):
+    CHANNEL = "channel"
+    SUPERGROUP = "supergroup"
+    OTHER = "other"
+
+
+class ActorKind(StrEnum):
+    USER = "user"
+    CHANNEL = "channel"
+    ANONYMOUS = "anonymous"
+    UNKNOWN = "unknown"
+
+
+class EventKind(StrEnum):
+    MESSAGE = "message"
+    REPLY = "reply"
+    DELETE = "delete"
+
+
+class Intent(StrEnum):
+    PUBLICATION = "publication"
+    SELECTION = "selection"
+    COMMENT = "comment"
+    DELETE = "delete"
+
+
+@dataclass(frozen=True)
+class Peer:
+    id: int
+    username: str
+    kind: PeerKind
+    public: bool
+    forum: bool = False
+    copy_protected: bool = False
+
+
+@dataclass(frozen=True)
+class SourceRule:
+    peer_id: int
+    username: str
+    role: Role
+    since: datetime
+    topic_id: int | None = None
+    owner_id: int | None = None
+    allowed_authors: frozenset[int] = frozenset()
+    paused: bool = False
+
+
+@dataclass(frozen=True)
+class MessageKey:
+    peer_id: int
+    message_id: int
+
+
+@dataclass(frozen=True)
+class Update:
+    message: MessageKey
+    position: int
+    occurred_at: datetime
+    kind: EventKind = EventKind.MESSAGE
+    actor_kind: ActorKind = ActorKind.UNKNOWN
+    actor_id: int | None = None
+    topic_id: int | None = None
+    text: str | None = field(default=None, repr=False)
+    forwarded: bool = False
+    original: MessageKey | None = None
+    reply_to: int | None = None
+    grouped_id: int | None = None
+    copy_protected: bool = False
+
+
+@dataclass(frozen=True)
+class Observation:
+    place: MessageKey
+    intent: Intent
+    position: int
+    occurred_at: datetime
+    address: str
+    mode: AccessMode
+    topic_id: int | None
+    original: MessageKey | None = None
+    reply_to: MessageKey | None = None
+    grouped_id: int | None = None
+    text: str | None = field(default=None, repr=False)
+
+
+def public_handle(address: str) -> str:
+    value = address.strip()
+    value = value.removeprefix("@") if value.startswith("@") else value.removeprefix("https://t.me/")
+    if not HANDLE.fullmatch(value):
+        raise ValueError("A public Telegram username is required")
+    return value.lower()
+
+
+def peer_stop_reason(rule: SourceRule, peer: Peer) -> str | None:
+    if peer.id != rule.peer_id:
+        return "address_reassigned"
+    if not peer.public or peer.kind not in (PeerKind.CHANNEL, PeerKind.SUPERGROUP):
+        return "not_public"
+    if not HANDLE.fullmatch(peer.username) or peer.username.casefold() != rule.username.casefold():
+        return "address_changed"
+    if peer.copy_protected:
+        return "copy_restricted"
+    if rule.topic_id is not None and not (peer.kind is PeerKind.SUPERGROUP and peer.forum):
+        return "topic_unavailable"
+    if rule.role is Role.EDITORIAL and peer.kind is not PeerKind.CHANNEL:
+        return "wrong_channel_type"
+    if rule.paused:
+        return "paused"
+    return None
+
+
+def normalize(
+    update: Update, rule: SourceRule, peer: Peer, allowed_mode: AccessMode
+) -> Observation | None:
+    """Keep provenance separately from the text each current grant permits."""
+    location = update.message
+    if (
+        allowed_mode is AccessMode.DENY
+        or peer_stop_reason(rule, peer) is not None
+        or location.peer_id != peer.id
+        or location.message_id <= 0
+        or update.position < 0
+        or update.occurred_at.utcoffset() is None
+        or rule.since.utcoffset() is None
+    ):
+        return None
+    base = Observation(
+        place=location, intent=Intent.PUBLICATION, position=update.position,
+        occurred_at=update.occurred_at, address=f"https://t.me/{peer.username.lower()}/{location.message_id}",
+        topic_id=update.topic_id, mode=AccessMode.REFERENCE, grouped_id=update.grouped_id,
+    )
+    if update.kind is EventKind.DELETE:
+        return replace(base, intent=Intent.DELETE)
+    if update.occurred_at < rule.since or update.copy_protected:
+        return None
+    if rule.topic_id is not None and update.topic_id != rule.topic_id:
+        return None
+    if rule.role is Role.COLLECTION and (
+        update.actor_kind is not ActorKind.USER
+        or update.actor_id is None
+        or (
+            update.actor_id != rule.owner_id
+            and update.actor_id not in rule.allowed_authors
+        )
+    ):
+        return None
+    if update.forwarded or update.original is not None:
+        original = update.original
+        if original is not None and (original.peer_id <= 0 or original.message_id <= 0):
+            original = None
+        return replace(base, intent=Intent.SELECTION, original=original)
+    content = update.text if allowed_mode is AccessMode.ANALYZE else None
+    if content is not None and (not content.strip() or "\0" in content):
+        content = None
+    mode = AccessMode.ANALYZE if content is not None else AccessMode.REFERENCE
+    if update.kind is EventKind.REPLY:
+        if update.reply_to is None or update.reply_to <= 0 or update.reply_to == location.message_id:
+            return None
+        return replace(
+            base, intent=Intent.COMMENT, mode=mode,
+            reply_to=MessageKey(peer.id, update.reply_to), text=content,
+        )
+    return replace(
+        base, mode=mode, original=location, grouped_id=update.grouped_id, text=content,
+    )

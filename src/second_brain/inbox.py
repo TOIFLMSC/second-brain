@@ -27,6 +27,7 @@ from second_brain.projects import Name
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.source_access import load_grant, lock_source
+from second_brain.telegram.models import TelegramBinding
 
 router = APIRouter(prefix="/inbox")
 Kind = Literal["idea", "capture"]
@@ -88,6 +89,10 @@ def active_grants(workspace_id: UUID, snapshot: JournalSnapshot):
         select(Grant.source_id, Grant.id, Grant.mode, Source.kind)
         .select_from(Grant)
         .join(Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id))
+        .outerjoin(TelegramBinding, and_(
+            TelegramBinding.workspace_id == Source.workspace_id,
+            TelegramBinding.source_id == Source.id,
+        ))
         .where(
             Grant.workspace_id == workspace_id,
             Grant.mode.in_(("reference", "analyze")),
@@ -96,6 +101,9 @@ def active_grants(workspace_id: UUID, snapshot: JournalSnapshot):
             Grant.expires_at > now,
             Source.enabled,
             Source.is_public,
+            or_(Source.kind != "telegram", and_(
+                TelegramBinding.policy_ref == Grant.id, TelegramBinding.blocked_reason.is_(None)
+            )),
             Grant.source_id.not_in([entry.source_id for entry in snapshot.entries]),
         )
     )

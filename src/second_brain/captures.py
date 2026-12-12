@@ -117,6 +117,8 @@ def matches(revision: Revision, content_key: str, policy_ref: UUID) -> bool:
 def capture(
     db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None,
     *, manual_request_id: UUID | None = None,
+    source_kind: Literal["manual", "telegram"] = "manual",
+    delivery_provenance: str | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -125,7 +127,7 @@ def capture(
         return Receipt(capture_id=None, status="denied", late=False), False
     now = datetime.now(UTC)
     operation = AccessMode(envelope.operation)
-    admission = admit(scope, operation, load_grant(db, scope, manual_only=True), now=now)
+    admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
 
@@ -151,6 +153,8 @@ def capture(
     )
     if title is not None or envelope.project_id is not None:
         receipt_key = digest(receipt_key, title, str(envelope.project_id))
+    if delivery_provenance is not None:
+        receipt_key = digest(receipt_key, delivery_provenance)
     existing = db.scalar(
         select(Capture).where(
             Capture.workspace_id == workspace_id,
@@ -166,7 +170,7 @@ def capture(
     if envelope.project_id is not None:
         require_active_project(lock_project(db, workspace_id, envelope.project_id))
         _, snapshot = checked_journal(db, config, workspace_id)
-        admission = admit(scope, operation, load_grant(db, scope, manual_only=True), now=datetime.now(UTC))
+        admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=datetime.now(UTC))
         if admission.denied or is_revoked(snapshot, scope.source_id):
             return Receipt(capture_id=None, status="denied", late=False), False
     document = db.scalar(
@@ -228,7 +232,7 @@ def capture(
             enqueue_preparation(db, revision, now=now)
             if successor is not None and not matches(successor, content_key, scope.policy_ref):
                 successor_scope = CaptureScope(workspace_id, scope.source_id, successor.policy_ref)
-                successor_grant = load_grant(db, successor_scope, manual_only=True)
+                successor_grant = load_grant(db, successor_scope, source_kind=source_kind)
                 if not admit(successor_scope, AccessMode.ANALYZE, successor_grant, now=now).denied:
                     enqueue_preparation(db, successor, now=now)
     row = Capture(

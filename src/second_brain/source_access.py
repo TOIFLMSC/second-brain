@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.capture_models import Grant, Source
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant
+from second_brain.telegram.models import TelegramBinding
 
 
 def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
@@ -15,11 +16,15 @@ def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
 
 
 def load_grant(
-    db: Session, scope: CaptureScope, *, manual_only: bool = False
+    db: Session, scope: CaptureScope, *, source_kind: str | None = None
 ) -> SourceGrant | None:
     source = db.get(Source, (scope.workspace_id, scope.source_id), populate_existing=True)
-    if source is None or (manual_only and source.kind != "manual"):
+    if source is None or (source_kind is not None and source.kind != source_kind):
         return None
+    if source.kind == "telegram":
+        binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
+        if binding is None or binding.blocked_reason is not None or binding.policy_ref != scope.policy_ref:
+            return None
     grant = db.get(
         Grant, (scope.workspace_id, scope.source_id, scope.policy_ref), populate_existing=True
     )
