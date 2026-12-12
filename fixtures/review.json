@@ -1,0 +1,16 @@
+{
+  "review_id": "review-demo-001",
+  "revision": 1,
+  "project_id": "demo-reminders",
+  "question": "Can exported reminders be restored with schedule exceptions intact?",
+  "coverage": "partial",
+  "claims": [
+    {
+      "id": "sample-observation-01",
+      "kind": "personal_note",
+      "text": "In the synthetic example, two weekly reminders have excluded dates."
+    }
+  ],
+  "constraint": "Synthetic acceptance data. Owner-only access. Review only.",
+  "local_result": null
+}
