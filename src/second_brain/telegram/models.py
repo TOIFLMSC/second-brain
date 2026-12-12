@@ -92,6 +92,9 @@ class TelegramAlbumPart(Base):
     body: Mapped[str | None] = mapped_column(Text)
     photo_id: Mapped[int | None] = mapped_column(BigInteger)
     photo_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pdf_document_id: Mapped[int | None] = mapped_column(BigInteger)
+    pdf_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pdf_size: Mapped[int | None]
 
 
 class TelegramCapturePhoto(Base):
@@ -117,6 +120,51 @@ class TelegramCapturePhoto(Base):
     photo_id: Mapped[int] = mapped_column(BigInteger)
     grouped_id: Mapped[int | None] = mapped_column(BigInteger)
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TelegramCapturePdf(Base):
+    __tablename__ = "telegram_capture_pdfs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "policy_ref"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id",
+             "capture_revisions.id", "capture_revisions.policy_ref"], ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "message_id > 0 AND message_id <= 2147483647 AND document_id > 0 AND size > 0",
+            name="telegram_capture_pdf_identity",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    policy_ref: Mapped[UUID]
+    document_id: Mapped[int] = mapped_column(BigInteger)
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    size: Mapped[int]
+
+
+class TelegramPdfSnapshot(Base):
+    __tablename__ = "telegram_pdf_snapshots"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "message_id"],
+            ["telegram_capture_pdfs.workspace_id", "telegram_capture_pdfs.source_id",
+             "telegram_capture_pdfs.revision_id", "telegram_capture_pdfs.message_id"], ondelete="CASCADE",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    origin: Mapped[str] = mapped_column(String(2048))
+    text: Mapped[str] = mapped_column(Text)
+    pdf_pages: Mapped[list[dict[str, int]]] = mapped_column(JSONB)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class TelegramObservation(Base):

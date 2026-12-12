@@ -504,6 +504,7 @@ def read_batch(
             ),
             config, source_kind="telegram", delivery_provenance=provenance,
             photos=(item.photo,) if item.photo is not None else (),
+            pdfs=(item.pdf,) if item.pdf is not None else (),
         )
         if result.capture_id is None:
             raise CoverageChanged("Source grant changed while applying the batch")

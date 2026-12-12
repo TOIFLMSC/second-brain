@@ -21,6 +21,7 @@ from second_brain.analysis.extract import (
 from second_brain.analysis.fetch import MAX_DOCUMENTS, FetchedDocument, PdfPageSpan, canonical_url
 from second_brain.analysis.linked import linked_observations, links_to_reanalyze
 from second_brain.analysis.ocr_evidence import screenshot_fragments
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
 from second_brain.analysis.revisit import revisit_decision
 from second_brain.capture_models import Capture, Revision, Source
@@ -32,13 +33,23 @@ from second_brain.decision_models import (
     ProposalDocument,
     ProposalFragment,
 )
-from second_brain.jobs import LINKED_ANALYSIS, OCR_ANALYSIS, Lease, complete, owns_lease, settle
+from second_brain.jobs import (
+    LINKED_ANALYSIS,
+    OCR_ANALYSIS,
+    TELEGRAM_PDF_ANALYSIS_PREFIX,
+    Lease,
+    complete,
+    owns_lease,
+    settle,
+    telegram_job_message,
+)
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.proposal_store import ProposalText, eligible_revision, write_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
 from second_brain.source_access import current_binding
-from second_brain.telegram.models import TelegramBinding
+from second_brain.telegram.media_jobs import media_scope
+from second_brain.telegram.models import TelegramBinding, TelegramPdfSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -84,13 +95,18 @@ def store_grounded(
     config: JournalConfig, observations: dict[str, int],
 ) -> None:
     linked_update = lease.stage == LINKED_ANALYSIS
+    native_pdf = lease.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX)
     generation = lease.generation if lease.stage == OCR_ANALYSIS else 0
     for candidate in drafts:
         document_ordinals = sorted({
             evidence.document for evidence in candidate.fragments if evidence.document is not None
         })
-        cited_links = {request.documents[ordinal - 1].snapshot.requested_url for ordinal in document_ordinals}
+        documents = [request.documents[ordinal - 1].snapshot for ordinal in document_ordinals]
+        cited_links = {item.requested_url for item in documents if item.telegram_message_id is None}
+        cited_pdfs = {item.telegram_message_id for item in documents if item.telegram_message_id is not None}
         if linked_update and not cited_links:
+            continue
+        if native_pdf and not cited_pdfs:
             continue
         cited_ocr = {
             (item.ocr.image_digest, item.ocr.version, item.ocr.line)
@@ -135,8 +151,18 @@ def store_grounded(
                         ProposalDocument.workspace_id == idea.workspace_id,
                         ProposalDocument.idea_id == idea.id, ProposalDocument.version == latest.version,
                         ProposalDocument.requested_url.in_(cited_links),
+                        ProposalDocument.telegram_message_id.is_(None),
                     ))
                     if not any(observations.get(row.requested_url, 0) > row.observation for row in outdated):
+                        continue
+                    published_ocr_generation = previous.ocr_generation
+                elif native_pdf:
+                    old_pdfs = set(db.scalars(select(ProposalDocument.telegram_message_id).where(
+                        ProposalDocument.workspace_id == idea.workspace_id,
+                        ProposalDocument.idea_id == idea.id, ProposalDocument.version == latest.version,
+                        ProposalDocument.telegram_message_id.is_not(None),
+                    )))
+                    if cited_pdfs <= old_pdfs:
                         continue
                     published_ocr_generation = previous.ocr_generation
                 else:
@@ -188,6 +214,7 @@ def store_grounded(
                 text=snapshot.text, digest=snapshot.digest,
                 observation=observations.get(snapshot.requested_url, 0),
                 pdf_pages=snapshot.stored_pdf_pages(),
+                telegram_message_id=snapshot.telegram_message_id,
             ))
         if document_ordinals:
             db.flush()
@@ -211,11 +238,14 @@ def analyze_lease(
     revision_key = (lease.workspace_id, lease.source_id, lease.revision_id)
     reservation = None
     linked_update = lease.stage == LINKED_ANALYSIS
-    fetch_documents = runtime.fetcher is not None and not linked_update
+    native_pdf = lease.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX)
+    fetch_documents = runtime.fetcher is not None and not linked_update and not native_pdf
     observations: dict[str, int] = {}
     saved_documents: dict[str, FetchedDocument] = {}
     pending: set[str] = set()
     automatic = False
+    native_generation: int | None = None
+    native_documents: tuple[FetchedDocument, ...] = ()
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
@@ -226,6 +256,21 @@ def analyze_lease(
         if revision is None or revision.body is None or not eligible_revision(db, revision):
             complete(db, lease)
             return
+        if native_pdf:
+            message_id = telegram_job_message(lease.stage, TELEGRAM_PDF_ANALYSIS_PREFIX)
+            snapshot = db.get(TelegramPdfSnapshot, (*revision_key, message_id)) if message_id is not None else None
+            if snapshot is None or lease.source_id not in runtime.native_pdf_sources:
+                complete(db, lease)
+                return
+            media = media_scope(db, config, lease, runtime.native_pdf_sources)
+            if media is None:
+                postpone_native_scope(db, lease)
+                return
+            native_generation = media.generation
+            native_documents = (FetchedDocument(
+                snapshot.origin, snapshot.origin, PDF_TYPE, snapshot.fetched_at, snapshot.text,
+                tuple(PdfPageSpan.model_validate(page) for page in snapshot.pdf_pages), snapshot.message_id,
+            ),)
         fragments = source_fragments(revision.body)
         ocr: tuple[Fragment, ...] = ()
         if lease.stage == OCR_ANALYSIS and lease.source_id in runtime.ocr_sources:
@@ -233,7 +278,7 @@ def analyze_lease(
             if not ocr:
                 complete(db, lease)
                 return
-        if not fragments and not ocr and not linked_update:
+        if not fragments and not ocr and not linked_update and not native_documents:
             complete(db, lease)
             return
         projects = confirmed_projects(db, lease)
@@ -243,7 +288,7 @@ def analyze_lease(
         inline = AnalysisInput(revision.origin, fragments, projects, ocr_fragments=ocr)
         body = revision.body
         rows = {}
-        if runtime.fetcher is not None:
+        if runtime.fetcher is not None and not native_pdf:
             rows = linked_observations(db, evidence)
             observations = {url: row.generation for url, row in rows.items()}
             hosts = runtime.fetcher.hosts
@@ -278,6 +323,8 @@ def analyze_lease(
             ) >= runtime.provider.estimate(inline)
 
     request = inline
+    if native_documents:
+        request = inline.with_documents(native_documents)
     if linked_update:
         request = inline.with_documents(tuple(saved_documents.values())[:MAX_DOCUMENTS])
     if fetch_documents and runtime.fetcher is not None:
@@ -301,11 +348,14 @@ def analyze_lease(
             return
         if defer_paused_linked_update(db, lease, automatic):
             return
+        if not native_scope_current(db, config, lease, runtime, native_generation):
+            postpone_native_scope(db, lease)
+            return
         revision = db.get(Revision, revision_key)
         if revision is None or not eligible_revision(db, revision):
             complete(db, lease)
             return
-        if request.documents and not documents_still_current(db, evidence, observations):
+        if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
             postpone_linked_change(db, lease)
             return
         if runtime.daily_token_limit is not None:
@@ -314,7 +364,7 @@ def analyze_lease(
             try:
                 estimate = runtime.provider.estimate(request)
             except AnalysisInvalid:
-                if not request.documents or linked_update:
+                if not request.documents or linked_update or native_pdf:
                     raise
                 request = inline
                 estimate = runtime.provider.estimate(inline)
@@ -322,7 +372,7 @@ def analyze_lease(
                 db, lease.workspace_id, now.date(), tokens=estimate,
                 limit=runtime.daily_token_limit, background=background,
             )
-            if reservation is None and request.documents and not linked_update:
+            if reservation is None and request.documents and not linked_update and not native_pdf:
                 request = inline
                 reservation = reserve(
                     db, lease.workspace_id, now.date(), tokens=runtime.provider.estimate(inline),
@@ -360,6 +410,9 @@ def analyze_lease(
             return
         if defer_paused_linked_update(db, lease, automatic):
             return
+        if not native_scope_current(db, config, lease, runtime, native_generation):
+            postpone_native_scope(db, lease)
+            return
         revision = db.get(Revision, revision_key)
         if revision is None or not eligible_revision(db, revision):
             complete(db, lease)
@@ -374,7 +427,7 @@ def analyze_lease(
         if current != request.projects:
             settle(db, lease, state="ready", reason="project_changed", delay=timedelta(seconds=5), refund_attempt=True)
             return
-        if request.documents and not documents_still_current(db, evidence, observations):
+        if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
             postpone_linked_change(db, lease)
             return
         reviewed = {item.snapshot.requested_url for item in request.documents} if linked_update else set()
@@ -396,3 +449,16 @@ def documents_still_current(db: Session, evidence: EvidenceRef, observations: di
 
 def postpone_linked_change(db: Session, lease: Lease) -> None:
     settle(db, lease, state="ready", reason="linked_evidence_changed", refund_attempt=True)
+
+
+def native_scope_current(
+    db: Session, config: JournalConfig, lease: Lease, runtime: AnalysisRuntime, generation: int | None,
+) -> bool:
+    if generation is None:
+        return True
+    current = media_scope(db, config, lease, runtime.native_pdf_sources)
+    return current is not None and current.generation == generation
+
+
+def postpone_native_scope(db: Session, lease: Lease) -> None:
+    settle(db, lease, state="ready", reason="pdf_scope_changed", delay=timedelta(seconds=5), refund_attempt=True)

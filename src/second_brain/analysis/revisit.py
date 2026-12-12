@@ -24,6 +24,7 @@ from second_brain.decision_models import (
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
+from second_brain.telegram.models import TelegramPdfSnapshot
 
 RevisitState = Literal["condition_observed", "awaiting_condition", "constraint_active"]
 
@@ -118,6 +119,12 @@ def previously_present(
         ProposalDocument.fetched_at <= since,
     ))
     if any(contains(text) for text in documents):
+        return True
+    native_pdfs = db.scalars(select(TelegramPdfSnapshot.text).where(
+        TelegramPdfSnapshot.workspace_id == revision.workspace_id, TelegramPdfSnapshot.source_id == revision.source_id,
+        TelegramPdfSnapshot.revision_id.in_(history), TelegramPdfSnapshot.fetched_at <= since,
+    ))
+    if any(contains(text) for text in native_pdfs):
         return True
     snapshots = db.scalars(select(OCRSnapshot).where(
         OCRSnapshot.workspace_id == revision.workspace_id, OCRSnapshot.source_id == revision.source_id,

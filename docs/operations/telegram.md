@@ -25,4 +25,12 @@ The reader supports native photos in individual posts and verified albums, inclu
 
 The reader preserves legacy capture receipts on replay. A confirmed edit with a different photo creates a new revision even when the caption is unchanged. Pausing a source leaves queued photo work eligible after resuming. Revocation and confirmed publication deletion remove photo jobs and OCR snapshots. The photo worker uses local Tesseract. Hosted analysis of the resulting text has a separate [source allowlist](analysis.md#local-screenshot-ocr). The tested download path uses synthetic Telegram responses. CDN redirects and a live session smoke test remain open.
 
+## Text PDFs attached to Telegram posts
+
+Apply the current migrations and rerun `python tools/grant_db_runtime.py`. Set `SECOND_BRAIN_TELEGRAM_PDF_SOURCES` in the reader to the comma-separated source IDs approved for local PDF extraction. Eligible posts can contain a PDF without a caption. For a confirmed album, each PDF is tied to its own message and the shared album revision. Receipt replays preserve the stored edition. Replacing a file creates a new edition even when the caption stays the same.
+
+The reader rechecks the publication and access before download and before saving. It retrieves each file only from its verified Telegram message. File bytes and temporary download parameters stay in memory. Forwarded copies, protected messages, expiring media and spoilers stay outside this path. The reader retries an expired file reference once and uses the same [local parser and limits as linked PDFs](analysis.md#linked-pdfs). Revocation and confirmed publication deletion remove the stored text and its dependent proposals. [Telegram file API](https://core.telegram.org/api/files#downloading-files) · [File references](https://core.telegram.org/api/file-references)
+
+For hosted analysis, also approve the source in the separate [native PDF analysis list](analysis.md#native-telegram-pdfs). The reader works with no model configuration. The native download path has been tested with synthetic Telegram responses.
+
 To turn off the pilot, stop the reader and restart the owner API without the two bridge settings. The Telegram account holder can terminate the dedicated session in Telegram's Devices settings.

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from second_brain.analysis.pdf import MAX_PDF_BYTES
 from second_brain.policy import AccessMode
 
 HANDLE = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
@@ -83,6 +84,19 @@ class PhotoReference:
 
 
 @dataclass(frozen=True)
+class PdfReference:
+    message_id: int
+    document_id: int
+    grouped_id: int | None
+    edited_at: datetime | None
+    size: int
+
+    def fingerprint(self) -> tuple[int, int, int | None, str | None, int]:
+        edited = self.edited_at.astimezone(UTC).isoformat() if self.edited_at is not None else None
+        return self.message_id, self.document_id, self.grouped_id, edited, self.size
+
+
+@dataclass(frozen=True)
 class Update:
     message: MessageKey
     position: int
@@ -101,6 +115,8 @@ class Update:
     first_possible_position: int | None = None
     edited_at: datetime | None = None
     photo_id: int | None = None
+    pdf_document_id: int | None = None
+    pdf_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +136,7 @@ class Observation:
     first_possible_position: int | None = None
     edited_at: datetime | None = None
     photo: PhotoReference | None = None
+    pdf: PdfReference | None = None
 
 
 def public_handle(address: str) -> str:
@@ -194,20 +211,27 @@ def normalize(
     if content is not None and (not content.strip() or "\0" in content):
         content = None
     mode = AccessMode.ANALYZE if content is not None else AccessMode.REFERENCE
-    photo = None
-    if (
-        allowed_mode is AccessMode.ANALYZE and update.photo_id is not None
-        and 0 < update.photo_id <= 2**63 - 1 and 0 < location.message_id <= 2**31 - 1
+    attachment_allowed = (
+        allowed_mode is AccessMode.ANALYZE and 0 < location.message_id <= 2**31 - 1
         and (update.edited_at is None or update.edited_at.utcoffset() is not None)
-    ):
+    )
+    photo = None
+    if attachment_allowed and update.photo_id is not None and 0 < update.photo_id <= 2**63 - 1:
         photo = PhotoReference(location.message_id, update.photo_id, update.grouped_id, update.edited_at)
+    pdf = None
+    if (
+        attachment_allowed and update.pdf_document_id is not None and 0 < update.pdf_document_id <= 2**63 - 1
+        and update.pdf_size is not None and 0 < update.pdf_size <= MAX_PDF_BYTES
+    ):
+        pdf = PdfReference(location.message_id, update.pdf_document_id, update.grouped_id,
+                           update.edited_at, update.pdf_size)
     if update.kind is EventKind.REPLY:
         if update.reply_to is None or update.reply_to <= 0 or update.reply_to == location.message_id:
             return None
         return replace(
             base, intent=Intent.COMMENT, mode=mode,
-            reply_to=MessageKey(peer.id, update.reply_to), text=content, photo=photo,
+            reply_to=MessageKey(peer.id, update.reply_to), text=content, photo=photo, pdf=pdf,
         )
     return replace(
-        base, mode=mode, original=location, grouped_id=update.grouped_id, text=content, photo=photo,
+        base, mode=mode, original=location, grouped_id=update.grouped_id, text=content, photo=photo, pdf=pdf,
     )

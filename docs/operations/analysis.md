@@ -11,6 +11,7 @@ The worker's ordinary local preparation remains available with no provider confi
 | `SECOND_BRAIN_OPENAI_MODEL` | Model available to that API project with Structured Outputs |
 | `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` | Comma-separated Second Brain source UUIDs approved for hosted processing |
 | `SECOND_BRAIN_HOSTED_OCR_SOURCES` | Optional subset of hosted source UUIDs approved for sending recognized screenshot text |
+| `SECOND_BRAIN_HOSTED_TELEGRAM_PDF_SOURCES` | Optional subset of hosted source UUIDs approved for sending extracted native Telegram PDF text |
 | `SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT` | Positive daily token allocation per workspace in UTC |
 | `SECOND_BRAIN_DOCUMENT_HOSTS` | Optional comma-separated exact hostnames of sites approved for anonymous retrieval and hosted analysis |
 
@@ -35,6 +36,12 @@ Set `SECOND_BRAIN_LINKED_PDF=1` in the analysis worker to allow text extraction 
 The fetcher accepts up to 4 MiB and 40 pages. The local pypdf process extracts the text layer under a 256 MiB memory limit and a three-second parse deadline within the fetch deadline. A snapshot holds up to 16,000 normalized characters. Encrypted files, files with no usable text layer and files that exceed a limit are unavailable for linked analysis. The initial fetch and rechecks use the same policy and URL checks. [pypdf text extraction](https://pypdf.readthedocs.io/en/6.21.4/user/extract-text.html)
 
 The document endpoint returns `pdf_pages` with one-based page numbers and offsets into the normalized snapshot. Quoted fragments stay within their page. Rechecks compare extracted text, page spans and the final address. The stored SHA-256 covers the normalized text. The model can receive masked text with its fragment numbers. PDF bytes, page geometry and annotations stay outside the request.
+
+### Native Telegram PDFs
+
+Configure [local extraction in the Telegram reader](telegram.md#text-pdfs-attached-to-telegram-posts) first. Approve the same source UUID for hosted processing in `SECOND_BRAIN_HOSTED_TELEGRAM_PDF_SOURCES` and `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` in the analysis worker. Each job supplies the extracted text of one authorized PDF and the permitted caption. A proposal published by this job needs an exact PDF citation. Its historical document view includes the page spans and `telegram_message_id` for the post that held the file.
+
+The model request carries masked text with fragment numbers. The owner can open the original Telegram message from the document citation. Native attachments are updated by a new Telegram revision. HTTP rechecks apply only to linked documents.
 
 ### Recheck linked citations
 
@@ -77,4 +84,4 @@ The worker checks the latest refusal for the same source, document and project d
 
 Automatic reconsideration requires an exact quotation covering a standalone matching assertion observed after the refusal. Earlier editions of the document and earlier retained linked documents and screenshots are checked for the same assertion. A quotation inside a larger passage needs manual review because surrounding text can qualify or contradict it. When evidence falls short, the worker stores a reference edition with its citations and an existing insufficient-evidence status. If the newest history is unavailable under the current grant, the new edition stays a reference without exposing the old reason or using an earlier refusal. Previous decisions and their action keys retain their original meaning. The idea API exposes the revisit state, the authorized prior receipt when available and the one-based ordinal of a matching citation.
 
-Native Telegram PDF attachments and OCR for scanned PDFs remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+OCR for scanned PDFs remains open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

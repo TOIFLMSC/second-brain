@@ -115,6 +115,7 @@ class DocumentView(BaseModel):
     text: str
     digest: str
     pdf_pages: list[PdfPageSpan] | None = None
+    telegram_message_id: int | None = None
 
 
 class DocumentCheck(BaseModel):
@@ -339,6 +340,7 @@ def recheck_documents(
             documents = tuple(db.scalars(select(ProposalDocument).where(
                 ProposalDocument.workspace_id == idea.workspace_id,
                 ProposalDocument.idea_id == idea.id, ProposalDocument.version == version,
+                ProposalDocument.telegram_message_id.is_(None),
             ).order_by(ProposalDocument.ordinal)))
             if not documents:
                 raise HTTPException(404, "No linked citations")

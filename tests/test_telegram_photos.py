@@ -26,7 +26,7 @@ from second_brain.telegram.directory import DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding, TelegramCapturePhoto
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.mtproto_events import decode_message
-from second_brain.telegram.mtproto_photos import MtprotoPhotos
+from second_brain.telegram.mtproto_media import MtprotoMedia
 from second_brain.telegram.normalize import EventKind, PeerKind, PhotoReference, Role, SourceRule
 from second_brain.telegram.photo_reader import TelegramPhotoReader
 
@@ -37,6 +37,7 @@ class FixtureStream:
         self.action = action
         self.error = error
         self.closed = False
+        self.yielded = 0
 
     async def __aiter__(self):
         if self.error is not None:
@@ -44,6 +45,7 @@ class FixtureStream:
         if self.action is not None:
             await asyncio.to_thread(self.action)
         for chunk in self.chunks:
+            self.yielded += 1
             yield chunk
 
     async def close(self):
@@ -59,7 +61,7 @@ class FixtureMTProto:
         self.length_delta = length_delta
         self.requests = []
         self.streams = []
-        self.client = MtprotoPhotos(MtprotoDirectory(self.rpc, 17), self)
+        self.client = MtprotoMedia(MtprotoDirectory(self.rpc, 17), self)
 
     async def rpc(self, request):
         if isinstance(request, functions.contacts.ResolveUsernameRequest):
@@ -324,7 +326,7 @@ def test_photo_scope_requires_current_collection_owner_and_topic(failure):
             return ResolvedSource(peer, "Synthetic collection", (Role.COLLECTION,), owner_id=self.account_id)
 
     directory = Directory(rpc, 99 if failure == "different_owner" else 17)
-    adapter = MtprotoPhotos(directory, FixtureMTProto({}, bytearray()))
+    adapter = MtprotoMedia(directory, FixtureMTProto({}, bytearray()))
     rule = SourceRule(peer.id, peer.username, Role.COLLECTION, observed.occurred_at,
                       topic_id=41, owner_id=17)
     with pytest.raises(DirectoryError, match="scope_unavailable"):

@@ -49,7 +49,7 @@ def current_linked_citations() -> Select[tuple[ProposalDocument]]:
         )).join(Project, and_(
             Project.workspace_id == Idea.workspace_id, Project.id == Idea.project_id,
             Project.confirmed_revision == Idea.project_revision,
-        )).where(Project.archived_at.is_(None), ~newer)
+        )).where(Project.archived_at.is_(None), ~newer, ProposalDocument.telegram_message_id.is_(None))
     )
 
 
@@ -85,6 +85,8 @@ def record_recheck(
     checks: dict[int, RecheckStatus] = {}
     advanced = False
     for document in documents:
+        if document.telegram_message_id is not None:
+            continue
         fresh = observed.get(document.requested_url)
         if fresh is None:
             checks[document.ordinal] = "unavailable"

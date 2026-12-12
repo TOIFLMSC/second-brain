@@ -21,15 +21,15 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Document, Job, Revision
 from second_brain.db import Db
-from second_brain.jobs import enqueue_telegram_photo, failed_jobs
+from second_brain.jobs import enqueue_telegram_pdf, enqueue_telegram_photo, failed_jobs
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project, require_active_project
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import load_grant, lock_source
-from second_brain.telegram.models import TelegramCapturePhoto
-from second_brain.telegram.normalize import PhotoReference
+from second_brain.telegram.models import TelegramCapturePdf, TelegramCapturePhoto
+from second_brain.telegram.normalize import PdfReference, PhotoReference
 
 router = APIRouter(prefix="/captures")
 OpaqueKey = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[ -~]+$")]
@@ -123,6 +123,7 @@ def capture(
     delivery_provenance: str | None = None,
     content_provenance: str | None = None,
     photos: tuple[PhotoReference, ...] = (),
+    pdfs: tuple[PdfReference, ...] = (),
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -132,6 +133,8 @@ def capture(
     now = datetime.now(UTC)
     if photos and source_kind != "telegram":
         raise ValueError("Photo references require a trusted Telegram observation")
+    if pdfs and source_kind != "telegram":
+        raise ValueError("PDF references require a trusted Telegram observation")
     existing = db.scalar(select(Capture).where(
         Capture.workspace_id == workspace_id, Capture.source_id == scope.source_id,
         Capture.delivery_key == envelope.delivery_key,
@@ -142,7 +145,12 @@ def capture(
     ).limit(1)) is None:
         # A replay cannot attach today's image metadata to a legacy edition.
         photos = ()
-    operation = AccessMode.ANALYZE if photos else AccessMode(envelope.operation)
+    if pdfs and existing is not None and db.scalar(select(TelegramCapturePdf.message_id).where(
+        TelegramCapturePdf.workspace_id == workspace_id, TelegramCapturePdf.source_id == scope.source_id,
+        TelegramCapturePdf.revision_id == existing.revision_id,
+    ).limit(1)) is None:
+        pdfs = ()
+    operation = AccessMode.ANALYZE if photos or pdfs else AccessMode(envelope.operation)
     admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
@@ -152,9 +160,9 @@ def capture(
     body = None
     if admission.mode is AccessMode.ANALYZE:
         body = envelope.note.get_secret_value() if envelope.note else None
-        if body is None and photos:
+        if body is None and (photos or pdfs):
             body = ""
-        if body is None or (not body and not photos) or "\0" in body:
+        if body is None or (not body and not photos and not pdfs) or "\0" in body:
             raise HTTPException(422, "Analysis requires a valid note")
 
     origin = str(envelope.origin)
@@ -165,6 +173,8 @@ def capture(
         content_key = digest(content_key, content_provenance)
     if photos:
         content_key = digest(content_key, [item.fingerprint() for item in photos])
+    if pdfs:
+        content_key = digest(content_key, "telegram_pdf", [item.fingerprint() for item in pdfs])
     receipt_key = digest(
         envelope.external_key,
         envelope.source_order,
@@ -250,13 +260,27 @@ def capture(
                 grouped_id=item.grouped_id, edited_at=item.edited_at,
             ))
             enqueue_telegram_photo(db, EvidenceRef(scope, revision.id), item.message_id, now=now)
+        db.add_all(TelegramCapturePdf(
+            workspace_id=workspace_id, source_id=scope.source_id, revision_id=revision.id,
+            policy_ref=scope.policy_ref, message_id=item.message_id, document_id=item.document_id,
+            grouped_id=item.grouped_id, edited_at=item.edited_at, size=item.size,
+        ) for item in pdfs)
         if not unchanged:
             enqueue_preparation(db, revision, now=now)
+            for pdf in pdfs:
+                enqueue_telegram_pdf(db, EvidenceRef(scope, revision.id), pdf.message_id, now=now)
             if successor is not None and not matches(successor, content_key, scope.policy_ref):
                 successor_scope = CaptureScope(workspace_id, scope.source_id, successor.policy_ref)
                 successor_grant = load_grant(db, successor_scope, source_kind=source_kind)
                 if not admit(successor_scope, AccessMode.ANALYZE, successor_grant, now=now).denied:
                     enqueue_preparation(db, successor, now=now)
+                    for message_id in db.scalars(select(TelegramCapturePdf.message_id).where(
+                        TelegramCapturePdf.workspace_id == workspace_id,
+                        TelegramCapturePdf.source_id == scope.source_id,
+                        TelegramCapturePdf.revision_id == successor.id,
+                        TelegramCapturePdf.policy_ref == successor.policy_ref,
+                    )):
+                        enqueue_telegram_pdf(db, EvidenceRef(successor_scope, successor.id), message_id, now=now)
     row = Capture(
         id=uuid4(),
         workspace_id=workspace_id,

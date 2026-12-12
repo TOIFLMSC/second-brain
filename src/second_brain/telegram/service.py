@@ -29,9 +29,10 @@ from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.bridge import KEY_HEADER, SOURCE, Bridge
 from second_brain.telegram.directory import DirectoryError, ResolvedSource, SourceDirectory
 from second_brain.telegram.mtproto_directory import TRANSPORT_COOLDOWN_SECONDS, MtprotoDirectory
-from second_brain.telegram.mtproto_photos import MtprotoPhotos
+from second_brain.telegram.mtproto_media import MtprotoMedia
 from second_brain.telegram.normalize import Peer, SourceRule, Update, public_handle
 from second_brain.telegram.passive import PassiveReader
+from second_brain.telegram.pdf_reader import TelegramPdfReader
 from second_brain.telegram.photo_reader import TelegramPhotoReader
 from second_brain.telegram.reader import ReadBatch
 from second_brain.telegram.scoped_client import ScopedTelegramClient
@@ -154,12 +155,16 @@ def build_reader(
                 adapter = LoopDirectory(mtproto, asyncio.get_running_loop())
                 app.state.directory = adapter
                 task = asyncio.create_task(background.run(adapter)) if background is not None else None
-                photo_task = None
+                media = MtprotoMedia(mtproto, client)
+                media_tasks = []
                 if settings.telegram_photo_sources and settings.ocr_executable is not None:
                     photos = TelegramPhotoReader(
-                        factory, settings, MtprotoPhotos(mtproto, client), TesseractEngine(settings.ocr_executable),
+                        factory, settings, media, TesseractEngine(settings.ocr_executable),
                     )
-                    photo_task = asyncio.create_task(photos.run(lambda: app.state.directory is adapter))
+                    media_tasks.append(asyncio.create_task(photos.run(lambda: app.state.directory is adapter)))
+                if settings.telegram_pdf_sources:
+                    pdfs = TelegramPdfReader(factory, settings, media)
+                    media_tasks.append(asyncio.create_task(pdfs.run(lambda: app.state.directory is adapter)))
                 monitor = asyncio.create_task(keep_connected(app, client, adapter, user.id, background))
                 try:
                     yield
@@ -167,10 +172,11 @@ def build_reader(
                     if background is not None and task is not None:
                         background.stop()
                     monitor.cancel()
-                    if photo_task is not None:
-                        photo_task.cancel()
+                    for media_task in media_tasks:
+                        media_task.cancel()
+                    for media_task in media_tasks:
                         with suppress(asyncio.CancelledError):
-                            await photo_task
+                            await media_task
                     with suppress(asyncio.CancelledError):
                         await monitor
                     if task is not None:

@@ -56,6 +56,7 @@ class FetchedDocument:
     fetched_at: datetime
     text: str
     pdf_pages: tuple[PdfPageSpan, ...] = ()
+    telegram_message_id: int | None = None
 
     @property
     def digest(self) -> str:

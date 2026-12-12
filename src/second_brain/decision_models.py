@@ -144,6 +144,7 @@ class ProposalDocument(Base):
     digest: Mapped[str] = mapped_column(String(64))
     observation: Mapped[int] = mapped_column(BigInteger, server_default="0")
     pdf_pages: Mapped[list[dict[str, int]] | None] = mapped_column(JSONB(none_as_null=True))
+    telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class LinkedObservation(Base):

@@ -4,11 +4,10 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from hashlib import sha256
 from time import monotonic
 
-from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -21,26 +20,22 @@ from second_brain.analysis.ocr import (
     prepare_image,
 )
 from second_brain.analysis.ocr_store import store_original
-from second_brain.capture_models import Revision
-from second_brain.db import Owner
 from second_brain.jobs import (
     TELEGRAM_PHOTO_PREFIX,
     Lease,
-    claim,
     complete,
-    owns_lease,
     retry,
     settle,
+    telegram_job_message,
 )
-from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
-from second_brain.proposal_store import eligible_revision
+from second_brain.policy import EvidenceRef
 from second_brain.revocation_journal import JournalUnavailable
-from second_brain.revoke import can_publish, checked_journal
 from second_brain.settings import Settings
 from second_brain.telegram.directory import DirectoryError
+from second_brain.telegram.media_jobs import claim_media, media_scope
 from second_brain.telegram.models import TelegramBinding, TelegramCapturePhoto
-from second_brain.telegram.mtproto_photos import MtprotoPhotos, PhotoUnavailable
-from second_brain.telegram.normalize import Peer, PeerKind, PhotoReference, Role, SourceRule
+from second_brain.telegram.mtproto_media import MediaUnavailable, MtprotoMedia
+from second_brain.telegram.normalize import Peer, PhotoReference, SourceRule
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +52,7 @@ class PhotoTarget:
 class TelegramPhotoReader:
     def __init__(
         self, factory: sessionmaker[Session], settings: Settings,
-        transport: MtprotoPhotos, engine: OCREngine,
+        transport: MtprotoMedia, engine: OCREngine,
     ) -> None:
         self.factory = factory
         self.settings = settings
@@ -66,43 +61,18 @@ class TelegramPhotoReader:
 
     def claim(self) -> Lease | None:
         with self.factory.begin() as db:
-            owner = db.scalar(select(Owner.workspace_id))
-            if owner is None:
-                return None
-            _, snapshot = checked_journal(db, self.settings.revocations, owner)
-            return claim(
-                db, now=datetime.now(UTC), snapshot=snapshot,
-                photo_sources=self.settings.telegram_photo_sources,
-            )
+            return claim_media(db, self.settings.revocations, photo_sources=self.settings.telegram_photo_sources)
 
     def target(self, db: Session, lease: Lease) -> PhotoTarget | None:
-        ref = EvidenceRef(
-            CaptureScope(lease.workspace_id, lease.source_id, lease.policy_ref), lease.revision_id,
-        )
-        if lease.source_id not in self.settings.telegram_photo_sources:
+        message_id = telegram_job_message(lease.stage, TELEGRAM_PHOTO_PREFIX)
+        scope = media_scope(db, self.settings.revocations, lease, self.settings.telegram_photo_sources)
+        if message_id is None or scope is None:
             return None
-        if not can_publish(db, self.settings.revocations, [ref], AccessMode.ANALYZE):
-            return None
-        binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id), populate_existing=True)
-        if binding is None or binding.policy_ref != lease.policy_ref or binding.paused:
-            return None
-        revision = db.get(Revision, (lease.workspace_id, lease.source_id, lease.revision_id))
-        if revision is None or not eligible_revision(db, revision):
-            return None
-        value = lease.stage.removeprefix(TELEGRAM_PHOTO_PREFIX)
-        if not value.isascii() or not value.isdecimal() or len(value) > 10:
-            return None
-        message_id = int(value)
         photo = db.get(TelegramCapturePhoto, (lease.workspace_id, lease.source_id, lease.revision_id, message_id))
-        if photo is None or photo.policy_ref != lease.policy_ref or not owns_lease(db, lease):
+        if photo is None or photo.policy_ref != lease.policy_ref:
             return None
-        rule = SourceRule(
-            binding.peer_id, binding.username, Role(binding.role), binding.since, binding.topic_id,
-            binding.owner_id, frozenset(binding.allowed_authors), binding.paused,
-        )
-        peer = Peer(binding.peer_id, binding.username, PeerKind(binding.peer_kind), True, binding.forum)
         return PhotoTarget(
-            ref, binding.generation, peer, rule,
+            scope.ref, scope.generation, scope.peer, scope.rule,
             PhotoReference(photo.message_id, photo.photo_id, photo.grouped_id, photo.edited_at),
         )
 
@@ -131,17 +101,17 @@ class TelegramPhotoReader:
     ) -> None:
         with self.factory.begin() as db:
             if self.target(db, lease) != target:
-                raise PhotoUnavailable("photo_grant_changed")
+                raise MediaUnavailable("photo_grant_changed")
             if complete(db, lease):
                 store_original(db, target.ref, digest, media_type, image, result)
 
     def stop_scope(self, lease: Lease, target: PhotoTarget | None, reason: str) -> None:
         with self.factory.begin() as db:
-            if target is not None and self.target(db, lease) == target:
+            same_target = target is not None and self.target(db, lease) == target
+            if settle(db, lease, state="failed", reason="photo_access_changed") and same_target:
                 binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id))
                 if binding is not None:
                     binding.blocked_reason = reason
-            settle(db, lease, state="failed", reason="photo_access_changed")
 
     async def work_once(self) -> bool:
         lease = await asyncio.to_thread(self.claim)
@@ -151,27 +121,27 @@ class TelegramPhotoReader:
         try:
             target = await asyncio.to_thread(self.read_target, lease)
             if target is None:
-                raise PhotoUnavailable("photo_grant_changed")
+                raise MediaUnavailable("photo_grant_changed")
 
             async def allowed() -> bool:
                 return await asyncio.to_thread(self.read_target, lease) == target
 
             data = await self.transport.read(target.rule, target.peer, target.photo, allowed)
             if not await allowed():
-                raise PhotoUnavailable("photo_grant_changed")
+                raise MediaUnavailable("photo_grant_changed")
             if data.startswith(b"\x89PNG\r\n\x1a\n"):
                 media_type = "image/png"
             elif data.startswith(b"\xff\xd8"):
                 media_type = "image/jpeg"
             else:
-                raise PhotoUnavailable("photo_format_unsupported")
+                raise MediaUnavailable("photo_format_unsupported")
             image = await asyncio.to_thread(prepare_image, data, media_type)
             result = await asyncio.to_thread(self.engine.recognize, image)
             if not await allowed():
-                raise PhotoUnavailable("photo_grant_changed")
+                raise MediaUnavailable("photo_grant_changed")
             await asyncio.wait_for(self.transport.current_photo(target.rule, target.peer, target.photo), timeout=15)
             await asyncio.to_thread(self.save_result, lease, target, sha256(data).hexdigest(), media_type, image, result)
-        except PhotoUnavailable as exc:
+        except MediaUnavailable as exc:
             await asyncio.to_thread(self.fail, lease, str(exc))
         except OCRInputError:
             await asyncio.to_thread(self.fail, lease, "photo_ocr_invalid")

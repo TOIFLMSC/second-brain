@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from telethon import types
 
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.policy import AccessMode
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.normalize import ActorKind, EventKind, MessageKey, Peer, Update
@@ -64,6 +65,7 @@ def decode_message(
     protected = bool(peer.copy_protected or message.noforwards or message.restriction_reason)
     body = message.message if mode is AccessMode.ANALYZE and not forwarded and not protected else None
     photo = None
+    pdf = None
     if mode is AccessMode.ANALYZE and not forwarded and not protected:
         media = message.media
         if (
@@ -71,6 +73,12 @@ def decode_message(
             and not message.ttl_period and not media.ttl_seconds and not media.spoiler
         ):
             photo = media.photo.id
+        elif (
+            isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document)
+            and not message.ttl_period and not media.ttl_seconds and not media.spoiler
+            and media.document.mime_type.strip().lower() == PDF_TYPE
+        ):
+            pdf = media.document
     return Update(
         message=MessageKey(peer.id, message.id), position=position, occurred_at=message.date,
         kind=EventKind.REPLY if reply_to is not None else EventKind.MESSAGE, actor_kind=actor_kind,
@@ -78,6 +86,7 @@ def decode_message(
         reply_to=reply_to, grouped_id=message.grouped_id, copy_protected=protected,
         revision_order=revision_order, first_possible_position=first_possible_position,
         edited_at=message.edit_date, photo_id=photo,
+        pdf_document_id=pdf.id if pdf is not None else None, pdf_size=pdf.size if pdf is not None else None,
     )
 
 

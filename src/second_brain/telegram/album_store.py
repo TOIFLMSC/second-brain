@@ -16,7 +16,14 @@ from second_brain.policy import AccessMode, CaptureScope
 from second_brain.revocation_journal import JournalConfig
 from second_brain.telegram.album import MAX_ALBUM_MEMBERS, Album, AlbumProbe, PendingPart
 from second_brain.telegram.models import TelegramAlbumPart
-from second_brain.telegram.normalize import Intent, MessageKey, Observation, Peer, PhotoReference
+from second_brain.telegram.normalize import (
+    Intent,
+    MessageKey,
+    Observation,
+    PdfReference,
+    Peer,
+    PhotoReference,
+)
 
 PartKey = tuple[int, AccessMode, str | None]
 
@@ -67,7 +74,7 @@ def stored_parts(
     body = part.body if mode is AccessMode.ANALYZE else literal(None)
     rows = db.execute(select(
         part.message_id, part.position, part.occurred_at, part.topic_id, body.label("body"),
-        part.photo_id, part.photo_edited_at,
+        part.photo_id, part.photo_edited_at, part.pdf_document_id, part.pdf_edited_at, part.pdf_size,
     ).where(
         part.workspace_id == scope.workspace_id, part.source_id == scope.source_id,
         part.policy_ref == scope.policy_ref, part.grouped_id == grouped_id,
@@ -80,6 +87,8 @@ def stored_parts(
         original=MessageKey(peer.id, row.message_id), grouped_id=grouped_id, text=row.body,
         photo=(PhotoReference(row.message_id, row.photo_id, grouped_id, row.photo_edited_at)
                if mode is AccessMode.ANALYZE and row.photo_id is not None else None),
+        pdf=(PdfReference(row.message_id, row.pdf_document_id, grouped_id, row.pdf_edited_at, row.pdf_size)
+             if mode is AccessMode.ANALYZE and row.pdf_document_id is not None and row.pdf_size is not None else None),
     ) for row in rows)
 
 
@@ -97,6 +106,9 @@ def write_parts(
             "mode": part.mode.value, "body": part.text,
             "photo_id": part.photo.photo_id if part.photo else None,
             "photo_edited_at": part.photo.edited_at if part.photo else None,
+            "pdf_document_id": part.pdf.document_id if part.pdf else None,
+            "pdf_edited_at": part.pdf.edited_at if part.pdf else None,
+            "pdf_size": part.pdf.size if part.pdf else None,
         }
         for part in parts
     ])
@@ -104,6 +116,7 @@ def write_parts(
         index_elements=["workspace_id", "source_id", "policy_ref", "message_id"],
         set_={column: getattr(stmt.excluded, column) for column in (
             "position", "occurred_at", "mode", "body", "photo_id", "photo_edited_at",
+            "pdf_document_id", "pdf_edited_at", "pdf_size",
         )},
         where=stmt.excluded.position > TelegramAlbumPart.position,
     ))
@@ -115,7 +128,7 @@ def remember_grouped_action(
     # This membership survives removal of a link to a revoked original. The action's text
     # belongs to its own capture and does not become an album caption.
     write_parts(db, scope, grouped_id, document_id, (
-        replace(item, mode=AccessMode.REFERENCE, text=None, photo=None),
+        replace(item, mode=AccessMode.REFERENCE, text=None, photo=None, pdf=None),
     ))
 
 
@@ -132,12 +145,15 @@ def capture_album(
         position = member.revision_order if member.revision_order is not None else member.position
         recorded = known.get(member.place.message_id)
         photo = member.photo
+        pdf = member.pdf
         if recorded is not None and recorded.position == position and recorded.photo is None:
             photo = None
+        if recorded is not None and recorded.position == position and recorded.pdf is None:
+            pdf = None
         editions.append(replace(
             member, position=position, first_possible_position=None, revision_order=None, edited_at=None,
-            photo=photo, mode=AccessMode.ANALYZE if photo else member.mode,
-            text=(member.text or "") if photo else member.text,
+            photo=photo, pdf=pdf, mode=AccessMode.ANALYZE if photo or pdf else member.mode,
+            text=(member.text or "") if photo or pdf else member.text,
         ))
     for part in sorted(editions, key=lambda member: member.position):
         album = album.apply(part)
@@ -150,9 +166,10 @@ def capture_album(
     document = db.scalar(select(Document).where(*where_document))
     content = signature(album.parts)
     photos = tuple(part.photo for part in album.parts if part.photo is not None)
+    pdfs = tuple(part.pdf for part in album.parts if part.pdf is not None)
     changed = content != signature(previous) or photos != tuple(
         part.photo for part in previous if part.photo is not None
-    )
+    ) or pdfs != tuple(part.pdf for part in previous if part.pdf is not None)
     if changed:
         last_order = db.scalar(select(func.max(Revision.source_order)).where(
             Revision.workspace_id == scope.workspace_id, Revision.source_id == scope.source_id,
@@ -167,7 +184,7 @@ def capture_album(
                 delivery_key=f"{external_key}:{scope.policy_ref.hex}:{order}", source_order=order,
                 occurred_at=occurred, origin=HttpUrl(album.parts[0].address), owner_selected=owner_selected,
                 operation="analyze" if note else "reference", note=SecretStr(note) if note else None,
-            ), config, source_kind="telegram", content_provenance=digest(content), photos=photos,
+            ), config, source_kind="telegram", content_provenance=digest(content), photos=photos, pdfs=pdfs,
         )
         if result.capture_id is None or duplicate:
             raise ValueError("Album capture lost its current authorization or edition")

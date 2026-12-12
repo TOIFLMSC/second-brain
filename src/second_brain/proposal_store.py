@@ -90,6 +90,7 @@ def obsolete_linked_documents(content: type[ProposalContent]) -> ColumnElement[b
         ProposalDocument.workspace_id == content.workspace_id,
         ProposalDocument.idea_id == content.idea_id,
         ProposalDocument.version == content.version,
+        ProposalDocument.telegram_message_id.is_(None),
         LinkedObservation.source_id == content.source_id,
         LinkedObservation.revision_id == content.revision_id,
         LinkedObservation.policy_ref == content.policy_ref,

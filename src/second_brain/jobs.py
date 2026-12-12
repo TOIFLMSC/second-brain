@@ -16,6 +16,8 @@ MAX_ATTEMPTS = 3
 OCR_ANALYSIS = "ocr_analysis"
 LINKED_ANALYSIS = "linked_analysis"
 TELEGRAM_PHOTO_PREFIX = "telegram_photo:"
+TELEGRAM_PDF_PREFIX = "telegram_pdf:"
+TELEGRAM_PDF_ANALYSIS_PREFIX = "telegram_pdf_analysis:"
 
 
 @dataclass(frozen=True)
@@ -69,31 +71,61 @@ def enqueue_telegram_photo(db: Session, ref: EvidenceRef, message_id: int, *, no
     ))
 
 
+def enqueue_telegram_pdf(
+    db: Session, ref: EvidenceRef, message_id: int, *, now: datetime, analysis: bool = False,
+) -> None:
+    scope = ref.scope
+    prefix = TELEGRAM_PDF_ANALYSIS_PREFIX if analysis else TELEGRAM_PDF_PREFIX
+    db.execute(insert(Job).values(
+        workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
+        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=f"{prefix}{message_id}",
+        state="ready", attempts=0, available_at=now,
+    ).on_conflict_do_nothing(index_elements=["workspace_id", "source_id", "revision_id", "stage"])).close()
+
+
+def telegram_job_message(stage: str, prefix: str) -> int | None:
+    if not stage.startswith(prefix):
+        return None
+    suffix = stage[len(prefix):]
+    if not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 10:
+        return None
+    message_id = int(suffix)
+    return message_id if 0 < message_id <= 2**31 - 1 else None
+
+
 def claim(
     db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None,
     ocr_sources: frozenset[UUID] = frozenset(),
     linked_sources: frozenset[UUID] | None = frozenset(),
     photo_sources: frozenset[UUID] | None = None,
+    pdf_sources: frozenset[UUID] | None = None,
+    native_pdf_analysis_sources: frozenset[UUID] = frozenset(),
 ) -> Lease | None:
     # Only the dedicated Telegram reader can claim a photo job. Its lease
     # covers two remote verifications, the bounded stream and local OCR.
     linked_stage = Job.stage == LINKED_ANALYSIS
     if linked_sources is not None:
         linked_stage = and_(linked_stage, Job.source_id.in_(linked_sources))
-    stages = or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)), linked_stage)
+    active_binding = select(TelegramBinding.source_id).where(
+        TelegramBinding.workspace_id == Job.workspace_id,
+        TelegramBinding.source_id == Job.source_id,
+        TelegramBinding.policy_ref == Job.policy_ref,
+        TelegramBinding.paused.is_(False),
+        TelegramBinding.blocked_reason.is_(None),
+    ).correlate(Job).exists()
+    stages = or_(
+        Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)), linked_stage,
+        and_(Job.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX, autoescape=True),
+             Job.source_id.in_(native_pdf_analysis_sources), active_binding),
+    )
     lease_time = LEASE_TIME
-    if photo_sources is not None:
-        active_binding = select(TelegramBinding.source_id).where(
-            TelegramBinding.workspace_id == Job.workspace_id,
-            TelegramBinding.source_id == Job.source_id,
-            TelegramBinding.policy_ref == Job.policy_ref,
-            TelegramBinding.paused.is_(False),
-            TelegramBinding.blocked_reason.is_(None),
-        ).correlate(Job).exists()
-        stages = and_(
-            Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
-            Job.source_id.in_(photo_sources), active_binding,
-        )
+    if photo_sources is not None or pdf_sources is not None:
+        stages = and_(active_binding, or_(
+            and_(Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
+                 Job.source_id.in_(photo_sources or ())),
+            and_(Job.stage.startswith(TELEGRAM_PDF_PREFIX, autoescape=True),
+                 Job.source_id.in_(pdf_sources or ())),
+        ))
         lease_time = timedelta(seconds=90)
     row_query = (
         select(Job)

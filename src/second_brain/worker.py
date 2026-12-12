@@ -48,6 +48,7 @@ def run_once(
             db, now=datetime.now(UTC), snapshot=snapshot,
             ocr_sources=analysis.ocr_sources if analysis is not None else frozenset(),
             linked_sources=analysis.hosted_sources if analysis is not None and analysis.fetcher else frozenset(),
+            native_pdf_analysis_sources=analysis.native_pdf_sources if analysis is not None else frozenset(),
         )
     if lease is None:
         return False

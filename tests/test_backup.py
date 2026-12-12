@@ -1,3 +1,4 @@
+import asyncio
 import os
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -25,7 +26,9 @@ from test_linked_pdf import fixture_pdf, pdf_fetcher, pdf_response
 from test_linked_recheck import runtime_context
 from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
 from test_reader import FEED, apply, event, register
+from test_telegram_pdfs import FixturePdfTransport, PageProvider, make_pdf_reader, pdf_wire
 
+from second_brain.analysis.provider import AnalysisRuntime
 from second_brain.analysis.recheck import run_recheck_once
 from second_brain.backup import (
     BackupError,
@@ -97,7 +100,7 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "ocr"])
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "native_pdf", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
@@ -171,6 +174,22 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                     assert conn.scalar(text("SELECT pdf_pages IS NOT NULL FROM linked_observations")) == is_pdf
                     assert conn.scalar(text("SELECT count(*) FROM linked_rechecks")) == 1
                 source_id = context[3]["source_id"]
+            elif kind == "native_pdf":
+                seed_projects(context)
+                publication = register(context, FEED)
+                data = fixture_pdf(BODY)
+                update = event(message=101, text=None, pdf_document_id=7001, pdf_size=len(data))
+                assert apply(context, publication, FEED, (update,), VerifiedRange(10, 12)).accepted == 1
+                transport = FixturePdfTransport({101: pdf_wire(update, len(data))}, data)
+                assert asyncio.run(make_pdf_reader(context, publication, transport.client).work_once())
+                approved = frozenset({publication[1]})
+                assert step(context)
+                assert step(context, AnalysisRuntime(PageProvider(), 500, approved, native_pdf_sources=approved))
+                with source_engine.connect() as conn:
+                    assert conn.scalar(text("SELECT count(*) FROM telegram_capture_pdfs")) == 1
+                    assert conn.scalar(text("SELECT count(*) FROM telegram_pdf_snapshots")) == 1
+                    assert conn.scalar(text("SELECT telegram_message_id FROM proposal_documents")) == 101
+                source_id = publication[1]
             elif kind == "ocr":
                 client, headers, _, envelope = context
                 seed_projects(context)
@@ -275,6 +294,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                     "linked_rechecks",
                     "capture_ocr_snapshots",
                     "telegram_capture_photos",
+                    "telegram_capture_pdfs", "telegram_pdf_snapshots",
                 ):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1
