@@ -11,7 +11,7 @@ LOCAL_DIRS = {".codex", ".agents", ".aws", ".local", ".superpowers", "backups",
               "logs", "exports", "__pycache__", "node_modules"}
 LOCAL_FILES = re.compile(
     r"(?i)(?:\.env(?:\..*)?|.*\.(?:session|sqlite|db).*|"
-    r".*\.(?:pem|pfx|key|log)|id_(?:rsa|ed25519)|credentials\.json)$"
+    r".*\.(?:pem|pfx|key|log|sbk)|id_(?:rsa|ed25519)|credentials\.json)$"
 )
 SECRET_PATTERNS = (
     re.compile(rb"SECOND_BRAIN_" + rb"FAKE_SECRET"),

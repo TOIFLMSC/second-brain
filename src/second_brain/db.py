@@ -88,6 +88,11 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
             "lease_key, last_error)"
         ),
+        "revocation_receipts": "SELECT",
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")
+    connection.exec_driver_sql(
+        f"GRANT EXECUTE ON FUNCTION {namespace}.purge_capture_source("
+        f"uuid, uuid, uuid, uuid, bigint, timestamptz) TO {principal}"
+    )

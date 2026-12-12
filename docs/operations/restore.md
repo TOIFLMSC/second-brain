@@ -1,0 +1,35 @@
+# Restore and revocation
+
+## Set up the journal
+
+After the owner has been initialized, set `SECOND_BRAIN_MIGRATION_DATABASE_URL` using the local maintenance account. Run Alembic and the runtime grants from the [API setup](../../README.md).
+
+Run `uv run --frozen python -m second_brain.restore init-journal .local/revocations.sqlite3`. Set `SECOND_BRAIN_REVOCATION_JOURNAL` to this path and `SECOND_BRAIN_REVOCATION_JOURNAL_ID` to the printed ID in both the API and worker environment. The command creates a new file and refuses to overwrite an existing journal.
+
+Keep the authoritative journal independently of PostgreSQL snapshots. Protect its location with Windows or Unix directory permissions. Keep a recoverable copy of the journal using the SQLite backup interface or while its writers are stopped. Keep an independent record of the highest confirmed revocation epoch. A copy of the journal can have the correct ID and still be out of date.
+
+## Revoke a source
+
+The authenticated owner submits `POST /sources/{source_id}/revoke` with the CSRF header. Second Brain records a receipt in SQLite before purging the source's PostgreSQL data. Repeating the request returns the same receipt and resumes cleanup. If PostgreSQL stops between those actions, the current journal already blocks ingest, preparation and historical reads. The receipt reports PostgreSQL cleanup and leaves external copies unknown.
+
+The API database account can execute a source-scoped purge function. The application is the trusted coordinator that verifies SQLite before calling it. PostgreSQL does not independently authenticate the SQLite receipt. The account has no raw DELETE privilege on captures or revisions. Anyone with operating-system or database-administrator access is outside this application boundary.
+
+## Back up
+
+Use the PostgreSQL 17 tools that match the running database. Either put them on PATH or pass their directory with `--pg-bin`. Use the maintenance account URL and clear libpq environment overrides such as `PGHOSTADDR`, `PGSERVICE` and `PGPORT`.
+
+```text
+uv run --frozen python -m second_brain.restore create-key .local/backup.key
+uv run --frozen python -m second_brain.restore backup .local/snapshot.sbk --key-file .local/backup.key
+```
+
+Keep the 32-byte key apart from the archive and retain it securely between backups. The command encrypts and authenticates a PostgreSQL custom archive with AES-256-GCM. It holds the dump in memory on the local machine. The archive excludes the independent journal, secrets from environment files and external storage. The published project excludes keys, SQLite files and .sbk archives.
+
+## Restore to an empty database
+
+1. Stop API and workers before switching databases. Create a separate empty PostgreSQL database whose name ends with `_restore`. Use the local migration account as its owner. Revoke CONNECT from PUBLIC and application or other login roles on that staging database. PostgreSQL administrators retain their normal access.
+2. Set `SECOND_BRAIN_RESTORE_DATABASE_URL` to the staged database. Point the journal settings at the authoritative current journal. Independently confirm the latest known epoch using the record kept outside the backup. Pass that number explicitly, including zero for an initialized journal with no revocations.
+3. Run `uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch>`. The utility authenticates the archive before handing its contents to pg_restore. It rejects a missing, different or outdated journal, and leaves app roles without CONNECT during restore.
+4. Verify the printed epoch, PostgreSQL receipts and expected rows. Old sessions are cleared. Review cleanup status from any external copy locations separately. Grant access and point the application at the recovered database only after verification. If replay fails, keep the target isolated.
+
+Use `SECOND_BRAIN_PG_BIN_DIR` with `uv run --frozen pytest tests/test_backup.py -q` to exercise a real backup and restore on two disposable databases. PostgreSQL documents the [single-transaction restore](https://www.postgresql.org/docs/17/app-pgrestore.html). The cryptography library documents [AES-GCM authentication](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM).

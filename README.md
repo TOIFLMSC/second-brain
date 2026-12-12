@@ -47,6 +47,8 @@ For `uv run --frozen pytest -q`, set `SECOND_BRAIN_TEST_DATABASE_URL` to a migra
 
 The local API accepts material from a registered manual source with a current grant. The capture request names the source and grant, supplies an external document key and a delivery key, and includes the source revision order and occurrence time. The server records when it observed the capture. Repeating the same delivery returns the existing receipt. A reference-only capture stores its origin URL and creates no analysis job.
 
+Initialize the independent revocation journal after signing in as the local owner. Use the commands in [Restore and revocation](docs/operations/restore.md) before enabling capture or the worker.
+
 Each observed position in the source timeline keeps its own evidence record. Consecutive matching content skips preparation. A late position can reveal a transition and schedule preparation for the now-distinct successor. Existing receipts retain their original status. The predecessor first observed and the predecessor known at a later cutoff can differ.
 
 `uv run --frozen pytest tests/test_capture.py -q` provisions synthetic sources in the test database and exercises the capture route, revisions and concurrent job claims.

@@ -41,7 +41,7 @@ class PublicCheckTest(unittest.TestCase):
         self.assertEqual(self.check().returncode, 0)
 
     def test_index_checks_staged_content(self):
-        for path in ["reader.session-journal", "reader.sessionbackup"]:
+        for path in ["reader.session-journal", "reader.sessionbackup", "recovery.sbk"]:
             with self.subTest(path=path):
                 self.stage(path)
                 result = self.check()

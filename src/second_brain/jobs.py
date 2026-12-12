@@ -69,6 +69,7 @@ def settle(
     state: str,
     reason: str | None = None,
     delay: timedelta = timedelta(),
+    refund_attempt: bool = False,
 ) -> bool:
     timepoint = now if now is not None else func.clock_timestamp()
     result = db.scalar(
@@ -76,6 +77,9 @@ def settle(
         .where(
             Job.workspace_id == lease.workspace_id,
             Job.id == lease.job_id,
+            Job.source_id == lease.source_id,
+            Job.revision_id == lease.revision_id,
+            Job.policy_ref == lease.policy_ref,
             Job.state == "running",
             Job.lease_key == lease.token,
             Job.lease_until > timepoint,
@@ -86,6 +90,7 @@ def settle(
             lease_until=None,
             last_error=reason,
             available_at=timepoint + delay,
+            attempts=Job.attempts - 1 if refund_attempt else Job.attempts,
         )
         .returning(Job.id)
     )

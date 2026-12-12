@@ -8,6 +8,7 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.16,<2",
+    "cryptography>=45,<50",
     "fastapi>=0.116,<1",
     "psycopg[binary]>=3.2,<4",
     "sqlalchemy>=2.0,<2.1",

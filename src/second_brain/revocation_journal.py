@@ -28,6 +28,16 @@ class JournalSnapshot:
 
 
 @dataclass(frozen=True)
+class JournalConfig:
+    path: Path
+    journal_id: UUID
+    minimum_epoch: int = 0
+
+    def open(self, workspace_id: UUID) -> "Journal":
+        return Journal(self.path, workspace_id, self.journal_id)
+
+
+@dataclass(frozen=True)
 class Journal:
     path: Path
     workspace_id: UUID

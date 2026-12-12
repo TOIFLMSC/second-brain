@@ -1,10 +1,10 @@
 from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -14,15 +14,19 @@ from pydantic import (
     SecretStr,
     StringConstraints,
 )
-from sqlalchemy import Select, select, text
+from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import Capture, Document, Grant, Job, Revision, Source
+from second_brain.capture_models import Capture, Document, Job, Revision
 from second_brain.db import Db
 from second_brain.jobs import failed_jobs
-from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
+from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.revocation_journal import JournalConfig
+from second_brain.revoke import checked_journal, is_revoked
+from second_brain.settings import Settings
+from second_brain.source_access import load_grant, lock_source
 
 router = APIRouter(prefix="/captures")
 OpaqueKey = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[ -~]+$")]
@@ -56,33 +60,6 @@ class FailedCaptureJob(BaseModel):
     stage: str
     attempts: int
     last_error: str | None
-
-
-def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"second-brain:source:{workspace_id}:{source_id}"},
-    ).close()
-
-
-def load_grant(
-    db: Session, scope: CaptureScope, *, manual_only: bool = False
-) -> SourceGrant | None:
-    source = db.get(Source, (scope.workspace_id, scope.source_id))
-    if source is None or (manual_only and source.kind != "manual"):
-        return None
-    grant = db.get(Grant, (scope.workspace_id, scope.source_id, scope.policy_ref))
-    if grant is None:
-        return None
-    return SourceGrant(
-        scope,
-        source.is_public,
-        source.enabled,
-        AccessMode(grant.mode),
-        grant.starts_at,
-        grant.expires_at,
-        grant.revoked_at,
-    )
 
 
 def digest(*values: object) -> str:
@@ -134,9 +111,14 @@ def matches(revision: Revision, content_key: str, policy_ref: UUID) -> bool:
     return revision.digest == content_key and revision.policy_ref == policy_ref
 
 
-def capture(db: Session, workspace_id: UUID, envelope: Envelope) -> tuple[Receipt, bool]:
+def capture(
+    db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None
+) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
+    _, snapshot = checked_journal(db, config, workspace_id)
+    if is_revoked(snapshot, scope.source_id):
+        return Receipt(capture_id=None, status="denied", late=False), False
     now = datetime.now(UTC)
     operation = AccessMode(envelope.operation)
     admission = admit(scope, operation, load_grant(db, scope, manual_only=True), now=now)
@@ -258,9 +240,10 @@ def capture(db: Session, workspace_id: UUID, envelope: Envelope) -> tuple[Receip
 
 @router.post("", status_code=201)
 def post_capture(
-    envelope: Envelope, db: Db, identity: MutationIdentity, response: Response
+    envelope: Envelope, db: Db, identity: MutationIdentity, response: Response, request: Request,
 ) -> Receipt:
-    receipt, duplicate = capture(db, identity.workspace_id, envelope)
+    config = cast(Settings, request.app.state.settings).revocations
+    receipt, duplicate = capture(db, identity.workspace_id, envelope, config)
     if receipt.status == "denied":
         response.status_code = 403
     else:
@@ -271,5 +254,10 @@ def post_capture(
 
 
 @router.get("/jobs/failed")
-def list_failed_jobs(db: Db, identity: OwnerIdentity) -> list[FailedCaptureJob]:
-    return [FailedCaptureJob.model_validate(job) for job in failed_jobs(db, identity.workspace_id)]
+def list_failed_jobs(db: Db, identity: OwnerIdentity, request: Request) -> list[FailedCaptureJob]:
+    config = cast(Settings, request.app.state.settings).revocations
+    _, snapshot = checked_journal(db, config, identity.workspace_id)
+    return [
+        FailedCaptureJob.model_validate(job) for job in failed_jobs(db, identity.workspace_id)
+        if not is_revoked(snapshot, job.source_id)
+    ]

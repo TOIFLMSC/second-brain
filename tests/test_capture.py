@@ -1,77 +1,16 @@
-import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import uuid4
 
-import pytest
-from sqlalchemy import create_engine, func, select, text, update
-from sqlalchemy.engine import make_url
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
-from test_access import bind, client_for
 
 from second_brain import worker
-from second_brain.capture_models import Capture, Grant, Job, Revision, Source
+from second_brain.capture_models import Capture, Job, Revision
 from second_brain.captures import predecessor_as_of
-from second_brain.db import Owner
 from second_brain.jobs import LEASE_TIME, MAX_ATTEMPTS, claim, complete, retry
-
-
-@pytest.fixture
-def capture_context(database_url):
-    source_id, grant_id = uuid4(), uuid4()
-    runtime = create_engine(database_url, hide_parameters=True)
-    admin_url = make_url(os.environ["SECOND_BRAIN_TEST_DATABASE_URL"])
-    admin = create_engine(
-        make_url(database_url).set(username=admin_url.username, password=admin_url.password),
-        hide_parameters=True,
-    )
-    try:
-        with client_for(database_url) as client:
-            headers = bind(client)
-            with Session(admin) as db, db.begin():
-                workspace_id = db.scalars(select(Owner.workspace_id)).one()
-                db.add(
-                    Source(
-                        workspace_id=workspace_id,
-                        id=source_id,
-                        kind="manual",
-                        is_public=True,
-                        enabled=True,
-                    )
-                )
-                db.flush()
-                db.add(
-                    Grant(
-                        workspace_id=workspace_id,
-                        source_id=source_id,
-                        id=grant_id,
-                        mode="analyze",
-                        starts_at=datetime.now(UTC) - timedelta(days=1),
-                        expires_at=datetime.now(UTC) + timedelta(days=1),
-                    )
-                )
-            yield (
-                client,
-                headers,
-                runtime,
-                {
-                    "source_id": str(source_id),
-                    "policy_ref": str(grant_id),
-                    "external_key": "item-1",
-                    "delivery_key": "delivery-1",
-                    "source_order": 1,
-                    "occurred_at": datetime.now(UTC).isoformat(),
-                    "origin": "https://example.test/item-1",
-                    "owner_selected": True,
-                    "operation": "analyze",
-                    "note": "Allowed synthetic body",
-                },
-            )
-    finally:
-        runtime.dispose()
-        admin.dispose()
 
 
 def send(context, **changes):
@@ -222,12 +161,12 @@ def test_exhausted_job_is_visible(capture_context):
 def test_worker_records_retry_after_failed_processing(capture_context, monkeypatch):
     assert send(capture_context).status_code == 201
 
-    def fail(_factory, _lease):
+    def fail(_factory, _lease, _config):
         raise OperationalError("read failed", None, RuntimeError("synthetic transport issue"))
 
     monkeypatch.setattr(worker, "prepare", fail)
     factory = sessionmaker(bind=capture_context[2], expire_on_commit=False)
-    assert worker.run_once(factory)
+    assert worker.run_once(factory, capture_context[0].app.state.settings.revocations)
     with factory() as db:
         job = db.scalars(select(Job)).one()
         assert job.state == "ready" and job.attempts == 1

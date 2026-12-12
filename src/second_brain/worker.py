@@ -1,52 +1,50 @@
 import argparse
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import sleep
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
-from second_brain.capture_models import Revision
-from second_brain.captures import load_grant, lock_source
 from second_brain.jobs import Lease, claim, complete, retry, settle
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
+from second_brain.revocation_journal import JournalConfig, JournalUnavailable
+from second_brain.revoke import can_publish
 from second_brain.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 
-def prepare(factory: sessionmaker[Session], lease: Lease) -> None:
+def prepare(factory: sessionmaker[Session], lease: Lease, config: JournalConfig | None) -> None:
     scope = CaptureScope(lease.workspace_id, lease.source_id, lease.policy_ref)
     with factory.begin() as db:
-        lock_source(db, scope.workspace_id, scope.source_id)
-        now = datetime.now(UTC)
-        if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied:
+        if not can_publish(db, config, [EvidenceRef(scope, lease.revision_id)], AccessMode.ANALYZE):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         # A4 only verifies that a permitted revision exists. Analysis is a later stage.
-        revision_id = db.scalar(
-            select(Revision.id).where(
-                Revision.workspace_id == scope.workspace_id,
-                Revision.source_id == scope.source_id,
-                Revision.id == lease.revision_id,
-                Revision.policy_ref == scope.policy_ref,
-                Revision.mode == AccessMode.ANALYZE.value,
-            )
-        )
-        if revision_id is None:
-            settle(db, lease, state="failed", reason="revision_unavailable")
-        else:
-            complete(db, lease)
+        complete(db, lease)
 
 
-def run_once(factory: sessionmaker[Session]) -> bool:
+def run_once(factory: sessionmaker[Session], config: JournalConfig | None = None) -> bool:
+    if config is None:
+        return False
     with factory.begin() as db:
         lease = claim(db, now=datetime.now(UTC))
     if lease is None:
         return False
     try:
-        prepare(factory, lease)
+        prepare(factory, lease, config)
+    except JournalUnavailable:
+        with factory.begin() as db:
+            settle(
+                db,
+                lease,
+                state="ready",
+                reason="journal_unavailable",
+                delay=timedelta(seconds=15),
+                refund_attempt=True,
+            )
     except OperationalError:
         try:
             with factory.begin() as db:
@@ -66,10 +64,10 @@ def main() -> None:
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
         if args.once:
-            run_once(factory)
+            run_once(factory, settings.revocations)
             return
         while True:
-            if not run_once(factory):
+            if not run_once(factory, settings.revocations):
                 sleep(1)
     except KeyboardInterrupt:
         return
