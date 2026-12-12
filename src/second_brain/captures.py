@@ -23,6 +23,7 @@ from second_brain.capture_models import Capture, Document, Job, Revision
 from second_brain.db import Db
 from second_brain.jobs import failed_jobs
 from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.projects import Name, lock_project, require_active_project
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
@@ -45,6 +46,8 @@ class Envelope(BaseModel):
     owner_selected: bool = Field(strict=True)
     operation: Literal["reference", "analyze"]
     note: SecretStr | None = Field(default=None, max_length=50_000)
+    title: Name | None = None
+    project_id: UUID | None = None
 
 
 class Receipt(BaseModel):
@@ -112,7 +115,8 @@ def matches(revision: Revision, content_key: str, policy_ref: UUID) -> bool:
 
 
 def capture(
-    db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None
+    db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None,
+    *, manual_request_id: UUID | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -135,6 +139,7 @@ def capture(
 
     origin = str(envelope.origin)
     occurred = envelope.occurred_at.astimezone(UTC)
+    title = envelope.title if admission.mode is AccessMode.ANALYZE else None
     content_key = digest(admission.mode.value, origin, body)
     receipt_key = digest(
         envelope.external_key,
@@ -144,6 +149,8 @@ def capture(
         envelope.owner_selected,
         content_key,
     )
+    if title is not None or envelope.project_id is not None:
+        receipt_key = digest(receipt_key, title, str(envelope.project_id))
     existing = db.scalar(
         select(Capture).where(
             Capture.workspace_id == workspace_id,
@@ -152,10 +159,16 @@ def capture(
         )
     )
     if existing is not None:
-        if existing.receipt_digest != receipt_key:
+        if existing.receipt_digest != receipt_key or existing.manual_request_id != manual_request_id:
             raise HTTPException(409, "Delivery key was already used")
         return Receipt(capture_id=existing.id, status=existing.status, late=existing.late), True
 
+    if envelope.project_id is not None:
+        require_active_project(lock_project(db, workspace_id, envelope.project_id))
+        _, snapshot = checked_journal(db, config, workspace_id)
+        admission = admit(scope, operation, load_grant(db, scope, manual_only=True), now=datetime.now(UTC))
+        if admission.denied or is_revoked(snapshot, scope.source_id):
+            return Receipt(capture_id=None, status="denied", late=False), False
     document = db.scalar(
         select(Document).where(
             Document.workspace_id == workspace_id,
@@ -231,6 +244,9 @@ def capture(
         occurred_at=occurred,
         observed_at=now,
         owner_selected=envelope.owner_selected,
+        project_id=envelope.project_id,
+        title=title,
+        manual_request_id=manual_request_id,
         status="unchanged" if unchanged else "accepted",
         late=successor is not None,
     )

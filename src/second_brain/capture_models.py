@@ -129,6 +129,10 @@ class Capture(Base):
     __tablename__ = "captures"
     __table_args__ = (
         ForeignKeyConstraint(
+            ["workspace_id", "project_id"], ["projects.workspace_id", "projects.id"],
+            name="fk_captures_project",
+        ),
+        ForeignKeyConstraint(
             ["workspace_id", "source_id", "document_id"],
             [
                 "capture_documents.workspace_id",
@@ -150,6 +154,7 @@ class Capture(Base):
         Index(
             "ix_captures_document_order", "workspace_id", "source_id", "document_id", "source_order"
         ),
+        UniqueConstraint("workspace_id", "manual_request_id", name="uq_captures_manual_request"),
         CheckConstraint("status IN ('accepted', 'unchanged')", name="capture_receipt_status"),
     )
 
@@ -165,6 +170,9 @@ class Capture(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     owner_selected: Mapped[bool]
+    project_id: Mapped[UUID | None]
+    title: Mapped[str | None] = mapped_column(String(160))
+    manual_request_id: Mapped[UUID | None]
     status: Mapped[str] = mapped_column(String(16))
     late: Mapped[bool]
 
@@ -200,3 +208,12 @@ class Job(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_key: Mapped[UUID | None]
     last_error: Mapped[str | None] = mapped_column(String(32))
+
+
+class ManualCaptureBinding(Base):
+    __tablename__ = "manual_capture_bindings"
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID]
+    policy_ref: Mapped[UUID]

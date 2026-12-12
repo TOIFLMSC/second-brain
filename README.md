@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API supports owner setup, sign-in, project passports, source capture and decision history. Synthetic evaluation cases and a local test route exercise changes to a proposal. The Web interface and integrations are in development.
+The local API and Web interface support sign-in, project passports, source capture and decision history. Synthetic evaluation cases and a local test route exercise changes to a proposal. External integrations are in development.
 
 ```mermaid
 flowchart LR
@@ -64,3 +64,31 @@ A passport has an optional goal for compatibility with existing projects. Editin
 - Read `GET /decisions/{id}` or search `GET /decisions` with `q` and an ISO calendar `date` in UTC. Revocation keeps the receipt date and status and removes the proposal and evidence-dependent text from responses and search. A selected constraint remains available from its confirmed passport.
 
 On a disposable local environment, set `SECOND_BRAIN_ENABLE_SYNTHETIC_PROPOSALS=1` to enable `POST /testing/proposals`. It accepts an allowed `capture_id`, confirmed `project_id`, `title`, `summary` and `next_step`. Pass the same `idea_id` and a later capture from the same document to add a new edition. Requests require the owner session and CSRF. Outside this mode, the route returns 404.
+
+## Run the Web interface
+
+Start the local API and configure its owner account and revocation journal as above. The Web interface uses Node 24.22.3 and pnpm 11.25.0. In a separate terminal, install the locked package versions and start the local development server.
+
+```shell
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web dev
+```
+
+Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner's passphrase. The development server proxies API requests to `http://127.0.0.1:8000`. Set `SECOND_BRAIN_WEB_API_ORIGIN` before starting Web if the API uses another loopback port. To add a note in Web, register one active public manual source with an analyze grant.
+
+- `GET /inbox` returns the latest authorized proposals and captured materials with separate preparation states. It accepts a project filter, page size and continuation cursor.
+- `POST /inbox/captures` takes a request UUID, title, HTTPS origin, note and optional project. The server chooses the manual grant. The same UUID and input return the original receipt.
+- `POST /inbox/captures/{id}/retry` returns a failed preparation job to the queue under current authorization. Reference-only captures show the source URL without the note.
+- `GET /ideas/{id}?version=1` opens that exact version under current authorization.
+
+For browser acceptance, configure the disposable PostgreSQL test database as above. Use Playwright's installed Chromium, or set `SECOND_BRAIN_CHROME_PATH` to a local Chrome executable.
+
+```shell
+pnpm --dir web typecheck
+pnpm --dir web test
+pnpm --dir web build
+pnpm --dir web exec playwright install chromium
+pnpm --dir web exec playwright test
+```
+
+The browser suite uses loopback ports 8737 and 8738 and creates a separate synthetic test schema. It exercises the real API for capture, R1, a conflict after R2, journal search and revocation.

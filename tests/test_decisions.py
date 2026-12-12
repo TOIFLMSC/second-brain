@@ -1,6 +1,5 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from uuid import uuid4
@@ -57,13 +56,6 @@ def proposal_body(capture_id, project_id):
         "summary": "Check the format on synthetic schedules.",
         "next_step": "Compare local reminder time after import.",
     }
-
-
-@pytest.fixture
-def decision_context(capture_context):
-    client = capture_context[0]
-    client.app.state.settings = replace(client.app.state.settings, synthetic_proposals=True)
-    return capture_context
 
 
 def refusal(proposal, **changes):

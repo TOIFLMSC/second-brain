@@ -1,0 +1,104 @@
+import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
+import type { AnchorHTMLAttributes, PropsWithChildren } from "react";
+import { withQuery } from "./api";
+
+type Values = Record<string, string | number | undefined | null>;
+
+export function locationFor(view: string, values: Values = {}) {
+  return withQuery("", { view, ...values });
+}
+
+type Navigation = {
+  location: string;
+  back: (fallback: string, sourceView: string) => void;
+  go: (to: string, replace?: boolean) => void;
+};
+
+const NavigationContext = createContext<Navigation | null>(null);
+
+function focusMain() {
+  (document.querySelector<HTMLElement>(".reading #detail-title") ??
+    document.querySelector<HTMLElement>("#page-title") ??
+    document.querySelector<HTMLElement>("main"))?.focus({ preventScroll: true });
+}
+
+export function Navigator({ children }: PropsWithChildren) {
+  const [location, setLocation] = useState(window.location.search);
+  const [restoring, setRestoring] = useState(false);
+
+  useEffect(() => {
+    const restore = () => {
+      setRestoring(true);
+      setLocation(window.location.search);
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+
+  useEffect(() => {
+    if (!restoring) return;
+    const { focus, scroll } = window.history.state ?? {};
+    const restore = () => {
+      const target = typeof focus === "string" && document.getElementById(focus);
+      const current = new URLSearchParams(location).get("view") ?? "inbox";
+      const ready = current === "inbox" ? ".inbox-list [data-page-ready], .login"
+        : "[data-page-ready], .login";
+      if (!target && !document.querySelector(ready)) return;
+      if (target) target.focus({ preventScroll: true });
+      else focusMain();
+      window.scrollTo(0, typeof scroll === "number" ? scroll : 0);
+      setRestoring(false);
+    };
+    const observer = new MutationObserver(restore);
+    observer.observe(document.querySelector("main") ?? document.body, { childList: true, subtree: true });
+    restore();
+    return () => observer.disconnect();
+  }, [location, restoring]);
+
+  const go = (to: string, replace = false) => {
+    if (to === window.location.search) return;
+    if (replace) history.replaceState(history.state, "", to);
+    else {
+      const current = new URLSearchParams(window.location.search).get("view") ?? "inbox";
+      const next = new URLSearchParams(to).get("view");
+      const entrance = current === "inbox" && (next === "idea" || next === "capture-detail");
+      history.replaceState({
+        ...history.state, focus: document.activeElement?.id, scroll: window.scrollY,
+      }, "");
+      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0 }, "", to);
+    }
+    setLocation(to);
+    setRestoring(false);
+    window.scrollTo(0, 0);
+  };
+  const back = (fallback: string, sourceView: string) => {
+    if (history.state?.from === sourceView) history.back();
+    else go(fallback);
+  };
+
+  return <NavigationContext.Provider value={{ location, back, go }}>{children}</NavigationContext.Provider>;
+}
+
+export function useNavigation() {
+  const navigation = useContext(NavigationContext);
+  if (!navigation) throw new Error("Missing navigation provider");
+  return navigation;
+}
+
+export function usePageFocus() {
+  const { location } = useNavigation();
+  useLayoutEffect(() => { focusMain(); }, [location]);
+}
+
+export function Link({
+  href = "", onClick, ...rest
+}: AnchorHTMLAttributes<HTMLAnchorElement>) {
+  const { go } = useNavigation();
+  return <a {...rest} href={href} onClick={(event) => {
+    onClick?.(event);
+    if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey ||
+      event.metaKey || event.shiftKey || !href.startsWith("?")) return;
+    event.preventDefault();
+    go(href);
+  }} />;
+}

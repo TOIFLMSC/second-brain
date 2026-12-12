@@ -101,6 +101,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "proposal_contents": "SELECT, INSERT",
         "decisions": "SELECT, INSERT",
         "decision_details": "SELECT, INSERT",
+        "manual_capture_bindings": "SELECT, INSERT",
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

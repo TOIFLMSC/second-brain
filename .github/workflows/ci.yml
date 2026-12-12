@@ -76,10 +76,75 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     if: always()
-    needs: [public, backend]
+    needs: [public, backend, web, e2e]
     steps:
       - name: Require successful checks
         env:
           PUBLIC_RESULT: ${{ needs.public.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
-        run: test "$PUBLIC_RESULT" = success && test "$BACKEND_RESULT" = success
+          WEB_RESULT: ${{ needs.web.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: >-
+          test "$PUBLIC_RESULT" = success && test "$BACKEND_RESULT" = success
+          && test "$WEB_RESULT" = success && test "$E2E_RESULT" = success
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - run: npm install --global pnpm@11.25.0
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web typecheck
+      - run: pnpm --dir web test
+      - run: pnpm --dir web build
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      db:
+        image: postgres:17.12-bookworm
+        env:
+          POSTGRES_DB: second_brain_test
+          POSTGRES_USER: sb_ci
+          POSTGRES_PASSWORD: local-ci-fixture
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U sb_ci -d second_brain_test"
+          --health-interval 3s --health-timeout 3s --health-retries 10
+    env:
+      SECOND_BRAIN_TEST_DATABASE_URL: postgresql+psycopg://sb_ci:local-ci-fixture@127.0.0.1:5432/second_brain_test
+      SECOND_BRAIN_TEST_RUNTIME_PASSWORD: local-ci-runtime
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - run: npm install --global pnpm@11.25.0
+      - run: |
+          python3.12 -m venv "$RUNNER_TEMP/uv-tool"
+          "$RUNNER_TEMP/uv-tool/bin/python" -m pip install uv==0.13.11
+          echo "$RUNNER_TEMP/uv-tool/bin" >> "$GITHUB_PATH"
+      - run: uv sync --frozen --python 3.12
+      - name: Create restricted browser fixture role
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.db.id }}
+        run: >-
+          docker exec "$POSTGRES_CONTAINER" psql -U sb_ci -d second_brain_test
+          -v ON_ERROR_STOP=1 -c "CREATE ROLE sb_runtime LOGIN NOSUPERUSER
+          NOCREATEDB NOCREATEROLE PASSWORD 'local-ci-runtime'"
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web build
+      - run: pnpm --dir web exec playwright install --with-deps chromium
+      - run: pnpm --dir web exec playwright test

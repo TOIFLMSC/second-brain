@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Annotated, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
-from second_brain.decision_models import Idea, Proposal, ProposalContent
+from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project, require_active_project
 from second_brain.revocation_journal import JournalConfig
@@ -32,6 +32,7 @@ class IdeaView(BaseModel):
     proposal_id: UUID
     version: int
     current_version: int
+    decision_id: UUID | None
     project_id: UUID
     project_revision: int
     project_name: str
@@ -117,11 +118,13 @@ def idea_view(
             Revision.id == content.revision_id,
         )
     ).one()
+    decision = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
     return IdeaView(
         idea_id=idea.id,
         proposal_id=proposal.id,
         version=proposal.version,
         current_version=current_version,
+        decision_id=decision.id if decision is not None else None,
         project_id=idea.project_id,
         project_revision=idea.project_revision,
         project_name=snapshot.name,
@@ -149,17 +152,20 @@ def get_idea(
     request: Request,
     response: Response,
     as_of: AwareDatetime | None = None,
+    version: Annotated[int | None, Query(gt=0, le=2**31 - 1)] = None,
 ) -> IdeaView:
+    if version is not None and as_of is not None:
+        raise HTTPException(422, "Select a version or an observation time")
     idea = db.get(Idea, (identity.workspace_id, idea_id))
     if idea is None:
         raise HTTPException(404, "Idea unavailable")
     lock_source(db, idea.workspace_id, idea.source_id)
     latest = db.scalar(idea_proposals(idea).limit(1))
-    historical = (
-        db.scalar(idea_proposals(idea).where(Proposal.published_at <= as_of).limit(1))
-        if as_of is not None
-        else latest
-    )
+    historical = latest
+    if version is not None:
+        historical = db.get(Proposal, (idea.workspace_id, idea.id, version))
+    if as_of is not None:
+        historical = db.scalar(idea_proposals(idea).where(Proposal.published_at <= as_of).limit(1))
     if not latest or not historical:
         raise HTTPException(404, "Idea unavailable")
     content = readable_content(db, settings_for(request).revocations, idea, historical.version)

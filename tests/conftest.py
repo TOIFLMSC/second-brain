@@ -60,6 +60,13 @@ def capture_context(database_url, tmp_path):
         yield context
 
 
+@pytest.fixture
+def decision_context(capture_context):
+    client = capture_context[0]
+    client.app.state.settings = replace(client.app.state.settings, synthetic_proposals=True)
+    return capture_context
+
+
 @contextmanager
 def seeded_capture(database_url, tmp_path):
     source_id, grant_id = uuid4(), uuid4()
