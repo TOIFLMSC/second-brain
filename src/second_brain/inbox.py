@@ -27,6 +27,7 @@ from second_brain.projects import Name
 from second_brain.proposal_store import (
     current_grounded_proposal,
     material_change_after,
+    obsolete_linked_documents,
     ocr_superseded,
 )
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
@@ -404,6 +405,7 @@ def inbox_candidates(
                or_(ProposalContent.analysis_provider.is_(None), and_(
                    Project.confirmed_revision == Idea.project_revision, ~material_change_after(proposal_evidence),
                    ~ocr_superseded(ProposalContent),
+                   ~obsolete_linked_documents(ProposalContent),
                )))
     ).cte("visible_inbox_ideas")
     latest = (

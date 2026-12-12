@@ -1,29 +1,40 @@
+from _thread import LockType
 from datetime import UTC, datetime
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import Select, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, and_, or_, select
+from sqlalchemy.orm import Session, sessionmaker
 
+from second_brain.analysis.fetch import DocumentFetcher
+from second_brain.analysis.linked import linked_observations
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.processor import can_analyze
 from second_brain.analysis.revisit import RevisitState
-from second_brain.auth import MutationIdentity, OwnerIdentity
+from second_brain.auth import MutationIdentity, OwnerIdentity, active_owner_session
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
 from second_brain.decision_models import (
     Decision,
     Idea,
+    LinkedObservation,
     Proposal,
     ProposalContent,
     ProposalDocument,
     ProposalFragment,
 )
+from second_brain.jobs import LINKED_ANALYSIS, enqueue_analysis_update
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project, require_active_project
-from second_brain.proposal_store import ProposalText, current_grounded_proposal, write_proposal
+from second_brain.proposal_store import (
+    ProposalText,
+    current_grounded_proposal,
+    eligible_revision,
+    write_proposal,
+)
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish, checked_journal
 from second_brain.settings import Settings
@@ -105,6 +116,11 @@ class DocumentView(BaseModel):
     fetched_at: AwareDatetime
     text: str
     digest: str
+
+
+class DocumentCheck(BaseModel):
+    ordinal: int
+    status: Literal["unchanged", "changed", "unavailable"]
 
 
 class SyntheticProposal(BaseModel):
@@ -298,6 +314,110 @@ def get_document(
         raise HTTPException(404, "Document unavailable")
     response.headers["Cache-Control"] = "no-store"
     return DocumentView.model_validate(document)
+
+
+@router.post("/ideas/{idea_id}/recheck-documents")
+def recheck_documents(
+    idea_id: UUID,
+    version: Annotated[int, Query(gt=0, le=2**31 - 1)],
+    identity: MutationIdentity, request: Request, response: Response,
+) -> list[DocumentCheck]:
+    fetcher = cast(DocumentFetcher | None, request.app.state.document_fetcher)
+    config = settings_for(request).revocations
+    if fetcher is None or config is None:
+        raise HTTPException(503, "Document recheck unavailable")
+    factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    lock = cast(LockType, request.app.state.document_recheck_lock)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, "Document recheck in progress")
+    try:
+        with factory.begin() as db:
+            idea = db.get(Idea, (identity.workspace_id, idea_id))
+            content = readable_content(db, config, idea, version) if idea is not None else None
+            if idea is None or content is None:
+                raise HTTPException(404, "Idea unavailable")
+            ref = EvidenceRef(CaptureScope(idea.workspace_id, idea.source_id, content.policy_ref), content.revision_id)
+            documents = tuple(db.scalars(select(ProposalDocument).where(
+                ProposalDocument.workspace_id == idea.workspace_id,
+                ProposalDocument.idea_id == idea.id, ProposalDocument.version == version,
+            ).order_by(ProposalDocument.ordinal)))
+            if not documents:
+                raise HTTPException(404, "No linked citations")
+            baseline = {url: row.generation for url, row in linked_observations(db, ref).items()}
+
+        def recheck_allowed(db: Session) -> bool:
+            scope = ref.scope
+            if not can_analyze(db, config, ref):
+                return False
+            if active_owner_session(db, identity.token_digest).workspace_id != identity.workspace_id:
+                raise HTTPException(401, "Owner session required")
+            revision = db.get(Revision, (scope.workspace_id, scope.source_id, ref.revision_id))
+            return (
+                revision is not None and eligible_revision(db, revision)
+                and db.scalar(idea_proposals(idea).with_only_columns(Proposal.version).limit(1)) == version
+            )
+
+        def still_readable() -> bool:
+            with factory.begin() as db:
+                return recheck_allowed(db)
+
+        observed = {item.requested_url: item for item in fetcher.collect_urls(
+            (document.requested_url for document in documents), still_readable,
+        )}
+        with factory.begin() as db:
+            if not recheck_allowed(db):
+                raise HTTPException(409, "Evidence no longer current")
+            current = linked_observations(db, ref)
+            if baseline != {url: row.generation for url, row in current.items()}:
+                raise HTTPException(409, "Document observations changed during recheck")
+            checks = []
+            advanced = False
+            for document in documents:
+                fresh = observed.get(document.requested_url)
+                if fresh is None:
+                    checks.append(DocumentCheck(ordinal=document.ordinal, status="unavailable"))
+                    continue
+                latest = current.get(document.requested_url)
+                changed = (fresh.digest, fresh.final_url) != (document.digest, document.final_url)
+                if latest is not None:
+                    advance = (fresh.digest, fresh.final_url) != (latest.digest, latest.final_url)
+                else:
+                    advance = changed or db.scalar(select(ProposalDocument.ordinal).join(ProposalContent, and_(
+                        ProposalContent.workspace_id == ProposalDocument.workspace_id,
+                        ProposalContent.idea_id == ProposalDocument.idea_id,
+                        ProposalContent.version == ProposalDocument.version,
+                    )).where(
+                        ProposalContent.workspace_id == idea.workspace_id,
+                        ProposalContent.source_id == ref.scope.source_id,
+                        ProposalContent.revision_id == ref.revision_id,
+                        ProposalContent.policy_ref == ref.scope.policy_ref,
+                        ProposalDocument.requested_url == document.requested_url,
+                        or_(ProposalDocument.digest != fresh.digest, ProposalDocument.final_url != fresh.final_url),
+                    ).limit(1)) is not None
+                already_stale = latest is not None and latest.generation > document.observation
+                checks.append(DocumentCheck(ordinal=document.ordinal,
+                                            status="changed" if changed or advance or already_stale else "unchanged"))
+                if advance:
+                    advanced = True
+                    if latest is None:
+                        latest = LinkedObservation(
+                            workspace_id=idea.workspace_id, source_id=ref.scope.source_id,
+                            revision_id=ref.revision_id, policy_ref=ref.scope.policy_ref,
+                            requested_url=document.requested_url, generation=0,
+                        )
+                        db.add(latest)
+                    latest.generation += 1
+                    latest.final_url = fresh.final_url
+                    latest.media_type = fresh.media_type
+                    latest.fetched_at = fresh.fetched_at
+                    latest.text = fresh.text
+                    latest.digest = fresh.digest
+            if advanced:
+                enqueue_analysis_update(db, ref, LINKED_ANALYSIS, now=datetime.now(UTC))
+            response.headers["Cache-Control"] = "no-store"
+        return checks
+    finally:
+        lock.release()
 
 
 @router.post(

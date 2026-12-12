@@ -31,7 +31,8 @@ from second_brain.analysis.provider import (
 )
 from second_brain.capture_models import Job
 from second_brain.db import Owner
-from second_brain.decision_models import Idea, ProposalDocument, ProposalFragment
+from second_brain.decision_models import Idea, LinkedObservation, ProposalDocument, ProposalFragment
+from second_brain.jobs import LINKED_ANALYSIS
 from second_brain.worker import run_once
 
 BODY = "Синтетический выпуск восстанавливает 12 напоминаний после импорта. Проверка календаря пока отсутствует."
@@ -300,6 +301,218 @@ def test_worker_serves_linked_snapshot_to_owner_and_removes_it_on_revocation(cap
     with Session(engine) as db:
         assert list(db.scalars(select(ProposalDocument))) == []
         assert list(db.scalars(select(ProposalFragment))) == []
+
+
+@pytest.mark.parametrize("linked_quote", [True, False])
+def test_linked_recheck_keeps_history_and_only_publishes_new_grounded_evidence(capture_context, linked_quote):
+    client, headers, engine, envelope = capture_context
+    seed_projects(capture_context)
+    source = "https://docs.example.test/old"
+    uncited = "https://docs.example.test/uncited"
+    enqueue(capture_context, body=f"{BODY}\n[{source}] [{uncited}]")
+    fetches = []
+    current = BODY
+    redirected = False
+
+    def serve(call):
+        fetches.append(call.url.path)
+        if call.url.path == "/uncited" or current is None:
+            return httpx.Response(503)
+        if call.url.path == "/old" and redirected:
+            return httpx.Response(302, headers={"Location": "/new"})
+        return fixture_text(current)
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+    client.app.state.document_fetcher = fetcher
+    assert process(capture_context, LinkedFixtureProvider(), fetcher=fetcher)
+    assert fetches == ["/old", "/uncited"]
+    fetches.clear()
+    idea = stored_idea(capture_context)
+    path = f"/ideas/{idea}"
+    recheck = f"{path}/recheck-documents?version=1"
+    citation = f"{path}/documents/1?version=1"
+    original = client.get(citation).json()
+    proposal = client.get(path).json()
+    decision = {
+        "proposal_id": proposal["proposal_id"], "expected_version": 1, "action_key": str(uuid4()),
+        "reason": "Проверить ограничения календаря", "return_condition": "Новая проверка исключений",
+    }
+    if not linked_quote:
+        receipt = client.post("/decisions", headers=headers, json=decision)
+        assert receipt.status_code == 201, receipt.text
+
+    with TestClient(client.app, base_url="http://127.0.0.1") as guest:
+        assert guest.post(recheck).status_code == 401
+    assert client.post(recheck).status_code == 403
+    assert not fetches
+
+    def check(status):
+        response = client.post(recheck, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == [{"ordinal": 1, "status": status}]
+
+    check("unchanged")
+    current = None
+    check("unavailable")
+    assert client.get(path).json()["missing_evidence"] is None
+    if linked_quote:
+        assert len(client.get("/inbox").json()["items"]) == 1
+    with Session(engine) as db:
+        assert db.scalar(select(Job.id).where(Job.stage == LINKED_ANALYSIS)) is None
+
+    # A confirmed redirect changes the cited address even if the body is identical.
+    current = BODY
+    redirected = True
+    check("changed")
+    new_decision = {**decision, "action_key": str(uuid4())}
+    assert client.post("/decisions", headers=headers, json=new_decision).status_code == 409
+    if not linked_quote:
+        replay = client.post("/decisions", headers=headers, json=decision)
+        assert replay.status_code == 200 and replay.json() == receipt.json()
+    assert client.get(path).json()["missing_evidence"]
+    assert all(item["kind"] != "idea" for item in client.get("/inbox").json()["items"])
+    assert client.get(citation).json() == original
+    current = None
+    check("unavailable")
+    assert client.get(path).json()["missing_evidence"]
+
+    # Returning to the original address advances the observation again.
+    current = BODY
+    redirected = False
+    check("changed")
+    check("changed")
+    assert client.get(path).json()["missing_evidence"]
+    current = BODY + " Теперь проверяются исключения календаря."
+    check("changed")
+    with Session(engine) as db:
+        assert db.scalars(select(LinkedObservation.generation)).one() == 3
+        assert db.scalars(select(Job.generation).where(Job.stage == LINKED_ANALYSIS)).one() == 3
+    assert "/uncited" not in fetches
+
+    provider = LinkedFixtureProvider() if linked_quote else FixtureProvider()
+    saved_fetches = list(fetches)
+    assert not process(capture_context, provider)
+    assert not process(capture_context, provider, fetcher=fetcher, hosted_sources=frozenset())
+    if linked_quote:
+        wrong_hosts = DocumentFetcher(frozenset({"other.example.test"}))
+        assert process(capture_context, provider, fetcher=wrong_hosts)
+        assert not provider.calls
+        with Session(engine) as db, db.begin():
+            job = db.scalars(select(Job).where(Job.stage == LINKED_ANALYSIS)).one()
+            assert job.state == "ready" and job.last_error == "linked_hosts_unavailable"
+            job.available_at = datetime.now(UTC)
+    assert process(capture_context, provider, fetcher=fetcher)
+    assert fetches == saved_fetches
+    observed, = provider.calls[0].documents
+    assert observed.snapshot.text == current
+    latest = client.get(path).json()
+    assert latest["version"] == (2 if linked_quote else 1)
+    if linked_quote:
+        assert latest["missing_evidence"] is None
+        new_citation = client.get(citation.replace("version=1", "version=2")).json()
+        assert new_citation["text"] == current
+        assert client.post(recheck, headers=headers).status_code == 409
+        assert fetches == saved_fetches
+    else:
+        assert latest["missing_evidence"]
+    assert client.get(citation).json() == original
+
+    assert client.post(f"/sources/{envelope['source_id']}/revoke", headers=headers).status_code == 200
+    assert client.get(citation).status_code == 404
+    assert client.post(recheck, headers=headers).status_code == 404
+    with Session(engine) as db:
+        assert list(db.scalars(select(LinkedObservation))) == []
+
+
+def test_linked_recheck_handles_partial_change_and_revocation_during_fetch(capture_context):
+    client, headers, engine, envelope = capture_context
+    seed_projects(capture_context)
+    enqueue(capture_context, body="https://docs.example.test/first https://docs.example.test/second")
+    first = BODY
+    revoke = False
+
+    def serve(call):
+        if revoke:
+            response = client.post(f"/sources/{envelope['source_id']}/revoke", headers=headers)
+            assert response.status_code == 200
+        return fixture_text(first if call.url.path == "/first" else BODY + " Другая запись.")
+
+    class TwoPages(FixtureProvider):
+        def analyze(self, request):
+            proposal = draft(request.projects[0]).model_copy(update={
+                "evidence": [Quote(fragment=document.fragments[0].number, quote=QUOTE)
+                             for document in request.documents],
+            })
+            other = proposal.model_copy(update={"project_id": request.projects[1].id})
+            return ProviderResult(AnalysisOutput(proposals=[proposal, other]), "fixture-model", 35)
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+    client.app.state.document_fetcher = fetcher
+    assert process(capture_context, TwoPages(), fetcher=fetcher)
+    with Session(engine) as db:
+        ideas = db.scalars(select(Idea.id)).all()
+    assert len(ideas) == 2
+    recheck = f"/ideas/{ideas[0]}/recheck-documents?version=1"
+    first = BODY + " Синтетическое обновление первой страницы."
+    checked = client.post(recheck, headers=headers)
+    assert checked.status_code == 200, checked.text
+    assert checked.json() == [{"ordinal": 1, "status": "changed"}, {"ordinal": 2, "status": "unchanged"}]
+    with Session(engine) as db:
+        assert db.scalars(select(Job.generation).where(Job.stage == LINKED_ANALYSIS)).one() == 1
+    for idea in ideas:
+        assert client.get(f"/ideas/{idea}").json()["missing_evidence"]
+
+    class RefreshDuringAnalysis(TwoPages):
+        def analyze(self, request):
+            nonlocal first
+            first = BODY + " Ещё одно обновление первой страницы."
+            assert client.post(recheck, headers=headers).status_code == 200
+            return super().analyze(request)
+
+    assert process(capture_context, RefreshDuringAnalysis(), fetcher=fetcher)
+    for idea in ideas:
+        assert client.get(f"/ideas/{idea}").json()["version"] == 1
+    assert process(capture_context, TwoPages(), fetcher=fetcher)
+    for idea in ideas:
+        idea_view = client.get(f"/ideas/{idea}").json()
+        assert idea_view["version"] == 2 and idea_view["missing_evidence"] is None
+
+    revoke = True
+    denied = client.post(recheck.replace("version=1", "version=2"), headers=headers)
+    assert denied.status_code == 409, denied.text
+    with Session(engine) as db:
+        assert list(db.scalars(select(LinkedObservation))) == []
+        assert db.scalar(select(Job.id).where(Job.stage == LINKED_ANALYSIS)) is None
+
+
+def test_linked_recheck_drops_observation_if_owner_signs_out_during_request(capture_context):
+    client, headers, engine, _ = capture_context
+    seed_projects(capture_context)
+    enqueue(capture_context, body="https://docs.example.test/article")
+    logout = False
+
+    def serve(_):
+        if logout:
+            assert client.delete("/session", headers=headers).status_code == 204
+        return fixture_text(BODY + (" Новый факт." if logout else ""))
+
+    fetcher = DocumentFetcher(
+        frozenset({"docs.example.test"}), resolver=public_dns, transport=httpx.MockTransport(serve),
+    )
+    client.app.state.document_fetcher = fetcher
+    assert process(capture_context, LinkedFixtureProvider(), fetcher=fetcher)
+    idea = stored_idea(capture_context)
+    logout = True
+    response = client.post(f"/ideas/{idea}/recheck-documents?version=1", headers=headers)
+    assert response.status_code == 401, response.text
+    with Session(engine) as db:
+        assert list(db.scalars(select(LinkedObservation))) == []
+        assert db.scalar(select(Job.id).where(Job.stage == LINKED_ANALYSIS)) is None
 
 
 def test_worker_keeps_inline_analysis_when_linked_documents_do_not_fit_budget(capture_context):

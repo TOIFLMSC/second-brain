@@ -1,9 +1,10 @@
 """Read a bounded public text document from an explicitly enabled host."""
 
 import asyncio
+import os
 import re
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -200,19 +201,32 @@ class DocumentFetcher:
         self.resolver = resolver
         self.transport = transport
 
-    def collect(self, body: str, allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
-        return asyncio.run(self._collect(body, allowed))
+    @classmethod
+    def from_env(cls) -> "DocumentFetcher | None":
+        hosts = frozenset(host.strip() for host in os.environ.get(
+            "SECOND_BRAIN_DOCUMENT_HOSTS", "",
+        ).split(",") if host.strip())
+        return cls(hosts) if hosts else None
 
-    async def _collect(self, body: str, allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
-        urls = dict.fromkeys(
-            url for match in HTTPS_LINK.finditer(body)
-            if (url := canonical_url(prose_url(match.group()), self.hosts)) is not None
-        )
+    def collect(self, body: str, allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
+        return asyncio.run(self._collect(self.note_urls(body), allowed))
+
+    def note_urls(self, body: str) -> tuple[str, ...]:
+        return self._approved_urls(prose_url(match.group()) for match in HTTPS_LINK.finditer(body))
+
+    def collect_urls(self, candidates: Iterable[str], allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
+        return asyncio.run(self._collect(self._approved_urls(candidates), allowed))
+
+    def _approved_urls(self, candidates: Iterable[str]) -> tuple[str, ...]:
+        urls = dict.fromkeys(url for value in candidates if (url := canonical_url(value, self.hosts)) is not None)
+        return tuple(urls)[:MAX_DOCUMENTS]
+
+    async def _collect(self, urls: tuple[str, ...], allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
         found = []
         deadline = asyncio.get_running_loop().time() + FETCH_SECONDS
         try:
             async with asyncio.timeout_at(deadline):
-                for url in list(urls)[:MAX_DOCUMENTS]:
+                for url in urls:
                     try:
                         document = await self._fetch(url, allowed, deadline)
                     except TimeoutError:

@@ -86,12 +86,9 @@ class AnalysisRuntime:
         sources = frozenset(UUID(value.strip()) for value in raw_sources.split(",") if value.strip())
         if not key or not model or not 1 <= limit <= 2**31 - 1 or not sources:
             raise ValueError("Hosted analysis requires an API key, model, daily token budget and source IDs")
-        raw_hosts = os.environ.get("SECOND_BRAIN_DOCUMENT_HOSTS", "")
-        hosts = frozenset(host.strip() for host in raw_hosts.split(",") if host.strip())
         raw_ocr = os.environ.get("SECOND_BRAIN_HOSTED_OCR_SOURCES", "")
         ocr_sources = frozenset(UUID(value.strip()) for value in raw_ocr.split(",") if value.strip())
-        return cls(OpenAIProvider(key, model), limit, sources,
-                   DocumentFetcher(hosts) if hosts else None, ocr_sources)
+        return cls(OpenAIProvider(key, model), limit, sources, DocumentFetcher.from_env(), ocr_sources)
 
 
 class OpenAIProvider:

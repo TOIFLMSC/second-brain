@@ -28,6 +28,14 @@ The worker accepts uncompressed UTF-8 HTML, plain text and Markdown, up to 128 K
 
 The worker saves the extracted text only when a published proposal cites that document. Each citation's offsets identify positions in the note or, when `document_ordinal` is set, in the snapshot returned by `GET /ideas/{idea_id}/documents/{ordinal}?version={version}`. The owner must have access to the proposal. Each snapshot includes its final URL, retrieval time and SHA-256 digest of the stored UTF-8 text. Revoking or deleting the underlying capture also deletes its snapshots. A schema downgrade is blocked while document evidence exists.
 
+### Recheck linked citations
+
+Set `SECOND_BRAIN_DOCUMENT_HOSTS` in the API process to enable on-demand rechecks. Call `POST /ideas/{idea_id}/recheck-documents?version={version}` with an owner session and CSRF header. Use the latest proposal version, including when its citations have already become stale. The API rechecks up to two URLs from that edition's stored citations. The response reports `unchanged`, `changed` or `unavailable` per citation ordinal.
+
+A confirmed change to the extracted text or final URL saves an updated observation for that source revision and queues another analysis. Inbox and new decisions stop using dependent proposals immediately. A timeout, failed response or denied redirect leaves the last verified state in force. Original citations and prior decision receipts retain their historical text subject to the source grant. Returning to the original page text or URL after a change still requires a new proposal edition.
+
+The worker also needs a provider, its existing source allowlist, and the requested and final hosts of pending changes enabled. It uses the saved observation, which avoids a second fetch after a successful recheck. A replacement from this recheck requires at least one exact quotation from an updated document cited in the previous edition. With no qualifying quotation, the previous proposal stays stale unless it receives independent new evidence, such as a new screenshot citation. Revoking or deleting the underlying capture removes the saved observations and associated jobs.
+
 ## Local screenshot OCR
 
 Install Tesseract 5 and its English and Russian models, then set `SECOND_BRAIN_OCR_EXECUTABLE` to the absolute path of the executable for the API process. Apply database migrations and rerun `python tools/grant_db_runtime.py`. An unset path leaves OCR uploads disabled. The API reads saved OCR editions under the current capture grant. [Tesseract installation](https://tesseract-ocr.github.io/tessdoc/Installation.html)
@@ -53,4 +61,4 @@ The worker checks the latest refusal for the same source, document and project d
 
 Automatic reconsideration requires an exact quotation covering a standalone matching assertion observed after the refusal. Earlier editions of the document and earlier retained linked documents and screenshots are checked for the same assertion. A quotation inside a larger passage needs manual review because surrounding text can qualify or contradict it. When evidence falls short, the worker stores a reference edition with its citations and an existing insufficient-evidence status. If the newest history is unavailable under the current grant, the new edition stays a reference without exposing the old reason or using an earlier refusal. Previous decisions and their action keys retain their original meaning. The idea API exposes the revisit state, the authorized prior receipt when available and the one-based ordinal of a matching citation.
 
-PDF extraction and detecting subsequent changes to web pages remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+PDF extraction and scheduled page rechecks remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

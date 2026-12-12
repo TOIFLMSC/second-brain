@@ -14,6 +14,7 @@ from second_brain.telegram.models import TelegramBinding
 LEASE_TIME = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
 OCR_ANALYSIS = "ocr_analysis"
+LINKED_ANALYSIS = "linked_analysis"
 TELEGRAM_PHOTO_PREFIX = "telegram_photo:"
 
 
@@ -41,10 +42,14 @@ def visible_job(snapshot: JournalSnapshot) -> ColumnElement[bool]:
 
 
 def enqueue_ocr_analysis(db: Session, ref: EvidenceRef, *, now: datetime) -> None:
+    enqueue_analysis_update(db, ref, OCR_ANALYSIS, now=now)
+
+
+def enqueue_analysis_update(db: Session, ref: EvidenceRef, stage: str, *, now: datetime) -> None:
     scope = ref.scope
     db.execute(insert(Job).values(
         workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
-        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=OCR_ANALYSIS,
+        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=stage,
         state="ready", attempts=0, generation=1, available_at=now,
     ).on_conflict_do_update(
         index_elements=["workspace_id", "source_id", "revision_id", "stage"],
@@ -67,11 +72,15 @@ def enqueue_telegram_photo(db: Session, ref: EvidenceRef, message_id: int, *, no
 def claim(
     db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None,
     ocr_sources: frozenset[UUID] = frozenset(),
+    linked_sources: frozenset[UUID] | None = frozenset(),
     photo_sources: frozenset[UUID] | None = None,
 ) -> Lease | None:
     # Only the dedicated Telegram reader can claim a photo job. Its lease
     # covers two remote verifications, the bounded stream and local OCR.
-    stages = or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)))
+    linked_stage = Job.stage == LINKED_ANALYSIS
+    if linked_sources is not None:
+        linked_stage = and_(linked_stage, Job.source_id.in_(linked_sources))
+    stages = or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)), linked_stage)
     lease_time = LEASE_TIME
     if photo_sources is not None:
         active_binding = select(TelegramBinding.source_id).where(

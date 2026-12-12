@@ -46,6 +46,7 @@ def run_once(
         lease = claim(
             db, now=datetime.now(UTC), snapshot=snapshot,
             ocr_sources=analysis.ocr_sources if analysis is not None else frozenset(),
+            linked_sources=analysis.hosted_sources if analysis is not None and analysis.fetcher else frozenset(),
         )
     if lease is None:
         return False

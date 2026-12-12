@@ -10,7 +10,14 @@ from sqlalchemy.orm import Session, aliased
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.capture_models import Job, Revision
 from second_brain.db import Project
-from second_brain.decision_models import Idea, Proposal, ProposalContent, ProposalFragment
+from second_brain.decision_models import (
+    Idea,
+    LinkedObservation,
+    Proposal,
+    ProposalContent,
+    ProposalDocument,
+    ProposalFragment,
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,21 @@ def ocr_superseded(content: type[ProposalContent]) -> ColumnElement[bool]:
     ).correlate(content).exists()
 
 
+def obsolete_linked_documents(content: type[ProposalContent]) -> ColumnElement[bool]:
+    return select(ProposalDocument.ordinal).join(LinkedObservation, and_(
+        LinkedObservation.workspace_id == ProposalDocument.workspace_id,
+        LinkedObservation.requested_url == ProposalDocument.requested_url,
+        LinkedObservation.generation > ProposalDocument.observation,
+    )).where(
+        ProposalDocument.workspace_id == content.workspace_id,
+        ProposalDocument.idea_id == content.idea_id,
+        ProposalDocument.version == content.version,
+        LinkedObservation.source_id == content.source_id,
+        LinkedObservation.revision_id == content.revision_id,
+        LinkedObservation.policy_ref == content.policy_ref,
+    ).correlate(content).exists()
+
+
 def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent) -> bool:
     if content.analysis_provider is None:
         return True
@@ -86,6 +108,7 @@ def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent)
             ProposalContent.idea_id == content.idea_id,
             ProposalContent.version == content.version,
             ~ocr_superseded(ProposalContent),
+            ~obsolete_linked_documents(ProposalContent),
         )) is not None
     )
 

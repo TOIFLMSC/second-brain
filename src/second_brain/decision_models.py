@@ -141,6 +141,32 @@ class ProposalDocument(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     text: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
+    observation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+
+
+class LinkedObservation(Base):
+    __tablename__ = "linked_observations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id", "policy_ref"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id",
+             "capture_revisions.id", "capture_revisions.policy_ref"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("generation > 0", name="linked_observation_positive_generation"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    policy_ref: Mapped[UUID]
+    requested_url: Mapped[str] = mapped_column(String(2048), primary_key=True)
+    generation: Mapped[int] = mapped_column(BigInteger)
+    final_url: Mapped[str] = mapped_column(String(2048))
+    media_type: Mapped[str] = mapped_column(String(32))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    text: Mapped[str] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
 
 
 class ProposalFragment(Base):

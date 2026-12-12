@@ -21,6 +21,7 @@ from second_brain import (
     revoke,
     sources,
 )
+from second_brain.analysis.fetch import DocumentFetcher
 from second_brain.analysis.ocr import OCREngine, TesseractEngine
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
@@ -52,6 +53,8 @@ def create_app(
         else ocr_engine
     )
     app.state.ocr_lock = Lock()
+    app.state.document_fetcher = DocumentFetcher.from_env()
+    app.state.document_recheck_lock = Lock()
     app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)

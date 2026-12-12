@@ -148,15 +148,22 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                     with source_engine.connect() as conn:
                         assert conn.scalar(text("SELECT count(*) FROM telegram_capture_photos")) == 1
             elif kind == "linked":
+                client, headers, _, _ = context
                 seed_projects(context)
                 enqueue(context, body="Synthetic note https://docs.example.test/restore")
+                page = BODY
                 fetcher = DocumentFetcher(
                     frozenset({"docs.example.test"}), resolver=public_dns,
-                    transport=httpx.MockTransport(lambda req: fixture_text(BODY)),
+                    transport=httpx.MockTransport(lambda req: fixture_text(page)),
                 )
                 assert process(context, LinkedFixtureProvider(), fetcher=fetcher)
+                client.app.state.document_fetcher = fetcher
+                page = f"{BODY} A synthetic change for restore."
+                checked = client.post(f"/ideas/{stored_idea(context)}/recheck-documents?version=1", headers=headers)
+                assert checked.status_code == 200 and checked.json()[0]["status"] == "changed", checked.text
                 with source_engine.connect() as conn:
                     assert conn.scalar(text("SELECT count(*) FROM proposal_documents")) == 1
+                    assert conn.scalar(text("SELECT count(*) FROM linked_observations")) == 1
                 source_id = context[3]["source_id"]
             elif kind == "ocr":
                 client, headers, _, envelope = context
@@ -258,7 +265,8 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             with target_engine.connect() as conn:
                 for table in (
                     "capture_revisions", "capture_jobs", "captures", "telegram_album_parts",
-                    "owner_sessions", "proposal_fragments", "proposal_documents", "capture_ocr_snapshots",
+                    "owner_sessions", "proposal_fragments", "proposal_documents", "linked_observations",
+                    "capture_ocr_snapshots",
                     "telegram_capture_photos",
                 ):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
