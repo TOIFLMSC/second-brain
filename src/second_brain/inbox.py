@@ -102,9 +102,9 @@ def active_grants(workspace_id: UUID, snapshot: JournalSnapshot):
             Source.enabled,
             Source.is_public,
             or_(Source.kind != "telegram", and_(
-                TelegramBinding.policy_ref == Grant.id, TelegramBinding.blocked_reason.is_(None)
+                TelegramBinding.source_id.is_not(None), TelegramBinding.blocked_reason.is_(None)
             )),
-            Grant.source_id.not_in([entry.source_id for entry in snapshot.entries]),
+            Grant.source_id.not_in({entry.source_id for entry in snapshot.entries} | snapshot.scope_denials),
         )
     )
 

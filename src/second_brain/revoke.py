@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
@@ -20,7 +21,8 @@ from second_brain.revocation_journal import (
 )
 from second_brain.revocation_models import RevocationReceipt
 from second_brain.settings import Settings
-from second_brain.source_access import load_grant, lock_source
+from second_brain.source_access import load_grant, lock_source, telegram_scope_id
+from second_brain.telegram.models import TelegramBinding
 
 router = APIRouter()
 
@@ -53,7 +55,7 @@ def trusted_snapshot(db: Session, journal: Journal, *, minimum_epoch: int = 0) -
     snapshot = journal.snapshot(minimum_epoch=required)
     if any(
         row.journal_id != journal.journal_id
-        or snapshot.entries[row.epoch - 1]
+        or replace(snapshot.entries[row.epoch - 1], source_scope_id=None)
         != Tombstone(
             row.source_id,
             row.receipt_id,
@@ -72,11 +74,22 @@ def checked_journal(
     if config is None:
         raise JournalUnavailable("Revocation journal is not configured")
     journal = config.open(workspace_id)
-    return journal, trusted_snapshot(db, journal, minimum_epoch=config.minimum_epoch)
+    snapshot = trusted_snapshot(db, journal, minimum_epoch=config.minimum_epoch)
+    aliases = {entry.source_scope_id for entry in snapshot.entries if entry.source_scope_id is not None}
+    if aliases:
+        # A restored copy can contain a different, older registration of the same scope.
+        rows = db.execute(select(
+            TelegramBinding.source_id, TelegramBinding.peer_kind, TelegramBinding.peer_id, TelegramBinding.topic_id,
+        ).where(TelegramBinding.workspace_id == workspace_id))
+        snapshot = replace(snapshot, scope_denials=frozenset(
+            row.source_id for row in rows
+            if telegram_scope_id(workspace_id, row.peer_kind, row.peer_id, row.topic_id) in aliases
+        ))
+    return journal, snapshot
 
 
 def is_revoked(snapshot: JournalSnapshot, source_id: UUID) -> bool:
-    return any(entry.source_id == source_id for entry in snapshot.entries)
+    return source_id in snapshot.scope_denials or any(entry.source_id == source_id for entry in snapshot.entries)
 
 
 def can_publish(
@@ -148,7 +161,9 @@ def revoke_source(
     journal, snapshot = checked_journal(db, config, workspace_id)
     if not is_revoked(snapshot, source_id) and db.get(Source, (workspace_id, source_id)) is None:
         raise HTTPException(404, "Source unavailable")
-    entry = journal.record(source_id, now=datetime.now(UTC))
+    binding = db.get(TelegramBinding, (workspace_id, source_id))
+    scope_id = telegram_scope_id(workspace_id, binding.peer_kind, binding.peer_id, binding.topic_id) if binding else None
+    entry = journal.record(source_id, now=datetime.now(UTC), source_scope_id=scope_id)
     result = apply_tombstone(db, journal, entry)
     db.commit()
     return result

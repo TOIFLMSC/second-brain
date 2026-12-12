@@ -1,4 +1,4 @@
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -15,6 +15,10 @@ def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
     ).close()
 
 
+def telegram_scope_id(workspace_id: UUID, peer_kind: str, peer_id: int, topic_id: int | None) -> UUID:
+    return uuid5(workspace_id, f"telegram:{peer_kind}:{peer_id}:{topic_id or 0}")
+
+
 def load_grant(
     db: Session, scope: CaptureScope, *, source_kind: str | None = None
 ) -> SourceGrant | None:
@@ -23,7 +27,9 @@ def load_grant(
         return None
     if source.kind == "telegram":
         binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
-        if binding is None or binding.blocked_reason is not None or binding.policy_ref != scope.policy_ref:
+        if binding is None or binding.blocked_reason is not None:
+            return None
+        if source_kind == "telegram" and binding.policy_ref != scope.policy_ref:
             return None
     grant = db.get(
         Grant, (scope.workspace_id, scope.source_id, scope.policy_ref), populate_existing=True

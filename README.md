@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API and Web interface support sign-in, project passports, source capture and decision history. Synthetic evaluation cases and a local test route exercise changes to a proposal. External integrations are in development.
+The local API and Web interface support sign-in, project passports, source capture, decision history and a Telegram source registry. The browser acceptance suite exercises the registry through a synthetic directory. A live Telegram adapter is in development.
 
 ```mermaid
 flowchart LR
@@ -81,6 +81,8 @@ Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner
 - `POST /inbox/captures/{id}/retry` returns a failed preparation job to the queue under current authorization. Reference-only captures show the source URL without the note.
 - `GET /ideas/{id}?version=1` opens that exact version under current authorization.
 
+The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. Metadata checks require an installed directory adapter. The ordinary local server starts without one, and the browser suite injects a directory with fictional sources.
+
 For browser acceptance, configure the disposable PostgreSQL test database as above. Use Playwright's installed Chromium, or set `SECOND_BRAIN_CHROME_PATH` to a local Chrome executable.
 
 ```shell
@@ -91,4 +93,4 @@ pnpm --dir web exec playwright install chromium
 pnpm --dir web exec playwright test
 ```
 
-The browser suite uses loopback ports 8737 and 8738 and creates a separate synthetic test schema. It exercises the real API for capture, R1, a conflict after R2, journal search and revocation.
+The browser suite uses loopback ports 8737 and 8738 and creates a separate synthetic test schema. It exercises the API for manual capture, version conflicts, decision search, source registration, coverage reconciliation and revocation.

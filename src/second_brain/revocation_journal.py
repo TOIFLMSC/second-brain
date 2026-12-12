@@ -19,12 +19,14 @@ class Tombstone:
     receipt_id: UUID
     epoch: int
     revoked_at: datetime
+    source_scope_id: UUID | None = None
 
 
 @dataclass(frozen=True)
 class JournalSnapshot:
     epoch: int
     entries: tuple[Tombstone, ...]
+    scope_denials: frozenset[UUID] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,8 @@ class Journal:
                         epoch INTEGER PRIMARY KEY CHECK (epoch > 0),
                         source_id TEXT NOT NULL UNIQUE,
                         receipt_id TEXT NOT NULL UNIQUE,
-                        revoked_at TEXT NOT NULL
+                        revoked_at TEXT NOT NULL,
+                        source_scope_id TEXT
                     );
                     CREATE TRIGGER tombstones_no_update BEFORE UPDATE ON tombstones
                     BEGIN SELECT RAISE(ABORT, 'revocation entries are immutable'); END;
@@ -109,37 +112,42 @@ class Journal:
                 epoch = self._epoch(conn)
                 if epoch < minimum_epoch:
                     raise JournalUnavailable("Revocation journal is older than the expected epoch")
-                rows = conn.execute(
-                    "SELECT epoch, source_id, receipt_id, revoked_at FROM tombstones ORDER BY epoch"
-                )
+                scope = "source_scope_id" if self._has_scope_ids(conn) else "NULL"
+                rows = conn.execute(f"SELECT epoch, source_id, receipt_id, revoked_at, {scope} "
+                                    "FROM tombstones ORDER BY epoch")
                 return JournalSnapshot(epoch, tuple(self._entry(row) for row in rows))
         except (sqlite3.Error, ValueError):
             raise JournalUnavailable("Revocation journal could not be read") from None
 
-    def record(self, source_id: UUID, *, now: datetime) -> Tombstone:
+    def record(
+        self, source_id: UUID, *, now: datetime, source_scope_id: UUID | None = None,
+    ) -> Tombstone:
         if now.utcoffset() is None:
             raise ValueError("A timezone-aware revocation time is required")
         try:
             with closing(self._connect(writable=True)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 epoch = self._epoch(conn)
+                has_scope_ids = self._has_scope_ids(conn)
+                if source_scope_id is not None and not has_scope_ids:
+                    conn.execute("ALTER TABLE tombstones ADD COLUMN source_scope_id TEXT")
+                    has_scope_ids = True
+                scope = "source_scope_id" if has_scope_ids else "NULL"
                 current = conn.execute(
-                    "SELECT epoch, source_id, receipt_id, revoked_at FROM tombstones "
-                    "WHERE source_id = ?",
+                    f"SELECT epoch, source_id, receipt_id, revoked_at, {scope} FROM tombstones WHERE source_id = ?",
                     (source_id.hex,),
                 ).fetchone()
                 if current is not None:
                     return self._entry(current)
-                entry = Tombstone(source_id, uuid4(), epoch + 1, now.astimezone(UTC))
+                entry = Tombstone(source_id, uuid4(), epoch + 1, now.astimezone(UTC), source_scope_id)
+                values = (entry.epoch, entry.source_id.hex, entry.receipt_id.hex, entry.revoked_at.isoformat())
+                columns, placeholders = "epoch, source_id, receipt_id, revoked_at", "?, ?, ?, ?"
+                if source_scope_id is not None:
+                    columns += ", source_scope_id"
+                    placeholders += ", ?"
                 conn.execute(
-                    "INSERT INTO tombstones (epoch, source_id, receipt_id, revoked_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (
-                        entry.epoch,
-                        entry.source_id.hex,
-                        entry.receipt_id.hex,
-                        entry.revoked_at.isoformat(),
-                    ),
+                    f"INSERT INTO tombstones ({columns}) VALUES ({placeholders})",
+                    (*values, source_scope_id.hex) if source_scope_id else values,
                 )
                 conn.execute("UPDATE identity SET epoch = ? WHERE singleton = 1", (entry.epoch,))
                 return entry
@@ -147,9 +155,13 @@ class Journal:
             raise JournalUnavailable("Revocation journal could not record the receipt") from None
 
     @staticmethod
-    def _entry(row: tuple[int, str, str, str]) -> Tombstone:
-        epoch, source, receipt, when = row
+    def _has_scope_ids(conn: sqlite3.Connection) -> bool:
+        return any(column[1] == "source_scope_id" for column in conn.execute("PRAGMA table_info(tombstones)"))
+
+    @staticmethod
+    def _entry(row: tuple[int, str, str, str, str | None]) -> Tombstone:
+        epoch, source, receipt, when, scope_id = row
         revoked_at = datetime.fromisoformat(when)
         if revoked_at.utcoffset() is None:
             raise ValueError("Invalid revocation timestamp")
-        return Tombstone(UUID(source), UUID(receipt), epoch, revoked_at.astimezone(UTC))
+        return Tombstone(UUID(source), UUID(receipt), epoch, revoked_at.astimezone(UTC), UUID(scope_id) if scope_id else None)

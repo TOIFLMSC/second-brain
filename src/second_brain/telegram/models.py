@@ -1,7 +1,16 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKeyConstraint, Index, String
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    false,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,6 +36,8 @@ class TelegramBinding(Base):
     peer_id: Mapped[int] = mapped_column(BigInteger)
     peer_kind: Mapped[str] = mapped_column(String(16))
     username: Mapped[str] = mapped_column(String(32))
+    display_name: Mapped[str | None] = mapped_column(String(160))
+    forum: Mapped[bool] = mapped_column(server_default=false())
     role: Mapped[str] = mapped_column(String(16))
     topic_id: Mapped[int | None] = mapped_column(BigInteger)
     owner_id: Mapped[int | None] = mapped_column(BigInteger)
@@ -35,6 +46,12 @@ class TelegramBinding(Base):
     paused: Mapped[bool]
     blocked_reason: Mapped[str | None] = mapped_column(String(32))
     generation: Mapped[int]
+
+
+Index(
+    "uq_telegram_binding_scope", TelegramBinding.workspace_id, TelegramBinding.peer_id,
+    func.coalesce(TelegramBinding.topic_id, 0), unique=True,
+)
 
 
 class TelegramObservation(Base):

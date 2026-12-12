@@ -1,0 +1,295 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from threading import Event
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.orm import Session
+from test_inbox import fixture_admin
+
+from second_brain.capture_models import Grant, Source
+from second_brain.revocation_models import RevocationReceipt
+from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
+from second_brain.telegram.models import TelegramBinding
+from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
+from second_brain.telegram.reader import ReadBatch
+
+ORIGIN = Peer(9007199254740993, "fixture_forum", PeerKind.SUPERGROUP, public=True, forum=True)
+OPTIONS = ResolvedSource(
+    ORIGIN, "Synthetic forum", (Role.COLLECTION, Role.FEED), owner_id=17,
+    topics=(Choice(41, "Tools"), Choice(42, "Agents")), authors=(Choice(22, "Sample author"),),
+)
+
+
+class FixtureDirectory:
+    options = OPTIONS
+    wait: tuple[Event, Event] | None = None
+    protected = False
+    gap = False
+    reconcile_error = None
+
+    def resolve(self, username):
+        if username != self.options.peer.username:
+            raise DirectoryError("not_public")
+        return self.options
+
+    def reconcile(self, rule, peer, generation, after):
+        if self.reconcile_error:
+            raise DirectoryError(self.reconcile_error)
+        if self.wait is not None:
+            called, resume = self.wait
+            called.set()
+            assert resume.wait(10)
+        start = after if after is not None else 10
+        event = Update(
+            message=MessageKey(peer.id, 101), position=start + 4, occurred_at=rule.since + timedelta(seconds=1),
+            actor_kind=ActorKind.USER, actor_id=17, topic_id=rule.topic_id,
+            text="Synthetic material", copy_protected=self.protected,
+        )
+        verified = VerifiedRange(start, start + (2 if self.gap else 4))
+        return ReadBatch(peer, generation, (event,), verified, start_after=start if after is None else None)
+
+
+@pytest.fixture
+def sources(capture_context):
+    client, headers, _, _ = capture_context
+    adapter = FixtureDirectory()
+    client.app.state.source_directory = adapter
+    return client, headers, adapter
+
+
+def input_for(**overrides):
+    return {
+        "address": "@fixture_forum", "expected_peer_id": str(ORIGIN.id),
+        "expected_peer_kind": ORIGIN.kind, "role": "collection", "topic_id": "41",
+        "allowed_author_ids": [], **overrides,
+    }
+
+
+def register(sources, **overrides):
+    client, headers, _ = sources
+    response = client.post("/sources", headers=headers, json=input_for(**overrides))
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def grant(capture_context, source_id, mode):
+    engine = fixture_admin(capture_context)
+    try:
+        with Session(engine) as db, db.begin():
+            binding = db.scalars(select(TelegramBinding).where(TelegramBinding.source_id == UUID(source_id))).one()
+            record = db.get(Grant, (binding.workspace_id, binding.source_id, binding.policy_ref))
+            assert record is not None
+            record.mode = mode
+    finally:
+        engine.dispose()
+
+
+def change(sources, source, action, **fields):
+    client, headers, _ = sources
+    return client.post(f"/sources/{source['id']}/{action}", headers=headers, json={
+        "generation": source["generation"], **fields,
+    })
+
+
+def test_registration_resolves_again_and_starts_without_a_grant(capture_context, sources):
+    client, headers, adapter = sources
+    assert client.post("/sources/check", json={"address": "@fixture_forum"}).status_code == 403
+    assert client.post("/sources/check", headers=headers, json={"address": "https://t.me/+example"}).status_code == 422
+    assert client.post("/sources/check", headers=headers, json={"address": "@unknown_fixture"}).status_code == 422
+    checked = client.post("/sources/check", headers=headers, json={"address": "https://t.me/fixture_forum"})
+    assert checked.status_code == 200 and checked.json()["peer_id"] == str(ORIGIN.id)
+    adapter.options = replace(OPTIONS, peer=replace(ORIGIN, id=ORIGIN.id + 1))
+    assert client.post("/sources", headers=headers, json=input_for()).status_code == 409
+    adapter.options = OPTIONS
+    for fields in ({"role": "editorial"}, {"topic_id": "200"}, {"allowed_author_ids": ["29"]}, {"mode": "analyze"}):
+        assert client.post("/sources", headers=headers, json=input_for(**fields)).status_code == 422
+    assert client.get("/sources").json() == []
+
+    source = register(sources)
+    assert source["mode"] == "deny" and source["coverage"] is None
+    assert client.get("/sources").json() == [source]
+    assert client.get(f"/sources/{source['id']}/preview").status_code == 404
+    assert change(sources, source, "coverage").status_code == 409
+    assert client.post("/sources", headers=headers, json=input_for()).status_code == 409
+    with Session(capture_context[2]) as db:
+        with pytest.raises(ProgrammingError):
+            db.execute(text("UPDATE capture_grants SET mode = 'analyze'"))
+        db.rollback()
+        with pytest.raises(ProgrammingError):
+            db.execute(text("DELETE FROM capture_sources"))
+
+
+def test_reconciliation_settings_and_pause_are_bound_to_generation(capture_context, sources):
+    client, _, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "reference")
+    adapter.gap = True
+    covered = change(sources, source, "coverage")
+    assert covered.status_code == 200, covered.text
+    data = covered.json()
+    assert data["coverage"]["through"] == "12"
+    assert data["coverage"]["highest_seen"] == "14"
+    assert data["coverage"]["gap_after"] == "12" and data["coverage"]["gap_through"] == "14"
+    preview = client.get(f"/sources/{source['id']}/preview").json()["items"]
+    assert len(preview) == 1 and preview[0]["body"] is None
+    assert preview[0]["origin"] == "https://t.me/fixture_forum/101"
+
+    paused = change(sources, data, "pause", paused=True).json()
+    assert paused["paused"] and paused["coverage"] == data["coverage"]
+    assert change(sources, data, "coverage").status_code == 409
+    assert change(sources, paused, "coverage").status_code == 409
+    resumed = change(sources, paused, "pause", paused=False).json()
+    assert resumed["generation"] > paused["generation"] and not resumed["paused"]
+
+    called, finish = Event(), Event()
+    adapter.wait = called, finish
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(change, sources, resumed, "coverage")
+        try:
+            assert called.wait(10)
+            edited = change(sources, resumed, "settings", topic_id="42", allowed_author_ids=["22"])
+            assert edited.status_code == 200, edited.text
+        finally:
+            finish.set()
+        assert pending.result(timeout=10).status_code == 409
+    current = client.get(f"/sources/{source['id']}").json()
+    assert current["topic_id"] == "42" and current["allowed_author_ids"] == ["22"]
+    assert current["coverage"] is None and current["last_received_at"] is None
+    assert current["mode"] == "deny"
+    assert change(sources, current, "coverage").status_code == 409
+    assert client.get(f"/sources/{source['id']}/preview").status_code == 404
+    evidence = client.get(f"/evidence/{source['id']}/{preview[0]['revision_id']}")
+    assert evidence.status_code == 200 and evidence.json()["origin"] == preview[0]["origin"]
+    assert register(sources)["id"] != source["id"]
+
+
+def test_reuse_and_revoke_close_preview(capture_context, sources):
+    client, headers, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    assert change(sources, source, "coverage").status_code == 200
+    path = f"/sources/{source['id']}"
+    assert client.get(path + "/preview").json()["items"][0]["body"] == "Synthetic material"
+    grant(capture_context, source["id"], "reference")
+    assert client.get(path + "/preview").json()["items"][0]["body"] is None
+
+    adapter.options = replace(OPTIONS, peer=replace(ORIGIN, id=ORIGIN.id + 1))
+    assert change(sources, source, "coverage").status_code == 409
+    checked = client.get(path).json()
+    assert checked["blocked_reason"] == "address_reassigned" and checked["peer_id"] == source["peer_id"]
+    assert client.get(path + "/preview").status_code == 404
+    assert change(sources, checked, "pause", paused=False).status_code == 409
+    adapter.options = OPTIONS
+    restored = change(sources, checked, "recheck").json()
+    assert restored["blocked_reason"] is None and restored["mode"] == "reference"
+
+    assert client.post(path + "/revoke", headers=headers).status_code == 200
+    assert client.get(path).json()["revoked"] is True
+    assert client.get(path + "/preview").status_code == 404
+    assert change(sources, restored, "settings", topic_id="42", allowed_author_ids=[]).status_code == 404
+    assert client.post("/sources", headers=headers, json=input_for()).status_code == 409
+    with Session(capture_context[2]) as db:
+        assert db.scalars(select(Source).where(Source.kind == "telegram")).one().id == UUID(source["id"])
+
+
+def test_peer_recheck_cannot_clear_a_message_copy_restriction(capture_context, sources):
+    client, _, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    assert change(sources, source, "coverage").status_code == 200
+    adapter.protected = True
+    blocked = change(sources, source, "coverage").json()
+    assert blocked["blocked_reason"] == "message_copy_restricted"
+    assert blocked["coverage"]["through"] == "14"
+    assert change(sources, blocked, "recheck").json()["blocked_reason"] == "message_copy_restricted"
+    assert client.get(f"/sources/{source['id']}/preview").status_code == 404
+
+
+def test_missing_topic_can_be_replaced_without_inheriting_its_grant(capture_context, sources):
+    client, _, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    adapter.options = replace(OPTIONS, topics=(Choice(42, "Agents"),))
+    stopped = change(sources, source, "recheck").json()
+    assert stopped["blocked_reason"] == "topic_unavailable"
+    assert change(sources, stopped, "settings", topic_id="42").status_code == 422
+    repaired = change(sources, stopped, "settings", topic_id="42", allowed_author_ids=[])
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["blocked_reason"] is None and repaired.json()["mode"] == "deny"
+    assert client.get(f"/sources/{source['id']}/preview").status_code == 404
+
+
+def test_revoked_scope_survives_a_restore_from_before_registration(capture_context, sources):
+    client, headers, _ = sources
+    source = register(sources)
+    moved = change(sources, source, "settings", topic_id="42", allowed_author_ids=[])
+    assert moved.status_code == 200, moved.text
+    assert client.post(f"/sources/{source['id']}/revoke", headers=headers).status_code == 200
+    engine = fixture_admin(capture_context)
+    try:
+        with Session(engine) as db, db.begin():
+            binding = db.scalars(select(TelegramBinding)).one()
+            key = binding.workspace_id, binding.source_id
+            db.delete(binding)
+            db.flush()
+            for record in db.scalars(select(Grant).where(Grant.source_id == key[1])):
+                db.delete(record)
+            receipt = db.get(RevocationReceipt, key)
+            saved_source = db.get(Source, key)
+            assert receipt is not None and saved_source is not None
+            db.delete(receipt)
+            db.flush()
+            db.delete(saved_source)
+    finally:
+        engine.dispose()
+    assert client.get("/sources").json() == []
+    assert client.post("/sources", headers=headers, json=input_for(topic_id="42")).status_code == 409
+    assert register(sources)["topic_id"] == "41"
+
+
+def test_restored_binding_cannot_publish_under_a_later_revoked_scope(capture_context, sources):
+    client, headers, _ = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    assert change(sources, source, "coverage").status_code == 200
+    item = client.get(f"/sources/{source['id']}/preview").json()["items"][0]
+    assert change(sources, source, "settings", topic_id="42", allowed_author_ids=[]).status_code == 200
+    replacement = register(sources)
+    assert client.post(f"/sources/{replacement['id']}/revoke", headers=headers).status_code == 200
+    engine = fixture_admin(capture_context)
+    try:
+        with Session(engine) as db, db.begin():
+            moved = db.scalars(select(TelegramBinding).where(TelegramBinding.source_id == UUID(source["id"]))).one()
+            newer = db.get(TelegramBinding, (moved.workspace_id, UUID(replacement["id"])))
+            assert newer is not None
+            old_policy = db.scalars(select(Grant).where(
+                Grant.source_id == UUID(source["id"]), Grant.mode == "analyze",
+            )).one()
+            db.delete(newer)
+            db.flush()
+            moved.topic_id, moved.policy_ref = 41, old_policy.id
+    finally:
+        engine.dispose()
+    source_path = f"/sources/{source['id']}"
+    assert client.get(source_path).json()["revoked"] is True
+    assert client.get(source_path + "/preview").status_code == 404
+    assert client.get(f"/evidence/{source['id']}/{item['revision_id']}").status_code == 404
+    assert client.get("/inbox").json()["items"] == []
+
+
+def test_loss_of_public_access_during_reconciliation_closes_preview(capture_context, sources):
+    client, _, adapter = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    assert change(sources, source, "coverage").status_code == 200
+    path = f"/sources/{source['id']}"
+    assert client.get(path + "/preview").status_code == 200
+    adapter.reconcile_error = "not_public"
+    assert change(sources, source, "coverage").status_code == 503
+    assert client.get(path).json()["blocked_reason"] == "not_public"
+    assert client.get(path + "/preview").status_code == 404

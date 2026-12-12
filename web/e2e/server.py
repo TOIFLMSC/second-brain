@@ -4,6 +4,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import ClassVar
 from uuid import UUID, uuid4
 
 import uvicorn
@@ -21,6 +22,11 @@ from second_brain.capture_models import Grant, Source
 from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.settings import Settings, local_database_url
+from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
+from second_brain.telegram.models import TelegramBinding
+from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
+from second_brain.telegram.reader import ReadBatch
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
 GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
@@ -33,6 +39,70 @@ class FixtureClock(datetime):
     @classmethod
     def now(cls, tz=None):
         return datetime.now(tz) + cls.offset
+
+
+class BrowserSourceDirectory:
+    reassigned = False
+    entries: ClassVar[dict[str, ResolvedSource]] = {
+        "fixture_browser_forum": ResolvedSource(
+            Peer(521, "fixture_browser_forum", PeerKind.SUPERGROUP, public=True, forum=True),
+            "Учебная подборка", (Role.COLLECTION, Role.FEED), owner_id=17,
+            topics=(Choice(41, "Агенты"), Choice(42, "Инструменты")), authors=(Choice(22, "Ирина Соколова"),),
+        ),
+        "fixture_browser_editorial": ResolvedSource(
+            Peer(522, "fixture_browser_editorial", PeerKind.CHANNEL, public=True),
+            "Учебная редакция", (Role.COLLECTION, Role.EDITORIAL, Role.FEED), owner_id=17,
+        ),
+        "fixture_browser_reused": ResolvedSource(
+            Peer(523, "fixture_browser_reused", PeerKind.CHANNEL, public=True),
+            "Учебная открытая лента", (Role.FEED,),
+        ),
+    }
+
+    def resolve(self, username):
+        found = self.entries.get(username)
+        if found is None:
+            raise DirectoryError("not_public")
+        if self.reassigned and username == "fixture_browser_reused":
+            return ResolvedSource(Peer(524, username, PeerKind.CHANNEL, public=True), "Другая лента", (Role.FEED,))
+        return found
+
+    def reconcile(self, rule, peer, generation, after):
+        event = Update(
+            message=MessageKey(peer.id, 21), position=14, occurred_at=rule.since + timedelta(seconds=1),
+            actor_kind=ActorKind.USER, actor_id=17, topic_id=rule.topic_id, text="Вымышленный текст для источника",
+        )
+        if after is None:
+            return ReadBatch(peer, generation, (event,), VerifiedRange(10, 12), start_after=10)
+        return ReadBatch(peer, generation, (event,), VerifiedRange(12, 14))
+
+
+def seed_browser_sources(app, engine, directory):
+    with TestClient(app, base_url="http://localhost") as client:
+        session = client.post("/session", json={"passphrase": PASSPHRASE})
+        session.raise_for_status()
+        headers = {"X-CSRF-Token": session.json()["csrf_token"]}
+        for username, role, topic in (
+            ("fixture_browser_forum", "collection", "41"),
+            ("fixture_browser_reused", "feed", None),
+        ):
+            entry = directory.resolve(username)
+            reply = client.post("/sources", headers=headers, json={
+                "address": f"@{username}", "expected_peer_id": str(entry.peer.id),
+                "expected_peer_kind": entry.peer.kind, "role": role, "topic_id": topic, "allowed_author_ids": [],
+            })
+            reply.raise_for_status()
+            source_id = UUID(reply.json()["id"])
+            with Session(engine) as db, db.begin():
+                binding = db.scalars(select(TelegramBinding).where(TelegramBinding.source_id == source_id)).one()
+                grant = db.get(Grant, (binding.workspace_id, binding.source_id, binding.policy_ref))
+                assert grant is not None
+                grant.mode = "reference"
+                grant.expires_at += timedelta(days=30)
+            check = client.post(f"/sources/{source_id}/coverage", headers=headers, json={"generation": 1})
+            check.raise_for_status()
+        client.delete("/session", headers=headers).raise_for_status()
+    directory.reassigned = True
 
 
 def main() -> None:
@@ -84,7 +154,9 @@ def main() -> None:
             )
             for module in (captures, decisions, ideas, inbox, projects, revoke):
                 module.datetime = FixtureClock
-            app = create_app(settings)
+            directory = BrowserSourceDirectory()
+            app = create_app(settings, source_directory=directory)
+            seed_browser_sources(app, engine, directory)
 
             @app.post("/testing/advance-week", include_in_schema=False)
             def advance_week(_: MutationIdentity) -> dict[str, str]:

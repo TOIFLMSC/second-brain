@@ -40,6 +40,7 @@ class ReadBatch:
     generation: int
     updates: tuple[Update, ...]
     verified: VerifiedRange | None = None
+    start_after: int | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,8 @@ def read_batch(
         raise CoverageChanged("Source settings changed before capture")
     if is_revoked(snapshot, source_id):
         return ReadResult(None, stopped="revoked")
+    if binding.blocked_reason == "message_copy_restricted":
+        return ReadResult(None, stopped="copy_restricted")
     rule = SourceRule(
         binding.peer_id, binding.username, Role(binding.role), binding.since,
         binding.topic_id, binding.owner_id, frozenset(binding.allowed_authors), binding.paused,
@@ -198,22 +201,24 @@ def read_batch(
         return ReadResult(None, stopped="grant_unavailable")
     mode = AccessMode.ANALYZE if not admit(scope, AccessMode.ANALYZE, grant, now=now).denied else AccessMode.REFERENCE
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
-    if (
-        cursor is None or cursor.generation != binding.generation
-        or cursor.confirmed_through is None or cursor.highest_seen is None
-    ):
+    if cursor is None or cursor.generation != binding.generation:
         raise CoverageChanged("Source requires a confirmed starting position")
-    coverage = Coverage(
-        int(cursor.confirmed_through), cursor.highest_seen,
-        tuple(VerifiedRange(after, through) for after, through in cursor.verified_later or []),
-    )
+    if cursor.confirmed_through is None and cursor.highest_seen is None and batch.start_after is not None:
+        coverage = Coverage(batch.start_after, batch.start_after)
+    elif cursor.confirmed_through is not None and cursor.highest_seen is not None:
+        coverage = Coverage(
+            int(cursor.confirmed_through), cursor.highest_seen,
+            tuple(VerifiedRange(after, through) for after, through in cursor.verified_later or []),
+        )
+    else:
+        raise CoverageChanged("Source requires a confirmed starting position")
     accepted = repeats = 0
     changes = []
     requires_reconciliation = False
     for event in batch.updates:
         coverage = coverage.observe(event.position)
         if event.copy_protected and normalize(replace(event, copy_protected=False), rule, batch.peer, mode):
-            binding.blocked_reason = "copy_restricted"
+            binding.blocked_reason = "message_copy_restricted"
             return ReadResult(None, stopped="copy_restricted")
         normalized = normalize(event, rule, batch.peer, mode)
         if normalized is not None:

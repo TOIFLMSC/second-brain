@@ -9,13 +9,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from second_brain import auth, captures, decisions, ideas, inbox, projects, revoke
+from second_brain import auth, captures, decisions, ideas, inbox, projects, revoke, sources
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
+from second_brain.telegram.directory import SourceDirectory
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, *, source_directory: SourceDirectory | None = None) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
     @asynccontextmanager
@@ -29,6 +30,7 @@ def create_app(settings: Settings) -> FastAPI:
         title="Second Brain", lifespan=lifespan, docs_url=None, redoc_url=None
     )
     app.state.settings = settings
+    app.state.source_directory = source_directory
     app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)
@@ -38,6 +40,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(ideas.router)
     app.include_router(decisions.router)
     app.include_router(inbox.router)
+    app.include_router(sources.router)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:

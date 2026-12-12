@@ -88,7 +88,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "capture_sources": "SELECT",
         "capture_grants": "SELECT",
         "capture_cursors": (
-            "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, verified_later)"
+            "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, verified_later, generation)"
         ),
         "capture_documents": "SELECT, INSERT",
         "capture_revisions": "SELECT, INSERT",
@@ -104,7 +104,9 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "decisions": "SELECT, INSERT",
         "decision_details": "SELECT, INSERT",
         "manual_capture_bindings": "SELECT, INSERT",
-        "telegram_bindings": "SELECT, UPDATE (blocked_reason)",
+        "telegram_bindings": (
+            "SELECT, UPDATE (blocked_reason, paused, generation)"
+        ),
         "telegram_observations": (
             "SELECT, INSERT, UPDATE (original_source_id, original_capture_id, "
             "original_peer_id, original_message_id)"
@@ -115,4 +117,12 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
     connection.exec_driver_sql(
         f"GRANT EXECUTE ON FUNCTION {namespace}.purge_capture_source("
         f"uuid, uuid, uuid, uuid, bigint, timestamptz) TO {principal}"
+    )
+    connection.exec_driver_sql(
+        f"GRANT EXECUTE ON FUNCTION {namespace}.register_telegram_source("
+        f"uuid, uuid, uuid, bigint, text, text, text, boolean, text, bigint, bigint, jsonb, timestamptz) TO {principal}"
+    )
+    connection.exec_driver_sql(
+        f"GRANT EXECUTE ON FUNCTION {namespace}.replace_telegram_scope("
+        f"uuid, uuid, integer, uuid, bigint, jsonb, timestamptz) TO {principal}"
     )

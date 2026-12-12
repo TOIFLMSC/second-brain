@@ -33,7 +33,7 @@ button { cursor: pointer; }
   align-items: center; gap: 20px;
 }
 .brand { color: var(--ink); font-family: Georgia, serif; font-size: 1.45rem; font-weight: bold; text-decoration: none; }
-.tabs { display: flex; gap: 28px; }
+.tabs { display: flex; column-gap: 28px; flex-wrap: wrap; min-width: 0; }
 .tabs a { padding: 18px 0 14px; text-decoration: none; color: var(--muted); border-bottom: 3px solid transparent; }
 .tabs a[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 650; }
 .mode { justify-self: end; color: var(--muted); font-size: .82rem; }
@@ -153,4 +153,23 @@ h3 { font-size: 1rem; }
 @media (max-width: 395px) {
   header.page { flex-wrap: wrap; gap: 10px; }
   header.page h1 { width: 100%; }
+}
+.source-setup, .source-card { overflow-wrap: anywhere; }
+.source-setup fieldset { border: 0; padding: 10px 0; margin: 0; }
+.source-setup legend { font-weight: 650; }
+.source-setup .source-choice { display: flex; align-items: baseline; gap: 8px; margin: 6px 0; }
+.source-setup input[type="radio"], .source-setup input[type="checkbox"] { width: auto; min-height: 0; }
+.source-setup select { display: block; max-width: 100%; }
+.source-facts { margin: 24px 0 0; }
+.source-facts > div { display: grid; grid-template-columns: minmax(150px, .75fr) 1.4fr; gap: 8px 18px;
+  padding: 11px 0; border-bottom: 1px solid var(--rule); }
+.source-facts dt { font-weight: 650; }
+.source-facts dd { margin: 0; }
+.source-operations { margin-top: 16px; }
+.source-operations summary { cursor: pointer; }
+.source-preview { list-style: none; padding: 0; }
+.source-preview li + li { margin-top: 12px; }
+@media (max-width: 760px) {
+  .tabs { gap: 0 14px; }
+  .source-facts > div { grid-template-columns: 1fr; gap: 4px; }
 }
