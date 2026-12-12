@@ -293,3 +293,34 @@ def test_loss_of_public_access_during_reconciliation_closes_preview(capture_cont
     assert change(sources, source, "coverage").status_code == 503
     assert client.get(path).json()["blocked_reason"] == "not_public"
     assert client.get(path + "/preview").status_code == 404
+
+
+def test_source_api_shows_a_gap_until_album_is_verified(capture_context, sources, monkeypatch):
+    client, _, directory = sources
+    source = register(sources)
+    grant(capture_context, source["id"], "analyze")
+    closed = False
+
+    def reconcile(rule, peer, generation, after):
+        parts = tuple(Update(
+            message=MessageKey(peer.id, message), position=position, occurred_at=rule.since + timedelta(seconds=1),
+            actor_kind=ActorKind.USER, actor_id=17, topic_id=rule.topic_id, grouped_id=71,
+            text=f"Synthetic album part {message}",
+        ) for message, position in ((101, 12), (102, 14)))
+        return ReadBatch(
+            peer, generation, parts, VerifiedRange(after or 10, 14), start_after=10 if after is None else None,
+            closed_albums=frozenset({71}) if closed else frozenset(),
+        )
+
+    monkeypatch.setattr(directory, "reconcile", reconcile)
+    path = f"/sources/{source['id']}"
+    open_reply = change(sources, source, "coverage")
+    assert open_reply.status_code == 200 and open_reply.json()["coverage"]["through"] == "11"
+    assert open_reply.json()["coverage"]["gap_through"] == "14"
+    assert client.get(path + "/preview").json()["items"] == []
+    closed = True
+    settled_reply = change(sources, source, "coverage")
+    assert settled_reply.status_code == 200 and settled_reply.json()["coverage"]["through"] == "14"
+    assert settled_reply.json()["coverage"]["gap_through"] is None
+    items = client.get(path + "/preview").json()["items"]
+    assert len(items) == 1 and items[0]["body"] == "Synthetic album part 101\n\nSynthetic album part 102"

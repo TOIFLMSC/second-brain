@@ -88,7 +88,8 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "capture_sources": "SELECT",
         "capture_grants": "SELECT",
         "capture_cursors": (
-            "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, verified_later, generation)"
+            "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, "
+            "verified_later, generation, unsettled_albums)"
         ),
         "capture_documents": "SELECT, INSERT",
         "capture_revisions": "SELECT, INSERT",
@@ -111,6 +112,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "SELECT, INSERT, UPDATE (original_source_id, original_capture_id, "
             "original_peer_id, original_message_id)"
         ),
+        "telegram_album_parts": "SELECT, INSERT, UPDATE (position, occurred_at, mode, body)",
     }.items():
         target = f"{namespace}.{quote(table)}"
         connection.exec_driver_sql(f"GRANT {allowed} ON {target} TO {principal}")

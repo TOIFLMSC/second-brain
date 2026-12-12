@@ -9,6 +9,7 @@ from alembic.config import Config
 from conftest import seeded_capture
 from sqlalchemy import create_engine, text
 from test_capture import send
+from test_reader import FEED, apply, event, register
 
 from second_brain.backup import (
     BackupError,
@@ -25,6 +26,7 @@ from second_brain.backup import (
 from second_brain.db import grant_runtime_privileges
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.settings import local_database_url
+from second_brain.telegram.coverage import VerifiedRange
 
 
 def test_authenticated_backup_hides_manifest_and_payload(tmp_path):
@@ -77,7 +79,8 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-def test_real_encrypted_restore_replays_later_revocations(tmp_path):
+@pytest.mark.parametrize("telegram_album", [False, True])
+def test_real_encrypted_restore_replays_later_revocations(tmp_path, telegram_album):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
         pytest.skip("Set SECOND_BRAIN_PG_BIN_DIR to run the native pg_dump/pg_restore check")
@@ -114,14 +117,24 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path):
         create_key(key_path)
         key = read_key(key_path)
         with seeded_capture(runtime, tmp_path) as context:
-            assert send(context, note="synthetic restore body").status_code == 201
+            if telegram_album:
+                album_source = register(context, FEED)
+                result = apply(context, album_source, FEED, (
+                    event(message=101, position=12, grouped_id=71, text="synthetic restore body"),
+                    event(message=102, position=13, grouped_id=71, text=None),
+                ), VerifiedRange(10, 13), closed_albums={71})
+                assert result.accepted == 1
+                source_id = album_source[1]
+            else:
+                assert send(context, note="synthetic restore body").status_code == 201
+                source_id = context[3]["source_id"]
             journal = context[0].app.state.settings.revocations
             manifest = write_backup(source, artifact, key, journal, bin_dir=bin_dir)
             assert manifest.epoch == 0 and b"synthetic restore body" not in artifact.read_bytes()
             old_path = tmp_path / "old-journal.sqlite3"
             copyfile(journal.path, old_path)
             response = context[0].post(
-                f"/sources/{context[3]['source_id']}/revoke",
+                f"/sources/{source_id}/revoke",
                 headers=context[1],
             )
             response.raise_for_status()
@@ -147,7 +160,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path):
                 == 1
             )
             with target_engine.connect() as conn:
-                for table in ("capture_revisions", "capture_jobs", "captures", "owner_sessions"):
+                for table in ("capture_revisions", "capture_jobs", "captures", "telegram_album_parts", "owner_sessions"):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1
                 assert conn.scalar(text("SELECT epoch FROM public.revocation_receipts")) == 1

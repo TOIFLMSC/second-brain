@@ -9,12 +9,12 @@ from sqlalchemy.orm import Session
 from test_capture import send
 from test_inbox import fixture_admin
 
-from second_brain.capture_models import Capture, Cursor, Grant, Job, Revision, Source
+from second_brain.capture_models import Capture, Cursor, Document, Grant, Job, Revision, Source
 from second_brain.db import Owner
 from second_brain.policy import AccessMode
 from second_brain.telegram.album import Album
 from second_brain.telegram.coverage import VerifiedRange
-from second_brain.telegram.models import TelegramBinding, TelegramObservation
+from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, TelegramObservation
 from second_brain.telegram.normalize import (
     ActorKind,
     EventKind,
@@ -79,11 +79,11 @@ def register(context, peer, role=Role.FEED, *, topic_id=None, mode=AccessMode.AN
     return workspace_id, source_id, grant_id
 
 
-def apply(context, registered, peer, updates=(), verified=None):
+def apply(context, registered, peer, updates=(), verified=None, *, closed_albums=frozenset()):
     with Session(context[2]) as db, db.begin():
         return read_batch(
             db, registered[0], registered[1], context[0].app.state.settings.revocations,
-            ReadBatch(peer, 1, tuple(updates), verified),
+            ReadBatch(peer, 1, tuple(updates), verified, closed_albums=closed_albums),
         )
 
 
@@ -275,11 +275,147 @@ def test_forwarded_album_does_not_advance_before_assembly(capture_context):
     result = apply(capture_context, collection, COLLECTION, (
         event(COLLECTION, forwarded=True, grouped_id=71, original=MessageKey(FEED.id, 101)),
     ), VerifiedRange(10, 15))
-    assert result.stopped == "requires_reconciliation"
+    assert result.coverage and result.coverage.through == 11
     with Session(capture_context[2]) as db:
         assert db.scalars(select(Capture)).all() == []
         cursor = db.get(Cursor, collection[:2])
-        assert cursor and cursor.confirmed_through == "10"
+        assert cursor and cursor.confirmed_through == "11"
+
+
+def test_closed_album_repeats_and_a_new_member_without_text(capture_context):
+    source = register(capture_context, FEED)
+    first = event(message=101, position=13, grouped_id=71, text="First synthetic part")
+    second = event(message=102, position=15, grouped_id=71, text="Second synthetic part")
+    result = apply(capture_context, source, FEED, (second, first, second), VerifiedRange(12, 15), closed_albums={71})
+    assert result.accepted == 1 and result.coverage and result.coverage.gap == (10, 12)
+    result = apply(capture_context, source, FEED, (first, second), VerifiedRange(10, 15), closed_albums={71})
+    assert result.repeats == 1 and result.coverage and result.coverage.through == 15
+    member = event(message=103, position=14, grouped_id=71, text=None)
+    assert apply(capture_context, source, FEED, (member,), VerifiedRange(13, 15), closed_albums={71}).accepted == 1
+    advance = replace(second, position=18)
+    older = replace(second, position=17, text="Stale caption")
+    assert apply(capture_context, source, FEED, (advance,), VerifiedRange(15, 18), closed_albums={71}).repeats == 1
+    assert apply(capture_context, source, FEED, (older,), VerifiedRange(16, 18), closed_albums={71}).repeats == 1
+    with Session(capture_context[2]) as db:
+        document = db.scalars(select(Document)).one()
+        assert document.external_key == "telegram:album:71"
+        revisions = db.scalars(select(Revision).order_by(Revision.source_order)).all()
+        assert [revision.source_order for revision in revisions] == [1, 2]
+        assert revisions[0].digest != revisions[1].digest
+        assert [revision.body for revision in revisions] == ["First synthetic part\n\nSecond synthetic part"] * 2
+        assert len(db.scalars(select(Capture)).all()) == len(db.scalars(select(Job)).all()) == 2
+        parts = db.scalars(select(TelegramAlbumPart).order_by(TelegramAlbumPart.message_id)).all()
+        assert [(part.message_id, part.position) for part in parts] == [(101, 13), (102, 18), (103, 14)]
+
+
+def test_unsettled_album_survives_restart_and_allows_ordinary_posts(capture_context):
+    source = register(capture_context, FEED)
+    first = event(message=101, position=13, grouped_id=71)
+    second = event(message=102, position=18, grouped_id=71)
+    ordinary = event(message=103, position=15)
+    result = apply(capture_context, source, FEED, (first, ordinary), VerifiedRange(10, 15))
+    assert result.accepted == 1 and result.coverage and result.coverage.through == 12
+    assert result.coverage.highest_seen == 15
+    missed = apply(capture_context, source, FEED, (), VerifiedRange(12, 16), closed_albums={71})
+    assert missed.coverage and missed.coverage.through == 12
+    partial = apply(capture_context, source, FEED, (second,), VerifiedRange(12, 18), closed_albums={71})
+    assert partial.coverage and partial.coverage.through == 12
+    with Session(capture_context[2]) as db:
+        assert db.scalars(select(TelegramAlbumPart)).all() == []
+        assert db.scalars(select(Document.external_key)).all() == ["telegram:103"]
+        cursor = db.get(Cursor, source[:2])
+        assert cursor and cursor.unsettled_albums == {"71": {
+            "101": {"first": 13, "latest": 13, "intent": "publication"},
+            "102": {"first": 18, "latest": 18, "intent": "publication"},
+        }}
+    closed = apply(capture_context, source, FEED, (second, first), VerifiedRange(12, 18), closed_albums={71})
+    assert closed.accepted == 1 and closed.coverage and closed.coverage.through == 18
+    with Session(capture_context[2]) as db:
+        cursor = db.get(Cursor, source[:2])
+        assert cursor and cursor.unsettled_albums is None
+
+
+def test_album_conflict_rolls_back_other_albums_jobs_and_cursor(capture_context):
+    source = register(capture_context, FEED)
+    safe = event(message=108, position=13, grouped_id=70)
+    conflict = event(message=109, position=14, grouped_id=71)
+    with pytest.raises(CoverageChanged, match="Album edition conflicts"):
+        apply(capture_context, source, FEED, (safe, conflict, replace(conflict, text="Different synthetic caption")),
+              VerifiedRange(10, 15), closed_albums={70, 71})
+    with Session(capture_context[2]) as db:
+        for model in (Document, Capture, Revision, Job, TelegramAlbumPart):
+            assert db.scalars(select(model)).all() == []
+        cursor = db.get(Cursor, source[:2])
+        assert cursor and cursor.confirmed_through == "10" and cursor.unsettled_albums is None
+
+
+@pytest.mark.parametrize("forward_first", [False, True])
+def test_pending_album_cannot_change_publication_intent(capture_context, forward_first):
+    collection = register(capture_context, COLLECTION, Role.COLLECTION)
+    native = event(COLLECTION, message=201, position=12, grouped_id=71, text="Example pending caption")
+    forwarded = replace(native, forwarded=True, original=MessageKey(FEED.id, 101))
+    initial, changed = (forwarded, native) if forward_first else (native, forwarded)
+    pending = apply(capture_context, collection, COLLECTION, (initial,), VerifiedRange(10, 15))
+    assert pending.coverage and pending.coverage.through == 11
+    with pytest.raises(CoverageChanged, match="pending message changed album membership"):
+        apply(capture_context, collection, COLLECTION, (changed,), VerifiedRange(10, 15), closed_albums={71})
+    with Session(capture_context[2]) as db:
+        assert db.scalars(select(Revision)).all() == []
+        assert db.scalars(select(Job)).all() == []
+        cursor = db.get(Cursor, collection[:2])
+        assert cursor and cursor.confirmed_through == "11"
+
+
+def test_zero_position_does_not_create_an_unclosable_album(capture_context):
+    source = register(capture_context, FEED)
+    with pytest.raises(CoverageChanged, match="no positive position"):
+        apply(capture_context, source, FEED, (event(position=0, grouped_id=71),), VerifiedRange(10, 15))
+    with Session(capture_context[2]) as db:
+        cursor = db.get(Cursor, source[:2])
+        assert cursor and cursor.confirmed_through == "10" and cursor.unsettled_albums is None
+
+
+@pytest.mark.parametrize("grouped_first", [True, False])
+def test_message_cannot_move_between_an_album_and_an_ordinary_document(capture_context, grouped_first):
+    source = register(capture_context, FEED)
+    ordinary = event(position=13)
+    grouped = replace(ordinary, grouped_id=71)
+    original, changed = (grouped, ordinary) if grouped_first else (ordinary, grouped)
+    assert apply(capture_context, source, FEED, (original,), VerifiedRange(10, 13), closed_albums={71}).accepted == 1
+    with pytest.raises(CoverageChanged, match="captured"):
+        apply(capture_context, source, FEED, (replace(changed, position=14),), VerifiedRange(13, 14), closed_albums={71})
+
+
+@pytest.mark.parametrize("grouped_selection", [False, True])
+def test_reference_album_selection_links_to_original_without_copying_text(capture_context, grouped_selection):
+    source = register(capture_context, FEED, mode=AccessMode.REFERENCE)
+    collection = register(capture_context, COLLECTION, Role.COLLECTION)
+    client, headers, _, _ = capture_context
+    first = event(message=101, position=13, grouped_id=71, text="Omit original reference text")
+    second = event(message=102, position=14, grouped_id=71, text="Omit second reference text")
+    forwarded = event(COLLECTION, message=203, position=15, forwarded=True,
+                      original=MessageKey(FEED.id, 102), text="Omit forwarded reference text",
+                      grouped_id=83 if grouped_selection else None)
+    assert apply(capture_context, source, FEED, (first, second), VerifiedRange(10, 15), closed_albums={71}).accepted == 1
+    assert apply(capture_context, collection, COLLECTION, (forwarded,), VerifiedRange(10, 15), closed_albums={83}).accepted == 1
+    with Session(capture_context[2]) as db:
+        album_capture = db.scalars(select(Capture).where(Capture.source_id == source[1])).one()
+        link = db.scalars(select(TelegramObservation)).one()
+        assert link.original_capture_id == album_capture.id and link.original_message_id == 102
+        assert all(part.body is None for part in db.scalars(select(TelegramAlbumPart)))
+        assert all(revision.body is None for revision in db.scalars(select(Revision)))
+        assert db.scalars(select(Job)).all() == []
+    assert client.post(f"/sources/{source[1]}/revoke", headers=headers).status_code == 200
+    assert apply(capture_context, collection, COLLECTION, (forwarded,), VerifiedRange(10, 15), closed_albums={83}).repeats == 1
+    if grouped_selection:
+        with pytest.raises(CoverageChanged, match="captured message changed album membership"):
+            apply(capture_context, collection, COLLECTION, (
+                replace(forwarded, position=16, grouped_id=None, forwarded=False, original=None),
+            ), VerifiedRange(15, 16))
+    with Session(capture_context[2]) as db:
+        assert db.scalars(select(TelegramAlbumPart.source_id)).all() == ([collection[1]] if grouped_selection else [])
+        assert db.scalars(select(TelegramObservation)).all() == []
+        assert db.scalars(select(Capture.source_id)).all() == [collection[1]]
 
 
 def test_copy_restriction_stops_access_and_does_not_hide_unrelated_inbox_rows(capture_context):

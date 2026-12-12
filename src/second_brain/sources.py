@@ -534,7 +534,7 @@ def reconcile_source(
     if outcome.stopped in ("revoked", "source_unavailable", "grant_unavailable", "paused"):
         raise HTTPException(409, "Source is not available for reconciliation")
     if outcome.stopped == "requires_reconciliation":
-        raise HTTPException(409, "An album or deletion still needs reconciliation")
+        raise HTTPException(409, "A deletion still needs reconciliation")
     return result
 
 

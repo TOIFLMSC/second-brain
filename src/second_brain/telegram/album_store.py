@@ -1,0 +1,125 @@
+"""Persist closed album snapshots through the existing capture pipeline."""
+
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import HttpUrl, SecretStr
+from sqlalchemy import func, literal, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from second_brain.capture_models import Capture, Document, Revision
+from second_brain.captures import Envelope, capture, digest
+from second_brain.policy import AccessMode, CaptureScope
+from second_brain.revocation_journal import JournalConfig
+from second_brain.telegram.album import Album
+from second_brain.telegram.models import TelegramAlbumPart
+from second_brain.telegram.normalize import Intent, MessageKey, Observation, Peer
+
+PartKey = tuple[int, AccessMode, str | None]
+
+
+def signature(parts: Sequence[Observation]) -> tuple[PartKey, ...]:
+    return tuple((part.place.message_id, part.mode, part.text) for part in parts)
+
+
+def stored_parts(
+    db: Session, scope: CaptureScope, peer: Peer, grouped_id: int, mode: AccessMode,
+) -> tuple[Observation, ...]:
+    part = TelegramAlbumPart
+    body = part.body if mode is AccessMode.ANALYZE else literal(None)
+    rows = db.execute(select(
+        part.message_id, part.position, part.occurred_at, part.topic_id, body.label("body"),
+    ).where(
+        part.workspace_id == scope.workspace_id, part.source_id == scope.source_id,
+        part.policy_ref == scope.policy_ref, part.grouped_id == grouped_id,
+        part.intent == Intent.PUBLICATION,
+    ).order_by(part.message_id))
+    return tuple(Observation(
+        place=MessageKey(peer.id, row.message_id), intent=Intent.PUBLICATION, position=row.position,
+        occurred_at=row.occurred_at, address=f"https://t.me/{peer.username.lower()}/{row.message_id}",
+        mode=AccessMode.ANALYZE if row.body is not None else AccessMode.REFERENCE, topic_id=row.topic_id,
+        original=MessageKey(peer.id, row.message_id), grouped_id=grouped_id, text=row.body,
+    ) for row in rows)
+
+
+def write_parts(
+    db: Session, scope: CaptureScope, grouped_id: int, document_id: UUID, parts: Sequence[Observation],
+) -> None:
+    if not parts:
+        return
+    stmt = insert(TelegramAlbumPart).values([
+        {
+            "workspace_id": scope.workspace_id, "source_id": scope.source_id, "policy_ref": scope.policy_ref,
+            "message_id": part.place.message_id, "grouped_id": grouped_id, "topic_id": part.topic_id,
+            "document_id": document_id, "position": part.position, "occurred_at": part.occurred_at,
+            "intent": part.intent.value,
+            "mode": part.mode.value, "body": part.text,
+        }
+        for part in parts
+    ])
+    db.execute(stmt.on_conflict_do_update(
+        index_elements=["workspace_id", "source_id", "policy_ref", "message_id"],
+        set_={column: getattr(stmt.excluded, column) for column in ("position", "occurred_at", "mode", "body")},
+        where=stmt.excluded.position > TelegramAlbumPart.position,
+    ))
+
+
+def remember_grouped_action(
+    db: Session, scope: CaptureScope, grouped_id: int, document_id: UUID, item: Observation,
+) -> None:
+    # This membership survives removal of a link to a revoked original. The action's text
+    # belongs to its own capture and does not become an album caption.
+    write_parts(db, scope, grouped_id, document_id, (replace(item, mode=AccessMode.REFERENCE, text=None),))
+
+
+def capture_album(
+    db: Session, config: JournalConfig | None, scope: CaptureScope, peer: Peer,
+    grouped_id: int, observations: list[Observation], mode: AccessMode, *, owner_selected: bool,
+) -> bool:
+    """Return true for a new album edition. Apply part updates under the caller's source lock."""
+    previous = stored_parts(db, scope, peer, grouped_id, mode)
+    album = Album(peer.id, grouped_id, parts=previous)
+    for part in sorted(observations, key=lambda member: member.position):
+        album = album.apply(part)
+
+    external_key = f"telegram:album:{grouped_id}"
+    where_document = (
+        Document.workspace_id == scope.workspace_id, Document.source_id == scope.source_id,
+        Document.external_key == external_key,
+    )
+    document = db.scalar(select(Document).where(*where_document))
+    content = signature(album.parts)
+    changed = content != signature(previous)
+    if changed:
+        last_order = db.scalar(select(func.max(Revision.source_order)).where(
+            Revision.workspace_id == scope.workspace_id, Revision.source_id == scope.source_id,
+            Revision.document_id == document.id,
+        )) if document is not None else None
+        order = (last_order or 0) + 1
+        note = "\n\n".join(part.text for part in album.parts if part.text is not None)
+        occurred: datetime = min(part.occurred_at for part in album.parts)
+        result, duplicate = capture(
+            db, scope.workspace_id, Envelope(
+                source_id=scope.source_id, policy_ref=scope.policy_ref, external_key=external_key,
+                delivery_key=f"{external_key}:{scope.policy_ref.hex}:{order}", source_order=order,
+                occurred_at=occurred, origin=HttpUrl(album.parts[0].address), owner_selected=owner_selected,
+                operation="analyze" if note else "reference", note=SecretStr(note) if note else None,
+            ), config, source_kind="telegram", content_provenance=digest(content),
+        )
+        if result.capture_id is None or duplicate:
+            raise ValueError("Album capture lost its current authorization or edition")
+        db.flush()
+        receipt = db.get(Capture, (scope.workspace_id, scope.source_id, result.capture_id))
+        if receipt is None:
+            raise ValueError("Album capture is missing")
+        document = db.get(Document, (scope.workspace_id, scope.source_id, receipt.document_id))
+    if document is None:
+        raise ValueError("Album document is missing")
+    known = {part.place.message_id: part for part in previous}
+    write_parts(db, scope, grouped_id, document.id, [
+        part for part in album.parts if known.get(part.place.message_id) != part
+    ])
+    return changed

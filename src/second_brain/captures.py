@@ -119,6 +119,7 @@ def capture(
     *, manual_request_id: UUID | None = None,
     source_kind: Literal["manual", "telegram"] = "manual",
     delivery_provenance: str | None = None,
+    content_provenance: str | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -143,6 +144,8 @@ def capture(
     occurred = envelope.occurred_at.astimezone(UTC)
     title = envelope.title if admission.mode is AccessMode.ANALYZE else None
     content_key = digest(admission.mode.value, origin, body)
+    if content_provenance is not None:
+        content_key = digest(content_key, content_provenance)
     receipt_key = digest(
         envelope.external_key,
         envelope.source_order,

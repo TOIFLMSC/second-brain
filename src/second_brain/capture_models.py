@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import (
@@ -47,6 +48,12 @@ class Grant(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class PendingAlbumMember(TypedDict):
+    first: int
+    latest: int
+    intent: str
+
+
 class Cursor(Base):
     __tablename__ = "capture_cursors"
     __table_args__ = (
@@ -62,6 +69,7 @@ class Cursor(Base):
     has_gap: Mapped[bool]
     highest_seen: Mapped[int | None] = mapped_column(BigInteger)
     verified_later: Mapped[list[list[int]] | None] = mapped_column(JSONB)
+    unsettled_albums: Mapped[dict[str, dict[str, PendingAlbumMember]] | None] = mapped_column(JSONB)
     generation: Mapped[int | None]
 
 

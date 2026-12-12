@@ -23,6 +23,8 @@ class Album:
         previous = known.get(part.place.message_id)
         if previous is not None and part.position < previous.position:
             return self
+        if previous is not None and part.topic_id != previous.topic_id:
+            raise ValueError("An album part changed its topic")
         if previous is not None and part.position == previous.position:
             if part != previous:
                 raise ValueError("Conflicting album part at the same position")

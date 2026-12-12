@@ -5,18 +5,19 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Capture, Cursor, Document
+from second_brain.capture_models import Capture, Cursor, Document, PendingAlbumMember
 from second_brain.captures import Envelope, capture, digest
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish, checked_journal, is_revoked
 from second_brain.source_access import load_grant, lock_source
+from second_brain.telegram.album_store import capture_album, remember_grouped_action
 from second_brain.telegram.coverage import Coverage, VerifiedRange
-from second_brain.telegram.models import TelegramBinding, TelegramObservation
+from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, TelegramObservation
 from second_brain.telegram.normalize import (
     Intent,
     MessageKey,
@@ -41,6 +42,7 @@ class ReadBatch:
     updates: tuple[Update, ...]
     verified: VerifiedRange | None = None
     start_after: int | None = None
+    closed_albums: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,11 @@ def read_original(
         scope, AccessMode.REFERENCE, load_grant(db, scope, source_kind="telegram"), now=datetime.now(UTC)
     ).denied:
         return None, None
+    member_document = select(TelegramAlbumPart.document_id).where(
+        TelegramAlbumPart.workspace_id == workspace_id, TelegramAlbumPart.source_id == source_id,
+        TelegramAlbumPart.policy_ref == scope.policy_ref, TelegramAlbumPart.message_id == original.message_id,
+        TelegramAlbumPart.intent == Intent.PUBLICATION,
+    ).scalar_subquery()
     record = db.scalar(
         select(Capture).join(Document, and_(
             Document.workspace_id == Capture.workspace_id,
@@ -105,7 +112,7 @@ def read_original(
             Capture.workspace_id == workspace_id,
             Capture.source_id == source_id,
             Capture.policy_ref == binding.policy_ref,
-            Document.external_key == f"telegram:{original.message_id}",
+            or_(Document.external_key == f"telegram:{original.message_id}", Document.id == member_document),
         ).order_by(Capture.source_order.desc(), Capture.observed_at.desc(), Capture.id).limit(1)
     )
     if record is None:
@@ -113,6 +120,60 @@ def read_original(
     if not can_publish(db, config, [EvidenceRef(scope, record.revision_id)], AccessMode.REFERENCE):
         return None, None
     return source_id, record
+
+
+def verify_membership(
+    db: Session, scope: CaptureScope, pending: dict[str, dict[str, PendingAlbumMember]],
+    changes: list[Observation],
+) -> None:
+    membership: dict[int, tuple[int | None, Intent]] = {}
+    for item in changes:
+        message = item.place.message_id
+        membership_key = item.grouped_id, item.intent
+        previous_group, previous_intent = membership.setdefault(message, membership_key)
+        if previous_group != item.grouped_id or item.grouped_id is not None and previous_intent is not item.intent:
+            raise CoverageChanged("A message changed album membership")
+        if item.grouped_id is not None and item.position == 0:
+            raise CoverageChanged("An album update has no positive position")
+    if not membership:
+        return
+    for group, positions in pending.items():
+        for key, mark in positions.items():
+            known = membership.get(int(key))
+            if known is not None and known != (int(group), mark["intent"]):
+                raise CoverageChanged("A pending message changed album membership")
+    known_members = set()
+    for message, group, intent in db.execute(select(
+        TelegramAlbumPart.message_id, TelegramAlbumPart.grouped_id, TelegramAlbumPart.intent,
+    ).where(TelegramAlbumPart.workspace_id == scope.workspace_id, TelegramAlbumPart.source_id == scope.source_id,
+            TelegramAlbumPart.message_id.in_(membership))):
+        if membership[message] != (group, intent):
+            raise CoverageChanged("A captured message changed album membership")
+        known_members.add(message)
+    new_members = {f"telegram:{message}" for message, (group, _) in membership.items()
+                   if group is not None and message not in known_members}
+    if new_members and db.scalar(select(Document.id).where(
+        Document.workspace_id == scope.workspace_id, Document.source_id == scope.source_id,
+        Document.external_key.in_(new_members),
+    ).limit(1)) is not None:
+        raise CoverageChanged("A captured publication joined an album")
+
+
+def verified_group(
+    grouped_id: int, observations: list[Observation], marker: dict[str, PendingAlbumMember], batch: ReadBatch,
+) -> bool:
+    span = batch.verified
+    if span is None or grouped_id not in batch.closed_albums:
+        return False
+    positions: dict[str, int] = {}
+    for item in observations:
+        message = str(item.place.message_id)
+        positions[message] = max(positions.get(message, 0), item.position)
+    return all(
+        span.after < member["first"] <= member["latest"] <= span.through
+        and positions.get(message, -1) >= member["latest"]
+        for message, member in marker.items()
+    )
 
 
 def remember_observation(
@@ -203,6 +264,7 @@ def read_batch(
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
     if cursor is None or cursor.generation != binding.generation:
         raise CoverageChanged("Source requires a confirmed starting position")
+    unsettled: dict[str, dict[str, PendingAlbumMember]] = {}
     if cursor.confirmed_through is None and cursor.highest_seen is None and batch.start_after is not None:
         coverage = Coverage(batch.start_after, batch.start_after)
     elif cursor.confirmed_through is not None and cursor.highest_seen is not None:
@@ -210,11 +272,11 @@ def read_batch(
             int(cursor.confirmed_through), cursor.highest_seen,
             tuple(VerifiedRange(after, through) for after, through in cursor.verified_later or []),
         )
+        unsettled = {group: positions.copy() for group, positions in (cursor.unsettled_albums or {}).items()}
     else:
         raise CoverageChanged("Source requires a confirmed starting position")
     accepted = repeats = 0
-    changes = []
-    requires_reconciliation = False
+    normalized_updates: list[Observation] = []
     for event in batch.updates:
         coverage = coverage.observe(event.position)
         if event.copy_protected and normalize(replace(event, copy_protected=False), rule, batch.peer, mode):
@@ -222,13 +284,43 @@ def read_batch(
             return ReadResult(None, stopped="copy_restricted")
         normalized = normalize(event, rule, batch.peer, mode)
         if normalized is not None:
-            if normalized.intent is Intent.DELETE or normalized.grouped_id is not None:
-                requires_reconciliation = True
-            else:
-                changes.append(normalized)
-    if requires_reconciliation:
+            normalized_updates.append(normalized)
+    if any(item.intent is Intent.DELETE for item in normalized_updates):
         # The adapter must keep these in its reconciliation window until they are applied.
         return ReadResult(None, stopped="requires_reconciliation")
+    verify_membership(db, scope, unsettled, normalized_updates)
+    changes = []
+    groups: dict[int, list[Observation]] = {}
+    for item in normalized_updates:
+        if item.grouped_id is None:
+            changes.append(item)
+            continue
+        groups.setdefault(item.grouped_id, []).append(item)
+        marker = unsettled.setdefault(str(item.grouped_id), {})
+        message = str(item.place.message_id)
+        previous = marker.get(message)
+        marker[message] = {
+            "first": min(previous["first"], item.position) if previous else item.position,
+            "latest": max(previous["latest"], item.position) if previous else item.position,
+            "intent": item.intent.value,
+        }
+    for grouped_id, observations in groups.items():
+        marker = unsettled[str(grouped_id)]
+        if not verified_group(grouped_id, observations, marker, batch):
+            continue
+        publications = [item for item in observations if item.intent is Intent.PUBLICATION]
+        if publications:
+            try:
+                changed = capture_album(
+                    db, config, scope, batch.peer, grouped_id, publications, mode,
+                    owner_selected=rule.role is Role.COLLECTION,
+                )
+            except ValueError as exc:
+                raise CoverageChanged("Album edition conflicts with its recorded parts") from exc
+            accepted += int(changed)
+            repeats += int(not changed)
+        changes.extend(item for item in observations if item.intent is not Intent.PUBLICATION)
+        del unsettled[str(grouped_id)]
     for item in changes:
         provenance = digest(
             item.intent.value, item.topic_id,
@@ -236,6 +328,8 @@ def read_batch(
             item.original.message_id if item.original else None,
             item.reply_to.message_id if item.reply_to else None,
         )
+        if item.grouped_id is not None:
+            provenance = digest(provenance, item.grouped_id)
         result, duplicate = capture(
             db, workspace_id,
             Envelope(
@@ -258,15 +352,24 @@ def read_batch(
                 db, item, scope, result.capture_id, original_source_id, original,
                 duplicate=duplicate, provenance=provenance,
             )
+            if item.grouped_id is not None:
+                receipt = db.get(Capture, (workspace_id, source_id, result.capture_id))
+                if receipt is None:
+                    raise CoverageChanged("Grouped action capture is missing")
+                remember_grouped_action(db, scope, item.grouped_id, receipt.document_id, item)
         if duplicate:
             repeats += 1
         else:
             accepted += 1
     if batch.verified is not None:
         coverage = coverage.reconcile(batch.verified)
+    if unsettled:
+        coverage = coverage.before(min(member["first"] for marker in unsettled.values() for member in marker.values()))
+    if batch.verified is not None:
         cursor.checked_at = now
     cursor.confirmed_through = str(coverage.through)
     cursor.highest_seen = coverage.highest_seen
     cursor.has_gap = coverage.gap is not None
     cursor.verified_later = [[span.after, span.through] for span in coverage.verified_later]
+    cursor.unsettled_albums = unsettled or None
     return ReadResult(coverage, accepted, repeats)

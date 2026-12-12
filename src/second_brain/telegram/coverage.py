@@ -44,6 +44,15 @@ class Coverage:
             raise ValueError("Invalid observed position")
         return replace(self, highest_seen=max(self.highest_seen, position))
 
+    def before(self, position: int) -> "Coverage":
+        """Keep the proof before an unsettled update, including any earlier islands."""
+        ceiling = max(0, position - 1)
+        earlier = tuple(
+            VerifiedRange(span.after, min(span.through, ceiling))
+            for span in self.verified_later if span.after < ceiling
+        )
+        return Coverage(min(self.through, ceiling), self.highest_seen, earlier)
+
     def reconcile(self, span: VerifiedRange) -> "Coverage":
         frontier = self.through
         pending: list[VerifiedRange] = []
