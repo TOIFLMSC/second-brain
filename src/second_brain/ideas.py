@@ -45,6 +45,7 @@ class IdeaView(BaseModel):
     title: str
     summary: str
     next_step: str
+    missing_evidence: str | None
     published_at: datetime
     evidence_occurred_at: datetime
     evidence_observed_at: datetime
@@ -60,6 +61,7 @@ class SyntheticProposal(BaseModel):
     title: Title
     summary: Description
     next_step: Description
+    missing_evidence: Description | None = None
 
 
 def settings_for(request: Request) -> Settings:
@@ -137,6 +139,7 @@ def idea_view(
         title=content.title,
         summary=content.summary,
         next_step=content.next_step,
+        missing_evidence=content.missing_evidence,
         published_at=proposal.published_at.astimezone(UTC),
         evidence_occurred_at=evidence.occurred_at.astimezone(UTC),
         evidence_observed_at=evidence.observed_at.astimezone(UTC),
@@ -254,6 +257,7 @@ def publish_synthetic_proposal(
         title=body.title,
         summary=body.summary,
         next_step=body.next_step,
+        missing_evidence=body.missing_evidence,
     )
     db.add(content)
     view = idea_view(db, idea, proposal, version, content)

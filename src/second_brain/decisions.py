@@ -156,6 +156,8 @@ def decline_proposal(
         return verify_repeat(db, existing, idea, body, content)
     if latest.version != proposal.version:
         raise HTTPException(409, {"code": "stale_proposal", "current_version": latest.version})
+    if content.missing_evidence is not None:
+        raise HTTPException(409, {"code": "insufficient_evidence"})
     require_active_project(lock_project(db, workspace_id, idea.project_id))
     content = readable_content(db, config, idea, proposal.version)
     if content is None:

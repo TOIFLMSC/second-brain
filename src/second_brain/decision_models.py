@@ -83,6 +83,7 @@ class ProposalContent(Base):
     title: Mapped[str] = mapped_column(String(160))
     summary: Mapped[str] = mapped_column(String(2000))
     next_step: Mapped[str] = mapped_column(String(2000))
+    missing_evidence: Mapped[str | None] = mapped_column(String(2000))
 
 
 class Decision(Base):

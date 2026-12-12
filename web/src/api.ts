@@ -1,11 +1,12 @@
 export type Status = "pending" | "processing" | "prepared" | "failed" | "reference_only"
-  | "unchanged" | "needs_decision" | "decided" | "archived";
+  | "unchanged" | "needs_decision" | "decided" | "archived" | "insufficient";
 
 export const statusLabel: Record<Status, string> = {
   pending: "Ожидает обработки", processing: "Идёт подготовка", prepared: "Материал подготовлен",
   failed: "Обработка не завершилась", reference_only: "Только ссылка",
   unchanged: "Материал уже известен", needs_decision: "Нужно решение",
   decided: "Решение сохранено", archived: "Проект в архиве",
+  insufficient: "Недостаточно данных",
 };
 
 export interface InboxItem {
@@ -39,6 +40,7 @@ export interface Idea {
   title: string;
   summary: string;
   next_step: string;
+  missing_evidence: string | null;
   project_id: string;
   project_name: string;
   project_question: string;

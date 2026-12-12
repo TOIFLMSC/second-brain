@@ -124,6 +124,29 @@ test("records an owner refusal and blocks a second action from the old edition",
   });
   expect(secondProject.status()).toBe(201);
   const { id: queue } = await secondProject.json();
+  const missing = await page.request.post("/inbox/captures", {
+    headers, data: {
+      request_id: crypto.randomUUID(), project_id: queue, title: "Правила повторений",
+      origin: "https://example.test/recurrences", note: "В формате описана общая схема.",
+    },
+  });
+  expect(missing.status()).toBe(201);
+  expect((await page.request.post(`/projects/${queue}/confirm`, { headers })).status()).toBe(201);
+  const incomplete = await page.request.post("/testing/proposals", {
+    headers, data: {
+      project_id: queue, capture_id: (await missing.json()).capture_id,
+      title: "Экспорт признаков повторения", summary: "В источнике описана общая схема.",
+      next_step: "Найти пример экспорта с исключением.",
+      missing_evidence: "Нужен пример с исключением для одной даты.",
+    },
+  });
+  expect(incomplete.status()).toBe(201);
+  const incompletePage = await context.newPage();
+  await incompletePage.goto(`/?view=idea&id=${(await incomplete.json()).idea_id}`);
+  await expect(incompletePage.getByText("Недостаточно данных. Нужен пример с исключением для одной даты.",
+    { exact: true })).toBeVisible();
+  await expect(incompletePage.getByRole("button", { name: "Отклонить предложение" })).toHaveCount(0);
+  await incompletePage.close();
   for (let index = 0; index < 41; index++) {
     const saved = await page.request.post("/inbox/captures", {
       headers, data: {

@@ -265,3 +265,17 @@ def test_unchanged_delivery_keeps_a_failed_return_transition_retryable(decision_
     }
     retry = client.post(f"/inbox/captures/{capture_id}/retry", headers=headers)
     assert retry.status_code == 200 and retry.json()["status"] == "pending"
+
+
+def test_insufficient_evidence_is_visible_without_an_available_decision(decision_context):
+    client, headers, _, _ = decision_context
+    gap = "Нужен пример с исключением для одной даты."
+    proposal = publish(decision_context, new_project(decision_context), missing_evidence=gap)
+    assert proposal["missing_evidence"] == gap
+    [item] = client.get("/inbox").json()["items"]
+    assert item["status"] == "insufficient"
+    attempt = client.post("/decisions", json=refusal(proposal), headers=headers)
+    assert attempt.status_code == 409 and attempt.json()["detail"]["code"] == "insufficient_evidence"
+    assert client.get("/decisions").json() == []
+    assert revoke(decision_context).status_code == 200
+    assert gap not in client.get(f"/ideas/{proposal['idea_id']}").text

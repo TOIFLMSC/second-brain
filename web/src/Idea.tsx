@@ -190,12 +190,15 @@ function ProposalBody({ idea, query }: { idea: Idea; query: URLSearchParams }) {
       <p className="meta">Опубликовано {dateLabel(idea.evidence_occurred_at)}</p>
       <Source idea={idea} />
     </section>
+    {idea.missing_evidence && <Notice>
+      Недостаточно данных. {idea.missing_evidence}
+    </Notice>}
     {!stale && !idea.project_archived && <section className="case-block">
       <h3>Следующий шаг</h3><p>{idea.next_step}</p>
     </section>}
     {idea.project_archived && <Notice>Проект в архиве. Сохранённые решения доступны в журнале.</Notice>}
     <div className="case-actions actions">
-      {!stale && !idea.project_archived && !idea.decision_id && !open && <button className="button primary"
+      {!stale && !idea.project_archived && !idea.decision_id && !idea.missing_evidence && !open && <button className="button primary"
         ref={opener} onClick={() => setOpen(true)}>Отклонить предложение</button>}
       {idea.decision_id && <Link className="link-button primary" href={locationFor("entry", {
         id: idea.decision_id,
@@ -204,7 +207,7 @@ function ProposalBody({ idea, query }: { idea: Idea; query: URLSearchParams }) {
         href={compare(idea.version - 1, idea.version)}>Сравнить редакции</Link>}
       <Link className="link-button secondary" href={locationFor("journal")}>Открыть решения</Link>
     </div>
-    {open && !stale && !idea.project_archived && !idea.decision_id && <section className="case-block">
+    {open && !stale && !idea.project_archived && !idea.decision_id && !idea.missing_evidence && <section className="case-block">
       <h3>Отклонить предложение</h3>
       <form className="form" onSubmit={(event) => void submit(event)} onKeyDown={(event) => {
         if (event.key === "Escape") { event.stopPropagation(); close(); }

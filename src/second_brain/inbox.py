@@ -32,7 +32,7 @@ router = APIRouter(prefix="/inbox")
 Kind = Literal["idea", "capture"]
 Status = Literal[
     "pending", "processing", "prepared", "failed", "reference_only",
-    "unchanged", "needs_decision", "decided", "archived",
+    "unchanged", "needs_decision", "decided", "archived", "insufficient",
 ]
 
 
@@ -315,6 +315,13 @@ def idea_entry(
     if project is None:
         return None
     receipt = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
+    status: Status = "needs_decision"
+    if receipt is not None:
+        status = "decided"
+    elif project.archived_at is not None:
+        status = "archived"
+    elif content.missing_evidence is not None:
+        status = "insufficient"
     evidence = db.execute(select(Revision.occurred_at, Revision.observed_at).where(
         Revision.workspace_id == idea.workspace_id,
         Revision.source_id == idea.source_id,
@@ -326,7 +333,7 @@ def idea_entry(
         project_id=idea.project_id,
         revision_id=content.revision_id,
         proposal_version=proposal.version,
-        status="decided" if receipt else "archived" if project.archived_at else "needs_decision",
+        status=status,
         title=content.title,
         occurred_at=evidence.occurred_at.astimezone(UTC),
         observed_at=evidence.observed_at.astimezone(UTC),
