@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from threading import Lock
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -9,7 +10,18 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from second_brain import auth, captures, decisions, ideas, inbox, projects, revoke, sources
+from second_brain import (
+    auth,
+    captures,
+    decisions,
+    ideas,
+    inbox,
+    ocr_capture,
+    projects,
+    revoke,
+    sources,
+)
+from second_brain.analysis.ocr import OCREngine, TesseractEngine
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.settings import Settings
@@ -19,6 +31,7 @@ from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
 def create_app(
     settings: Settings, *, source_directory: SourceDirectory | RegisteredDirectory | None = None,
+    ocr_engine: OCREngine | None = None,
 ) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
@@ -34,11 +47,17 @@ def create_app(
     )
     app.state.settings = settings
     app.state.source_directory = source_directory
+    app.state.ocr_engine = (
+        TesseractEngine(settings.ocr_executable) if ocr_engine is None and settings.ocr_executable is not None
+        else ocr_engine
+    )
+    app.state.ocr_lock = Lock()
     app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
     app.include_router(auth.router)
     app.include_router(projects.router)
     app.include_router(captures.router)
+    app.include_router(ocr_capture.router)
     app.include_router(revoke.router)
     app.include_router(ideas.router)
     app.include_router(decisions.router)

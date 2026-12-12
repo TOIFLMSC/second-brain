@@ -40,6 +40,7 @@ jobs:
       SECOND_BRAIN_DATABASE_URL: postgresql+psycopg://sb_ci:local-ci-fixture@127.0.0.1:5432/second_brain_test
       SECOND_BRAIN_TEST_DATABASE_URL: postgresql+psycopg://sb_ci:local-ci-fixture@127.0.0.1:5432/second_brain_test
       SECOND_BRAIN_TEST_RUNTIME_PASSWORD: local-ci-runtime
+      SECOND_BRAIN_TEST_TESSERACT: /usr/bin/tesseract
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -49,6 +50,10 @@ jobs:
           "$RUNNER_TEMP/uv-tool/bin/python" -m pip install uv==0.13.11
           echo "$RUNNER_TEMP/uv-tool/bin" >> "$GITHUB_PATH"
       - run: uv sync --frozen --python 3.12
+      - name: Install local OCR engine and bilingual test fonts
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus fonts-dejavu-core
       - run: uv run --frozen alembic upgrade head
       - name: Create restricted test role
         env:

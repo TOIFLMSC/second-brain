@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, text
 from test_analysis import BODY, LinkedFixtureProvider, enqueue, process, seed_projects
 from test_analysis_fetch import fixture_text, public_dns
 from test_capture import send
+from test_ocr import FixtureEngine, screenshot
 from test_reader import FEED, apply, event, register
 
 from second_brain.analysis.fetch import DocumentFetcher
@@ -86,7 +87,7 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked"])
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
@@ -144,6 +145,21 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 with source_engine.connect() as conn:
                     assert conn.scalar(text("SELECT count(*) FROM proposal_documents")) == 1
                 source_id = context[3]["source_id"]
+            elif kind == "ocr":
+                client, headers, _, envelope = context
+                capture_id = enqueue(context)
+                client.app.state.ocr_engine = FixtureEngine()
+                path = f"/captures/{capture_id}/ocr"
+                uploaded = client.post(path, headers={**headers, "Content-Type": "image/png"}, content=screenshot())
+                uploaded.raise_for_status()
+                image_digest = uploaded.json()["image_digest"]
+                edited = client.patch(path + f"/{image_digest}", headers=headers, json={
+                    "expected_version": 1, "lines": {"1": "Restore reminders"},
+                })
+                edited.raise_for_status()
+                with source_engine.connect() as conn:
+                    assert conn.scalar(text("SELECT count(*) FROM capture_ocr_snapshots")) == 2
+                source_id = envelope["source_id"]
             else:
                 assert send(context, note="synthetic restore body").status_code == 201
                 source_id = context[3]["source_id"]
@@ -205,7 +221,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             with target_engine.connect() as conn:
                 for table in (
                     "capture_revisions", "capture_jobs", "captures", "telegram_album_parts",
-                    "owner_sessions", "proposal_fragments", "proposal_documents",
+                    "owner_sessions", "proposal_fragments", "proposal_documents", "capture_ocr_snapshots",
                 ):
                     assert conn.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
                 assert conn.scalar(text("SELECT count(*) FROM public.owners")) == 1

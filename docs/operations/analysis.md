@@ -27,4 +27,17 @@ The worker accepts uncompressed UTF-8 HTML, plain text and Markdown, up to 128 K
 
 The worker saves the extracted text only when a published proposal cites that document. Each citation's offsets identify positions in the note or, when `document_ordinal` is set, in the snapshot returned by `GET /ideas/{idea_id}/documents/{ordinal}?version={version}`. The owner must have access to the proposal. Each snapshot includes its final URL, retrieval time and SHA-256 digest of the stored UTF-8 text. Revoking or deleting the underlying capture also deletes its snapshots. A schema downgrade is blocked while document evidence exists.
 
-Media download, OCR, PDF extraction, detecting subsequent changes to a web page and reconsidering earlier refusals remain separate stages. Tests use synthetic documents and a local provider fixture or HTTP transport double.
+## Local screenshot OCR
+
+Install Tesseract 5 and its English and Russian models, then set `SECOND_BRAIN_OCR_EXECUTABLE` to the absolute path of the executable for the API process. Apply database migrations and rerun `python tools/grant_db_runtime.py`. An unset path leaves OCR uploads disabled. The API reads saved OCR editions under the current capture grant. [Tesseract installation](https://tesseract-ocr.github.io/tessdoc/Installation.html)
+
+| API operation | Use |
+|---|---|
+| `POST /captures/{capture_id}/ocr` | Send raw PNG or JPEG with the corresponding `Content-Type`, an owner session and CSRF header. The capture must be a current analysis-enabled edition. |
+| `GET /captures/{capture_id}/ocr` | Read the latest text edition of each screenshot on that capture. |
+| `GET /captures/{capture_id}/ocr/{image_digest}?version=1` | Read one exact historical edition. Omit the query to read the latest one. |
+| `PATCH /captures/{capture_id}/ocr/{image_digest}` | Submit an owner correction with `expected_version` and a `lines` object mapping one-based line numbers to verified text. Retrying the same correction immediately returns its edition. |
+
+OCR uses up to 5 MiB and 12 million pixels per image, with up to ten images per capture edition. Output coordinates are measured from the top left of the orientation-corrected image. The API retains the image hash, dimensions and recognized lines. Image bytes stay in process memory during decoding and recognition. The result uses the lowest word confidence on each line to mark review candidates. The confidence is an engine score. An owner correction preserves the line box and creates a new edition with the line marked as verified. Revocation or deletion of the capture purges all these editions. [TSV word coordinates and confidence](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html#tsv-output)
+
+The OCR API makes no provider request. Automatic acquisition of Telegram attachments and analysis of their recognized text are separate stages. PDF extraction, detecting subsequent changes to a web page and reconsidering earlier refusals remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

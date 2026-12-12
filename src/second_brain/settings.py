@@ -46,6 +46,7 @@ class Settings:
     secure_cookies: bool = False
     revocations: JournalConfig | None = None
     synthetic_proposals: bool = False
+    ocr_executable: Path | None = None
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
@@ -58,10 +59,12 @@ class Settings:
         if not database_url:
             raise RuntimeError("SECOND_BRAIN_DATABASE_URL is required")
         setup_key = os.environ.get("SECOND_BRAIN_BOOTSTRAP_TOKEN") or None
+        ocr_executable = os.environ.get("SECOND_BRAIN_OCR_EXECUTABLE") or None
         return cls(
             database_url,
             setup_key,
             os.environ.get("SECOND_BRAIN_SECURE_COOKIES") == "1",
             configured_journal(),
             os.environ.get("SECOND_BRAIN_ENABLE_SYNTHETIC_PROPOSALS") == "1",
+            Path(ocr_executable) if ocr_executable else None,
         )

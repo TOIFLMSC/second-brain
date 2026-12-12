@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
 
 from second_brain.db import Db, Owner, OwnerSession
 from second_brain.settings import Settings
@@ -51,15 +52,20 @@ def hash_passphrase(passphrase: str, salt: bytes) -> str:
     return f"{salt.hex()}:{value.hex()}"
 
 
+def active_owner_session(db: Session, token_digest: str) -> OwnerSession:
+    owner_session = db.get(OwnerSession, token_digest, populate_existing=True)
+    if owner_session is None or owner_session.expires_at <= datetime.now(UTC):
+        raise HTTPException(401, "Owner session required")
+    return owner_session
+
+
 def session_identity(
     db: Db, session_token: Annotated[str | None, Cookie(alias=COOKIE)] = None
 ) -> Identity:
     if not session_token:
         raise HTTPException(401, "Owner session required")
     token_digest = digest(session_token)
-    owner_session = db.get(OwnerSession, token_digest)
-    if owner_session is None or owner_session.expires_at <= datetime.now(UTC):
-        raise HTTPException(401, "Owner session required")
+    owner_session = active_owner_session(db, token_digest)
     return Identity(owner_session.workspace_id, token_digest, csrf_for(session_token))
 
 
