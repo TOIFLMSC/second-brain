@@ -26,6 +26,12 @@ def telegram_scope_id(workspace_id: UUID, peer_kind: str, peer_id: int, topic_id
     return uuid5(workspace_id, f"telegram:{peer_kind}:{peer_id}:{topic_id or 0}")
 
 
+def current_binding(db: Session, scope: CaptureScope) -> bool:
+    """Run after locking the source when starting new evidence processing."""
+    binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
+    return binding is None or binding.policy_ref == scope.policy_ref
+
+
 def load_grant(
     db: Session, scope: CaptureScope, *, source_kind: str | None = None
 ) -> SourceGrant | None:

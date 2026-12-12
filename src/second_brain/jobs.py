@@ -3,13 +3,16 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.capture_models import Job, Revision
+from second_brain.policy import EvidenceRef
 from second_brain.revocation_journal import JournalSnapshot
 
 LEASE_TIME = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
+OCR_ANALYSIS = "ocr_analysis"
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,8 @@ class Lease:
     policy_ref: UUID
     token: UUID
     attempts: int
+    stage: str = "prepare"
+    generation: int = 0
 
 
 def visible_job(snapshot: JournalSnapshot) -> ColumnElement[bool]:
@@ -33,10 +38,29 @@ def visible_job(snapshot: JournalSnapshot) -> ColumnElement[bool]:
     return and_(Job.source_id.not_in(denied_sources), ~denied_documents)
 
 
-def claim(db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None) -> Lease | None:
+def enqueue_ocr_analysis(db: Session, ref: EvidenceRef, *, now: datetime) -> None:
+    scope = ref.scope
+    db.execute(insert(Job).values(
+        workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
+        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=OCR_ANALYSIS,
+        state="ready", attempts=0, generation=1, available_at=now,
+    ).on_conflict_do_update(
+        index_elements=["workspace_id", "source_id", "revision_id", "stage"],
+        set_={
+            "generation": Job.generation + 1, "state": "ready", "attempts": 0, "available_at": now,
+            "lease_key": None, "lease_until": None, "last_error": None,
+        },
+    )).close()
+
+
+def claim(
+    db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None,
+    ocr_sources: frozenset[UUID] = frozenset(),
+) -> Lease | None:
     row_query = (
         select(Job)
         .where(
+            or_(Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources))),
             or_(
                 and_(Job.state == "ready", Job.available_at <= now),
                 and_(Job.state == "running", Job.lease_until <= now),
@@ -70,6 +94,8 @@ def claim(db: Session, *, now: datetime, snapshot: JournalSnapshot | None = None
             row.policy_ref,
             lease_key,
             row.attempts,
+            row.stage,
+            row.generation,
         )
     return None
 
@@ -93,6 +119,8 @@ def settle(
             Job.source_id == lease.source_id,
             Job.revision_id == lease.revision_id,
             Job.policy_ref == lease.policy_ref,
+            Job.stage == lease.stage,
+            Job.generation == lease.generation,
             Job.state == "running",
             Job.lease_key == lease.token,
             Job.lease_until > timepoint,
@@ -114,6 +142,7 @@ def owns_lease(db: Session, lease: Lease) -> bool:
     return db.scalar(select(Job.id).where(
         Job.workspace_id == lease.workspace_id, Job.id == lease.job_id,
         Job.source_id == lease.source_id, Job.revision_id == lease.revision_id, Job.policy_ref == lease.policy_ref,
+        Job.stage == lease.stage, Job.generation == lease.generation,
         Job.state == "running", Job.lease_key == lease.token, Job.lease_until > func.clock_timestamp(),
     )) is not None
 

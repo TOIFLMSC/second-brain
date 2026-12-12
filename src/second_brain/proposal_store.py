@@ -4,12 +4,13 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
-from second_brain.capture_models import Revision
+from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.capture_models import Job, Revision
 from second_brain.db import Project
-from second_brain.decision_models import Idea, Proposal, ProposalContent
+from second_brain.decision_models import Idea, Proposal, ProposalContent, ProposalFragment
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class ProposalText:
     analysis_provider: str | None = None
     analysis_model: str | None = None
     analysis_schema: str | None = None
+    ocr_generation: int = 0
 
 
 def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:
@@ -41,6 +43,34 @@ def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_
     )) is not None
 
 
+def eligible_revision(db: Session, revision: Revision) -> bool:
+    if not current_evidence(db, revision.workspace_id, revision.source_id, revision.id):
+        return False
+    # An out-of-order duplicate can have another prepare job even with identical text.
+    return db.scalar(select(Job.id).join(Revision, and_(
+        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
+        Revision.id == Job.revision_id, Revision.policy_ref == Job.policy_ref,
+    )).where(
+        Job.workspace_id == revision.workspace_id, Job.source_id == revision.source_id,
+        Job.stage == "prepare", Revision.document_id == revision.document_id,
+        Revision.source_order > revision.source_order,
+    ).limit(1)) is None
+
+
+def ocr_superseded(content: type[ProposalContent]) -> ColumnElement[bool]:
+    return select(ProposalFragment.ordinal).join(OCRSnapshot, and_(
+        OCRSnapshot.workspace_id == ProposalFragment.workspace_id,
+        OCRSnapshot.source_id == ProposalFragment.ocr_source_id,
+        OCRSnapshot.revision_id == ProposalFragment.ocr_revision_id,
+        OCRSnapshot.image_digest == ProposalFragment.ocr_image_digest,
+        OCRSnapshot.version > ProposalFragment.ocr_version,
+    )).where(
+        ProposalFragment.workspace_id == content.workspace_id,
+        ProposalFragment.idea_id == content.idea_id,
+        ProposalFragment.version == content.version,
+    ).correlate(content).exists()
+
+
 def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent) -> bool:
     if content.analysis_provider is None:
         return True
@@ -48,6 +78,12 @@ def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent)
     return (
         project is not None and project.confirmed_revision == idea.project_revision
         and current_evidence(db, idea.workspace_id, content.source_id, content.revision_id)
+        and db.scalar(select(ProposalContent.version).where(
+            ProposalContent.workspace_id == content.workspace_id,
+            ProposalContent.idea_id == content.idea_id,
+            ProposalContent.version == content.version,
+            ~ocr_superseded(ProposalContent),
+        )) is not None
     )
 
 

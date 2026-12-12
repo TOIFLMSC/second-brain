@@ -10,6 +10,7 @@ The worker's ordinary local preparation remains available with no provider confi
 | `OPENAI_API_KEY` | API key supplied through the worker's local environment |
 | `SECOND_BRAIN_OPENAI_MODEL` | Model available to that API project with Structured Outputs |
 | `SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES` | Comma-separated Second Brain source UUIDs approved for hosted processing |
+| `SECOND_BRAIN_HOSTED_OCR_SOURCES` | Optional subset of hosted source UUIDs approved for sending recognized screenshot text |
 | `SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT` | Positive daily token allocation per workspace in UTC |
 | `SECOND_BRAIN_DOCUMENT_HOSTS` | Optional comma-separated exact hostnames of sites approved for anonymous retrieval and hosted analysis |
 
@@ -40,4 +41,8 @@ Install Tesseract 5 and its English and Russian models, then set `SECOND_BRAIN_O
 
 OCR uses up to 5 MiB and 12 million pixels per image, with up to ten images per capture edition. Output coordinates are measured from the top left of the orientation-corrected image. The API retains the image hash, dimensions and recognized lines. Image bytes stay in process memory during decoding and recognition. The result uses the lowest word confidence on each line to mark review candidates. The confidence is an engine score. An owner correction preserves the line box and creates a new edition with the line marked as verified. Revocation or deletion of the capture purges all these editions. [TSV word coordinates and confidence](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html#tsv-output)
 
-The OCR API makes no provider request. Automatic acquisition of Telegram attachments and analysis of their recognized text are separate stages. PDF extraction, detecting subsequent changes to a web page and reconsidering earlier refusals remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+Creating or correcting an OCR edition queues screenshot analysis. The worker claims it only for sources explicitly enabled in both hosted allowlists. It masks links and detected credentials across each screenshot before removing low-confidence lines. The provider receives eligible text with fragment numbers. Image bytes, hashes, coordinates and confidence scores stay local. The existing note and document paths can provide related context. Screenshot analysis publishes a proposal when at least one exact quotation points to an eligible screenshot line.
+
+A citation identifies the capture, image hash, OCR version, line number and Unicode offsets within the line. The idea API returns the original box and confidence for the cited version. A newer OCR edition hides dependent proposals from Inbox and blocks new decisions on them while the worker rechecks the evidence. Historical views and previously saved decision receipts keep their original citations while the capture grant permits access. If a correction arrives during analysis, its new generation replaces the old job lease. Any completed provider call still counts toward the token budget.
+
+Automatic acquisition of Telegram attachments, PDF extraction, detecting subsequent changes to web pages and reconsidering earlier refusals remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

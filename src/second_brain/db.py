@@ -97,7 +97,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "captures": "SELECT, INSERT",
         "capture_jobs": (
             "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
-            "lease_key, last_error)"
+            "lease_key, last_error, generation)"
         ),
         "revocation_receipts": "SELECT",
         "publication_deletion_receipts": "SELECT",

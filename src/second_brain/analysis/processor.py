@@ -12,36 +12,35 @@ from second_brain.analysis.extract import (
     SCHEMA_VERSION,
     AnalysisInput,
     AnalysisInvalid,
+    Fragment,
     GroundedProposal,
     ProjectContext,
     source_fragments,
     verify_output,
 )
+from second_brain.analysis.ocr_evidence import screenshot_fragments
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
-from second_brain.capture_models import Capture, Job, Revision, Source
+from second_brain.capture_models import Capture, Revision, Source
 from second_brain.db import Project, ProjectSnapshot
-from second_brain.decision_models import Idea, Proposal, ProposalDocument, ProposalFragment
-from second_brain.jobs import Lease, complete, owns_lease, settle
+from second_brain.decision_models import (
+    Idea,
+    Proposal,
+    ProposalContent,
+    ProposalDocument,
+    ProposalFragment,
+)
+from second_brain.jobs import OCR_ANALYSIS, Lease, complete, owns_lease, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
-from second_brain.proposal_store import ProposalText, current_evidence, write_proposal
+from second_brain.proposal_store import ProposalText, eligible_revision, write_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
+from second_brain.source_access import current_binding
 
 logger = logging.getLogger(__name__)
 
 
-def eligible_revision(db: Session, revision: Revision) -> bool:
-    if not current_evidence(db, revision.workspace_id, revision.source_id, revision.id):
-        return False
-    # An out-of-order duplicate can have another prepare job even with identical text.
-    return db.scalar(select(Job.id).join(Revision, and_(
-        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
-        Revision.id == Job.revision_id, Revision.policy_ref == Job.policy_ref,
-    )).where(
-        Job.workspace_id == revision.workspace_id, Job.source_id == revision.source_id,
-        Job.stage == "prepare", Revision.document_id == revision.document_id,
-        Revision.source_order > revision.source_order,
-    ).limit(1)) is None
+def can_analyze(db: Session, config: JournalConfig, evidence: EvidenceRef) -> bool:
+    return can_publish(db, config, [evidence], AccessMode.ANALYZE) and current_binding(db, evidence.scope)
 
 
 def confirmed_projects(db: Session, lease: Lease) -> tuple[ProjectContext, ...]:
@@ -67,9 +66,15 @@ def manual_selection(db: Session, lease: Lease) -> bool:
 
 def store_grounded(
     db: Session, revision: Revision, drafts: tuple[GroundedProposal, ...],
-    runtime: AnalysisRuntime, result: ProviderResult, request: AnalysisInput,
+    runtime: AnalysisRuntime, result: ProviderResult, request: AnalysisInput, generation: int,
 ) -> None:
     for candidate in drafts:
+        cited_ocr = {
+            (item.ocr.image_digest, item.ocr.version, item.ocr.line)
+            for item in candidate.fragments if item.ocr is not None
+        }
+        if generation and not cited_ocr:
+            continue
         draft = candidate.proposal
         idea_id = uuid5(NAMESPACE_URL, "/".join((
             "second-brain", "analysis", revision.workspace_id.hex, revision.source_id.hex,
@@ -87,8 +92,25 @@ def store_grounded(
         latest = db.scalar(select(Proposal).where(
             Proposal.workspace_id == idea.workspace_id, Proposal.idea_id == idea.id,
         ).order_by(Proposal.version.desc()).limit(1))
-        if latest is not None and latest.source_order >= revision.source_order:
-            continue
+        if latest is not None:
+            if latest.source_order > revision.source_order:
+                continue
+            if latest.source_order == revision.source_order:
+                previous = db.get(ProposalContent, (idea.workspace_id, idea.id, latest.version))
+                if (
+                    previous is None or previous.revision_id != revision.id
+                    or previous.policy_ref != revision.policy_ref or previous.ocr_generation >= generation
+                ):
+                    continue
+                previous_ocr = {tuple(row) for row in db.execute(select(
+                    ProposalFragment.ocr_image_digest, ProposalFragment.ocr_version, ProposalFragment.ocr_line,
+                ).where(
+                    ProposalFragment.workspace_id == idea.workspace_id,
+                    ProposalFragment.idea_id == idea.id, ProposalFragment.version == latest.version,
+                    ProposalFragment.ocr_image_digest.is_not(None),
+                ))}
+                if previous_ocr == cited_ocr:
+                    continue
         version = latest.version + 1 if latest is not None else 1
         write_proposal(
             db, idea, version, revision_id=revision.id, policy_ref=revision.policy_ref,
@@ -97,6 +119,7 @@ def store_grounded(
                 draft.title, draft.benefit, draft.check, draft.missing_evidence,
                 counterargument=draft.counterargument, uncertainty=draft.uncertainty,
                 analysis_provider=runtime.provider.name, analysis_model=result.model, analysis_schema=SCHEMA_VERSION,
+                ocr_generation=generation,
             ),
         )
         db.flush()
@@ -117,6 +140,11 @@ def store_grounded(
             workspace_id=idea.workspace_id, idea_id=idea.id, version=version, ordinal=index,
             start=evidence.start, end=evidence.end, quote=evidence.quote,
             document_ordinal=evidence.document,
+            ocr_source_id=revision.source_id if evidence.ocr else None,
+            ocr_revision_id=revision.id if evidence.ocr else None,
+            ocr_image_digest=evidence.ocr.image_digest if evidence.ocr else None,
+            ocr_version=evidence.ocr.version if evidence.ocr else None,
+            ocr_line=evidence.ocr.line if evidence.ocr else None,
         ) for index, evidence in enumerate(candidate.fragments, 1))
 
 
@@ -131,7 +159,7 @@ def analyze_lease(
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
-        if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+        if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         revision = db.get(Revision, revision_key)
@@ -139,14 +167,20 @@ def analyze_lease(
             complete(db, lease)
             return
         fragments = source_fragments(revision.body)
-        if not fragments:
+        ocr: tuple[Fragment, ...] = ()
+        if lease.stage == OCR_ANALYSIS and lease.source_id in runtime.ocr_sources:
+            ocr = screenshot_fragments(db, evidence, first_number=len(fragments) + 1)
+            if not ocr:
+                complete(db, lease)
+                return
+        if not fragments and not ocr:
             complete(db, lease)
             return
         projects = confirmed_projects(db, lease)
         if not projects:
             settle(db, lease, state="ready", reason="project_unconfirmed", delay=timedelta(minutes=1), refund_attempt=True)
             return
-        inline = AnalysisInput(revision.origin, fragments, projects)
+        inline = AnalysisInput(revision.origin, fragments, projects, ocr_fragments=ocr)
         body = revision.body
         if fetch_documents and runtime.daily_token_limit is not None:
             fetch_documents = remaining(
@@ -158,7 +192,7 @@ def analyze_lease(
     if fetch_documents and runtime.fetcher is not None:
         def capture_still_readable() -> bool:
             with factory.begin() as db:
-                if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+                if not can_analyze(db, config, evidence):
                     return False
                 current = db.get(Revision, revision_key)
                 return current is not None and eligible_revision(db, current) and owns_lease(db, lease)
@@ -166,7 +200,7 @@ def analyze_lease(
         request = request.with_documents(runtime.fetcher.collect(body, capture_still_readable))
 
     with factory.begin() as db:
-        if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+        if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         revision = db.get(Revision, revision_key)
@@ -198,7 +232,7 @@ def analyze_lease(
                 settle(db, lease, state="ready", reason="analysis_budget", delay=tomorrow-now, refund_attempt=True)
                 return
         same_projects = confirmed_projects(db, lease) == request.projects
-        granted = can_publish(db, config, [evidence], AccessMode.ANALYZE)
+        granted = can_analyze(db, config, evidence)
         lease_current = owns_lease(db, lease)
         if not lease_current or not granted or not same_projects:
             if reservation is not None:
@@ -220,7 +254,7 @@ def analyze_lease(
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
-        if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+        if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         revision = db.get(Revision, revision_key)
@@ -230,7 +264,7 @@ def analyze_lease(
         db.execute(select(Project.id).where(
             Project.workspace_id == lease.workspace_id, Project.id.in_([project.id for project in request.projects]),
         ).order_by(Project.id).with_for_update()).all()
-        if not can_publish(db, config, [evidence], AccessMode.ANALYZE):
+        if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         current = confirmed_projects(db, lease)
@@ -238,4 +272,4 @@ def analyze_lease(
             settle(db, lease, state="ready", reason="project_changed", delay=timedelta(seconds=5), refund_attempt=True)
             return
         if complete(db, lease):
-            store_grounded(db, revision, drafts, runtime, result, request)
+            store_grounded(db, revision, drafts, runtime, result, request, lease.generation)

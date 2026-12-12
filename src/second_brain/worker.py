@@ -43,7 +43,10 @@ def run_once(
                 _, snapshot = checked_journal(db, config, workspace_id)
             except JournalUnavailable:
                 pass  # The leased job is postponed by the existing journal failure path below.
-        lease = claim(db, now=datetime.now(UTC), snapshot=snapshot)
+        lease = claim(
+            db, now=datetime.now(UTC), snapshot=snapshot,
+            ocr_sources=analysis.ocr_sources if analysis is not None else frozenset(),
+        )
     if lease is None:
         return False
     try:

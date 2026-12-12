@@ -28,14 +28,15 @@ from second_brain.analysis.ocr import (
 )
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.auth import Identity, MutationIdentity, OwnerIdentity, active_owner_session
-from second_brain.capture_models import Capture
+from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db
 from second_brain.ideas import settings_for
+from second_brain.jobs import enqueue_ocr_analysis
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
-from second_brain.proposal_store import current_evidence
+from second_brain.proposal_store import eligible_revision
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
-from second_brain.telegram.models import TelegramBinding
+from second_brain.source_access import current_binding
 
 router = APIRouter(prefix="/captures/{capture_id}/ocr", tags=["OCR"])
 MAX_IMAGES = 10
@@ -84,10 +85,10 @@ def allowed_capture(
     if not can_publish(db, config, [ref], AccessMode.ANALYZE):
         raise HTTPException(404, "Capture unavailable for OCR")
     if current:
-        binding = db.get(TelegramBinding, (workspace_id, ref.scope.source_id))
-        if binding is not None and binding.policy_ref != ref.scope.policy_ref:
+        if not current_binding(db, ref.scope):
             raise HTTPException(404, "Capture unavailable for OCR under the current scope")
-        if not current_evidence(db, workspace_id, ref.scope.source_id, ref.revision_id):
+        revision = db.get(Revision, (workspace_id, ref.scope.source_id, ref.revision_id))
+        if revision is None or not eligible_revision(db, revision):
             raise HTTPException(409, "Capture has a newer edition")
     return ref
 
@@ -160,6 +161,7 @@ def extract_and_store(
             created_at=datetime.now(UTC), lines=[line.model_dump() for line in result.lines],
         )
         db.add(snapshot)
+        enqueue_ocr_analysis(db, ref, now=snapshot.created_at)
         return OCRView.model_validate(snapshot)
 
 
@@ -276,5 +278,6 @@ def correct_ocr(
         engine_version=latest.engine_version, created_at=datetime.now(UTC), lines=lines,
     )
     db.add(correction)
+    enqueue_ocr_analysis(db, ref, now=correction.created_at)
     db.commit()
     return OCRView.model_validate(correction)

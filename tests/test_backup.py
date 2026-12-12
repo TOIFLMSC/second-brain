@@ -13,7 +13,7 @@ from sqlalchemy import create_engine, text
 from test_analysis import BODY, LinkedFixtureProvider, enqueue, process, seed_projects
 from test_analysis_fetch import fixture_text, public_dns
 from test_capture import send
-from test_ocr import FixtureEngine, screenshot
+from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
 from test_reader import FEED, apply, event, register
 
 from second_brain.analysis.fetch import DocumentFetcher
@@ -147,18 +147,19 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 source_id = context[3]["source_id"]
             elif kind == "ocr":
                 client, headers, _, envelope = context
-                capture_id = enqueue(context)
-                client.app.state.ocr_engine = FixtureEngine()
-                path = f"/captures/{capture_id}/ocr"
-                uploaded = client.post(path, headers={**headers, "Content-Type": "image/png"}, content=screenshot())
-                uploaded.raise_for_status()
-                image_digest = uploaded.json()["image_digest"]
-                edited = client.patch(path + f"/{image_digest}", headers=headers, json={
-                    "expected_version": 1, "lines": {"1": "Restore reminders"},
+                seed_projects(context)
+                capture_id = enqueue(context, body=CAPTION)
+                client.app.state.ocr_engine = OCRFixture()
+                path, _ = upload_ocr(context, capture_id)
+                assert step(context)
+                assert step(context, ocr_runtime(context, OCRProvider()))
+                edited = client.patch(path, headers=headers, json={
+                    "expected_version": 1, "lines": {"1": BODY.replace("12", "18")},
                 })
                 edited.raise_for_status()
                 with source_engine.connect() as conn:
                     assert conn.scalar(text("SELECT count(*) FROM capture_ocr_snapshots")) == 2
+                    assert conn.scalar(text("SELECT count(*) FROM proposal_fragments WHERE ocr_version = 1")) == 1
                 source_id = envelope["source_id"]
             else:
                 assert send(context, note="synthetic restore body").status_code == 201

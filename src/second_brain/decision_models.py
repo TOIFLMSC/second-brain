@@ -56,6 +56,10 @@ class Proposal(Base):
 class ProposalContent(Base):
     __tablename__ = "proposal_contents"
     __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "idea_id", "version", "source_id", "revision_id",
+            name="uq_proposal_content_revision",
+        ),
         ForeignKeyConstraint(
             ["workspace_id", "idea_id", "version"],
             ["proposals.workspace_id", "proposals.idea_id", "proposals.version"],
@@ -88,6 +92,7 @@ class ProposalContent(Base):
     analysis_provider: Mapped[str | None] = mapped_column(String(32))
     analysis_model: Mapped[str | None] = mapped_column(String(120))
     analysis_schema: Mapped[str | None] = mapped_column(String(40))
+    ocr_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
     counterargument: Mapped[str | None] = mapped_column(String(2000))
     uncertainty: Mapped[str | None] = mapped_column(String(2000))
 
@@ -129,6 +134,25 @@ class ProposalFragment(Base):
              "proposal_documents.version", "proposal_documents.ordinal"],
             name="fk_fragment_document", ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version", "ocr_source_id", "ocr_revision_id"],
+            ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version",
+             "proposal_contents.source_id", "proposal_contents.revision_id"],
+            name="fk_fragment_ocr_capture", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "ocr_source_id", "ocr_revision_id", "ocr_image_digest", "ocr_version"],
+            ["capture_ocr_snapshots.workspace_id", "capture_ocr_snapshots.source_id",
+             "capture_ocr_snapshots.revision_id", "capture_ocr_snapshots.image_digest",
+             "capture_ocr_snapshots.version"],
+            name="fk_fragment_ocr_snapshot", ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "num_nonnulls(ocr_source_id, ocr_revision_id, ocr_image_digest, ocr_version, ocr_line) = 0 OR "
+            "(num_nonnulls(ocr_source_id, ocr_revision_id, ocr_image_digest, ocr_version, ocr_line) = 5 "
+            "AND ocr_version > 0 AND ocr_line > 0 AND document_ordinal IS NULL)",
+            name="proposal_fragment_ocr_range",
+        ),
         CheckConstraint("ordinal > 0 AND start >= 0 AND \"end\" > start", name="proposal_fragment_range"),
     )
 
@@ -137,6 +161,11 @@ class ProposalFragment(Base):
     version: Mapped[int] = mapped_column(primary_key=True)
     ordinal: Mapped[int] = mapped_column(primary_key=True)
     document_ordinal: Mapped[int | None]
+    ocr_source_id: Mapped[UUID | None]
+    ocr_revision_id: Mapped[UUID | None]
+    ocr_image_digest: Mapped[str | None] = mapped_column(String(64))
+    ocr_version: Mapped[int | None]
+    ocr_line: Mapped[int | None]
     start: Mapped[int]
     end: Mapped[int]
     quote: Mapped[str] = mapped_column(String(600))

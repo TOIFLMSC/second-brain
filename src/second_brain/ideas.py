@@ -7,6 +7,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
+from second_brain.analysis.ocr import ImageBox, OCRLine
+from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Revision
 from second_brain.db import Db, Project, ProjectSnapshot
@@ -66,11 +68,22 @@ class IdeaView(BaseModel):
     fragments: list["FragmentView"]
 
 
+class OCRCitationView(BaseModel):
+    capture_id: UUID | None
+    image_digest: str
+    version: int
+    line: int
+    box: ImageBox
+    state: str
+    confidence: float | None
+
+
 class FragmentView(BaseModel):
     start: int
     end: int
     quote: str
     document_ordinal: int | None = None
+    ocr: OCRCitationView | None = None
 
 
 class DocumentView(BaseModel):
@@ -140,6 +153,39 @@ def readable_content(
     return db.get(ProposalContent, key)
 
 
+def proposal_fragments(db: Session, content: ProposalContent) -> list[FragmentView]:
+    rows = db.scalars(select(ProposalFragment).where(
+        ProposalFragment.workspace_id == content.workspace_id,
+        ProposalFragment.idea_id == content.idea_id,
+        ProposalFragment.version == content.version,
+    ).order_by(ProposalFragment.ordinal)).all()
+    capture_id = None
+    if any(row.ocr_version is not None for row in rows):
+        capture_id = db.scalar(select(Capture.id).where(
+            Capture.workspace_id == content.workspace_id, Capture.source_id == content.source_id,
+            Capture.revision_id == content.revision_id, Capture.policy_ref == content.policy_ref,
+        ).order_by(Capture.observed_at, Capture.id).limit(1))
+    result = []
+    for row in rows:
+        ocr = None
+        if row.ocr_image_digest is not None and row.ocr_version is not None and row.ocr_line is not None:
+            snapshot = db.get(OCRSnapshot, (
+                content.workspace_id, content.source_id, content.revision_id,
+                row.ocr_image_digest, row.ocr_version,
+            ))
+            if snapshot is None or row.ocr_line > len(snapshot.lines):
+                raise RuntimeError("OCR citation has no matching line")
+            line = OCRLine.model_validate(snapshot.lines[row.ocr_line - 1])
+            ocr = OCRCitationView(
+                capture_id=capture_id, image_digest=row.ocr_image_digest, version=row.ocr_version,
+                line=row.ocr_line, box=line.box, state=line.state, confidence=line.confidence,
+            )
+        result.append(FragmentView(
+            start=row.start, end=row.end, quote=row.quote, document_ordinal=row.document_ordinal, ocr=ocr,
+        ))
+    return result
+
+
 def idea_view(
     db: Session, idea: Idea, proposal: Proposal, current_version: int, content: ProposalContent
 ) -> IdeaView:
@@ -155,13 +201,6 @@ def idea_view(
         )
     ).one()
     decision = db.get(Decision, (idea.workspace_id, idea.id, proposal.version))
-    fragments = db.execute(select(
-        ProposalFragment.start, ProposalFragment.end, ProposalFragment.quote,
-        ProposalFragment.document_ordinal,
-    ).where(
-        ProposalFragment.workspace_id == idea.workspace_id, ProposalFragment.idea_id == idea.id,
-        ProposalFragment.version == proposal.version,
-    ).order_by(ProposalFragment.ordinal))
     return IdeaView(
         idea_id=idea.id,
         proposal_id=proposal.id,
@@ -193,9 +232,7 @@ def idea_view(
         analysis_provider=content.analysis_provider,
         analysis_model=content.analysis_model,
         analysis_schema=content.analysis_schema,
-        fragments=[FragmentView(
-            start=row.start, end=row.end, quote=row.quote, document_ordinal=row.document_ordinal,
-        ) for row in fragments],
+        fragments=proposal_fragments(db, content),
     )
 
 

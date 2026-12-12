@@ -224,6 +224,7 @@ class Job(Base):
     revision_id: Mapped[UUID]
     policy_ref: Mapped[UUID]
     stage: Mapped[str] = mapped_column(String(32))
+    generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
     state: Mapped[str] = mapped_column(String(16))
     attempts: Mapped[int]
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
