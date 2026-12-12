@@ -11,6 +11,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -142,6 +143,7 @@ class ProposalDocument(Base):
     text: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
     observation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    pdf_pages: Mapped[list[dict[str, int]] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LinkedObservation(Base):
@@ -169,6 +171,7 @@ class LinkedObservation(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     text: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
+    pdf_pages: Mapped[list[dict[str, int]] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LinkedRecheck(Base):

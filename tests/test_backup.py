@@ -5,7 +5,6 @@ from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
 
-import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -20,9 +19,10 @@ from test_analysis import (
     seed_projects,
     stored_idea,
 )
-from test_analysis_fetch import fixture_text, public_dns
+from test_analysis_fetch import fixture_text
 from test_capture import send
-from test_linked_recheck import OlderDocumentFetcher, runtime_context
+from test_linked_pdf import fixture_pdf, pdf_fetcher, pdf_response
+from test_linked_recheck import runtime_context
 from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
 from test_reader import FEED, apply, event, register
 
@@ -97,7 +97,7 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "ocr"])
+@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
     if not pg_tools:
@@ -148,20 +148,27 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 if kind == "album_source":
                     with source_engine.connect() as conn:
                         assert conn.scalar(text("SELECT count(*) FROM telegram_capture_photos")) == 1
-            elif kind == "linked":
+            elif kind in ("linked", "pdf"):
                 seed_projects(context)
                 enqueue(context, body="Synthetic note https://docs.example.test/restore")
-                fetcher = OlderDocumentFetcher(
-                    frozenset({"docs.example.test"}), resolver=public_dns,
-                    transport=httpx.MockTransport(lambda req: fixture_text(BODY)),
-                )
+                is_pdf = kind == "pdf"
+
+                def response(body):
+                    return pdf_response(fixture_pdf(body)) if is_pdf else fixture_text(body)
+
+                fetcher = pdf_fetcher(lambda _: response(BODY), initial=True, allowed=is_pdf)
                 assert process(context, LinkedFixtureProvider(), fetcher=fetcher)
-                assert run_recheck_once(*runtime_context(context, lambda _: fixture_text(
-                    f"{BODY} A synthetic change for restore.",
+
+                def changed_page(_):
+                    return response(f"{BODY} A synthetic change for restore.")
+
+                factory, config, runtime = runtime_context(context, changed_page)
+                assert run_recheck_once(factory, config, replace(runtime, fetcher=pdf_fetcher(
+                    changed_page, allowed=is_pdf,
                 )))
                 with source_engine.connect() as conn:
-                    assert conn.scalar(text("SELECT count(*) FROM proposal_documents")) == 1
-                    assert conn.scalar(text("SELECT count(*) FROM linked_observations")) == 1
+                    assert conn.scalar(text("SELECT pdf_pages IS NOT NULL FROM proposal_documents")) == is_pdf
+                    assert conn.scalar(text("SELECT pdf_pages IS NOT NULL FROM linked_observations")) == is_pdf
                     assert conn.scalar(text("SELECT count(*) FROM linked_rechecks")) == 1
                 source_id = context[3]["source_id"]
             elif kind == "ocr":

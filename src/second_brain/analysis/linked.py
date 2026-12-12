@@ -90,14 +90,17 @@ def record_recheck(
             checks[document.ordinal] = "unavailable"
             continue
         latest = current.get(document.requested_url)
-        changed = (fresh.digest, fresh.final_url) != (document.digest, document.final_url)
+        digest, pages = fresh.digest, fresh.stored_pdf_pages()
+        observed_edition = (digest, fresh.final_url, pages)
+        changed = observed_edition != (document.digest, document.final_url, document.pdf_pages)
         if latest is not None:
-            advance = (fresh.digest, fresh.final_url) != (latest.digest, latest.final_url)
+            advance = observed_edition != (latest.digest, latest.final_url, latest.pdf_pages)
         else:
             advance = changed or db.scalar(current_linked_citations().with_only_columns(ProposalDocument.ordinal).where(
                 observation_scope(scope.workspace_id, scope.source_id, evidence.revision_id, scope.policy_ref),
                 ProposalDocument.requested_url == document.requested_url,
-                or_(ProposalDocument.digest != fresh.digest, ProposalDocument.final_url != fresh.final_url),
+                or_(ProposalDocument.digest != digest, ProposalDocument.final_url != fresh.final_url,
+                    ProposalDocument.pdf_pages.is_distinct_from(pages)),
             ).limit(1)) is not None
         stale = latest is not None and latest.generation > document.observation
         checks[document.ordinal] = "changed" if changed or advance or stale else "unchanged"
@@ -116,7 +119,8 @@ def record_recheck(
             latest.media_type = fresh.media_type
             latest.fetched_at = fresh.fetched_at
             latest.text = fresh.text
-            latest.digest = fresh.digest
+            latest.digest = digest
+            latest.pdf_pages = pages
     if advanced:
         enqueue_analysis_update(db, evidence, LINKED_ANALYSIS, now=datetime.now(UTC))
     return checks

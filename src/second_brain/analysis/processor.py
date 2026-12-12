@@ -18,7 +18,7 @@ from second_brain.analysis.extract import (
     source_fragments,
     verify_output,
 )
-from second_brain.analysis.fetch import MAX_DOCUMENTS, FetchedDocument, canonical_url
+from second_brain.analysis.fetch import MAX_DOCUMENTS, FetchedDocument, PdfPageSpan, canonical_url
 from second_brain.analysis.linked import linked_observations, links_to_reanalyze
 from second_brain.analysis.ocr_evidence import screenshot_fragments
 from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
@@ -187,6 +187,7 @@ def store_grounded(
                 media_type=snapshot.media_type, fetched_at=snapshot.fetched_at,
                 text=snapshot.text, digest=snapshot.digest,
                 observation=observations.get(snapshot.requested_url, 0),
+                pdf_pages=snapshot.stored_pdf_pages(),
             ))
         if document_ordinals:
             db.flush()
@@ -249,9 +250,11 @@ def analyze_lease(
             latest = sorted(rows.values(), key=lambda row: row.fetched_at, reverse=True)
             saved_documents = {row.requested_url: FetchedDocument(
                 row.requested_url, row.final_url, row.media_type, row.fetched_at, row.text,
+                tuple(PdfPageSpan.model_validate(page) for page in row.pdf_pages or ()),
             ) for row in latest
                 if canonical_url(row.requested_url, hosts) == row.requested_url
-                and canonical_url(row.final_url, hosts) == row.final_url}
+                and canonical_url(row.final_url, hosts) == row.final_url
+                and runtime.fetcher.supports(row.media_type)}
         if linked_update:
             pending = links_to_reanalyze(db, evidence)
             if not pending:

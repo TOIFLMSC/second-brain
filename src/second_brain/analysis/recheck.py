@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -18,6 +18,7 @@ from second_brain.analysis.linked import (
     observation_scope,
     record_recheck,
 )
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.analysis.processor import can_analyze
 from second_brain.capture_models import Grant, Revision, Source
 from second_brain.db import Owner
@@ -92,6 +93,7 @@ def claim_recheck(
     )).where(
         Revision.workspace_id == workspace_id, Revision.source_id.in_(runtime.sources), Revision.mode == "analyze",
         func.split_part(ProposalDocument.requested_url, "/", 3).in_(runtime.fetcher.hosts),
+        or_(literal(runtime.fetcher.allow_pdf), ProposalDocument.media_type != PDF_TYPE),
         Revision.source_id.not_in({entry.source_id for entry in snapshot.entries} | snapshot.scope_denials),
         tuple_(Revision.source_id, Revision.document_id).not_in(snapshot.document_denials),
         Source.enabled, Source.is_public, Grant.mode == "analyze", Grant.revoked_at.is_(None),

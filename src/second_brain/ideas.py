@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from second_brain.analysis.fetch import DocumentFetcher
+from second_brain.analysis.fetch import DocumentFetcher, PdfPageSpan
 from second_brain.analysis.linked import RecheckStatus, linked_observations, record_recheck
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
@@ -114,6 +114,7 @@ class DocumentView(BaseModel):
     fetched_at: AwareDatetime
     text: str
     digest: str
+    pdf_pages: list[PdfPageSpan] | None = None
 
 
 class DocumentCheck(BaseModel):
@@ -360,7 +361,7 @@ def recheck_documents(
                 return recheck_allowed(db)
 
         observed = {item.requested_url: item for item in fetcher.collect_urls(
-            (document.requested_url for document in documents), still_readable,
+            (document.requested_url for document in documents if fetcher.supports(document.media_type)), still_readable,
         )}
         with factory.begin() as db:
             if not recheck_allowed(db):

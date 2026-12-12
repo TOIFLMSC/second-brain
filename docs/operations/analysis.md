@@ -28,6 +28,14 @@ The worker accepts uncompressed UTF-8 HTML, plain text and Markdown, up to 128 K
 
 During initial analysis, the worker saves the extracted text only when a published proposal cites that document. Each citation's offsets identify positions in the note or, when `document_ordinal` is set, in the snapshot returned by `GET /ideas/{idea_id}/documents/{ordinal}?version={version}`. The owner must have access to the proposal. Each snapshot includes its final URL, retrieval time and SHA-256 digest of the stored UTF-8 text. Revoking or deleting the underlying capture also deletes its snapshots. A schema downgrade is blocked while document evidence exists.
 
+### Linked PDFs
+
+Set `SECOND_BRAIN_LINKED_PDF=1` in the analysis worker to allow text extraction from `application/pdf` responses on the configured public hosts. Apply the current migrations and rerun `python tools/grant_db_runtime.py`. Enable the same flag in the API and scheduled worker if you use those processes to recheck PDFs.
+
+The fetcher accepts up to 4 MiB and 40 pages. The local pypdf process extracts the text layer under a 256 MiB memory limit and a three-second parse deadline within the fetch deadline. A snapshot holds up to 16,000 normalized characters. Encrypted files, files with no usable text layer and files that exceed a limit are unavailable for linked analysis. The initial fetch and rechecks use the same policy and URL checks. [pypdf text extraction](https://pypdf.readthedocs.io/en/6.21.4/user/extract-text.html)
+
+The document endpoint returns `pdf_pages` with one-based page numbers and offsets into the normalized snapshot. Quoted fragments stay within their page. Rechecks compare extracted text, page spans and the final address. The stored SHA-256 covers the normalized text. The model can receive masked text with its fragment numbers. PDF bytes, page geometry and annotations stay outside the request.
+
 ### Recheck linked citations
 
 Set `SECOND_BRAIN_DOCUMENT_HOSTS` in the API process to enable on-demand rechecks. Call `POST /ideas/{idea_id}/recheck-documents?version={version}` with an owner session and CSRF header. Use the latest proposal version, including when its citations have already become stale. The API rechecks up to two URLs from that edition's stored citations. The response reports `unchanged`, `changed` or `unavailable` per citation ordinal.
@@ -69,4 +77,4 @@ The worker checks the latest refusal for the same source, document and project d
 
 Automatic reconsideration requires an exact quotation covering a standalone matching assertion observed after the refusal. Earlier editions of the document and earlier retained linked documents and screenshots are checked for the same assertion. A quotation inside a larger passage needs manual review because surrounding text can qualify or contradict it. When evidence falls short, the worker stores a reference edition with its citations and an existing insufficient-evidence status. If the newest history is unavailable under the current grant, the new edition stays a reference without exposing the old reason or using an earlier refusal. Previous decisions and their action keys retain their original meaning. The idea API exposes the revisit state, the authorized prior receipt when available and the one-based ordinal of a matching citation.
 
-PDF extraction remains open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.
+Native Telegram PDF attachments and OCR for scanned PDFs remain open. Tests use synthetic documents, screenshots and provider fixtures. Set `SECOND_BRAIN_TEST_TESSERACT` to enable the bilingual native smoke test.

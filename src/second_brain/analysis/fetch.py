@@ -14,6 +14,9 @@ from threading import BoundedSemaphore, Thread
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
+from pydantic import BaseModel, ConfigDict
+
+from second_brain.analysis.pdf import MAX_PDF_BYTES, PDF_TYPE, extract_pdf_pages
 
 MAX_BYTES = 128 * 1024
 MAX_TEXT = 16_000
@@ -25,8 +28,24 @@ HTTPS_LINK = re.compile(r"""(?i)\bhttps://[^\s<>"']+""")
 REDIRECTS = {301, 302, 303, 307, 308}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 TEXT_TYPES = HTML_TYPES | {"text/plain", "text/markdown"}
+PDF_HEADER = re.compile(rb"%PDF-[0-9]+\.[0-9]+(?=[\r\n]|$)")
 TRANSLATED = tuple(ip_network(value) for value in ("64:ff9b::/96", "64:ff9b:1::/48"))
 DNS_SLOTS = BoundedSemaphore(2)
+
+
+class PdfPageSpan(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    page: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class DocumentBody:
+    media_type: str
+    text: str
+    pdf_pages: tuple[PdfPageSpan, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,10 +55,14 @@ class FetchedDocument:
     media_type: str
     fetched_at: datetime
     text: str
+    pdf_pages: tuple[PdfPageSpan, ...] = ()
 
     @property
     def digest(self) -> str:
         return sha256(self.text.encode("utf-8")).hexdigest()
+
+    def stored_pdf_pages(self) -> list[dict[str, int]] | None:
+        return [{"page": page.page, "start": page.start, "end": page.end} for page in self.pdf_pages] or None
 
 
 def canonical_host(value: str) -> str:
@@ -160,19 +183,34 @@ class VisibleText(HTMLParser):
             self.parts.append(data)
 
 
-async def read_text(response: httpx.Response) -> tuple[str, str] | None:
+def normalized_text(text: str) -> str:
+    lines = (" ".join(line.split()) for line in text.replace("\0", "").splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+async def read_document(
+    response: httpx.Response, *, allow_pdf: bool, allowed: Callable[[], bool],
+) -> DocumentBody | None:
     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     length = response.headers.get("content-length")
-    if media_type not in TEXT_TYPES or encoding != "identity":
+    is_pdf = media_type == PDF_TYPE and allow_pdf
+    if encoding != "identity" or (media_type not in TEXT_TYPES and not is_pdf):
         return None
-    if length is not None and (not length.isdecimal() or int(length) > MAX_BYTES):
+    limit = MAX_PDF_BYTES if is_pdf else MAX_BYTES
+    if length is not None and (not length.isdecimal() or int(length) > limit):
         return None
     body = bytearray()
     async for chunk in response.aiter_raw():
-        if len(body) + len(chunk) > MAX_BYTES:
+        if len(body) + len(chunk) > limit:
             return None
         body.extend(chunk)
+    if is_pdf:
+        if not allowed():
+            raise FetchStopped
+        return await read_pdf(body)
+    if PDF_HEADER.search(body, 0, 1024):
+        return None
     text = body.decode("utf-8-sig")
     if media_type in HTML_TYPES:
         parser = VisibleText()
@@ -182,9 +220,27 @@ async def read_text(response: httpx.Response) -> tuple[str, str] | None:
         except AssertionError:
             return None  # HTMLParser rejects malformed marked sections this way on Python 3.12.
         text = "".join(parser.parts)
-    lines = (" ".join(line.split()) for line in text.replace("\0", "").splitlines())
-    text = "\n".join(line for line in lines if line)
-    return (media_type, text) if len(text) <= MAX_TEXT else None
+    text = normalized_text(text)
+    return DocumentBody(media_type, text) if 0 < len(text) <= MAX_TEXT else None
+
+
+async def read_pdf(body: bytearray) -> DocumentBody | None:
+    parsed = await extract_pdf_pages(body)
+    if not parsed:
+        return None
+    pages = [normalized_text(page) for page in parsed]
+    if not any(pages):
+        return None
+    text = "\n\n".join(pages)
+    if len(text) > MAX_TEXT:
+        return None
+    spans = []
+    start = 0
+    for number, page in enumerate(pages, 1):
+        end = start + len(page)
+        spans.append(PdfPageSpan(page=number, start=start, end=end))
+        start = end + 2
+    return DocumentBody(PDF_TYPE, text, tuple(spans))
 
 
 class FetchStopped(Exception):
@@ -196,23 +252,28 @@ class DocumentFetcher:
         self, hosts: frozenset[str], *,
         resolver: Callable[[str], Awaitable[tuple[str, ...]]] = resolve_host,
         transport: httpx.AsyncBaseTransport | None = None,
+        allow_pdf: bool = False,
     ) -> None:
         self.hosts = frozenset(canonical_host(host) for host in hosts)
         self.resolver = resolver
         self.transport = transport
+        self.allow_pdf = allow_pdf
 
     @classmethod
     def from_env(cls) -> "DocumentFetcher | None":
         hosts = frozenset(host.strip() for host in os.environ.get(
             "SECOND_BRAIN_DOCUMENT_HOSTS", "",
         ).split(",") if host.strip())
-        return cls(hosts) if hosts else None
+        return cls(hosts, allow_pdf=os.environ.get("SECOND_BRAIN_LINKED_PDF") == "1") if hosts else None
 
     def collect(self, body: str, allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
         return asyncio.run(self._collect(self.note_urls(body), allowed))
 
     def note_urls(self, body: str) -> tuple[str, ...]:
         return self._approved_urls(prose_url(match.group()) for match in HTTPS_LINK.finditer(body))
+
+    def supports(self, media_type: str) -> bool:
+        return media_type in TEXT_TYPES or (self.allow_pdf and media_type == PDF_TYPE)
 
     def collect_urls(self, candidates: Iterable[str], allowed: Callable[[], bool]) -> tuple[FetchedDocument, ...]:
         return asyncio.run(self._collect(self._approved_urls(candidates), allowed))
@@ -282,9 +343,12 @@ class DocumentFetcher:
                         continue
                     if response.status_code != 200:
                         return None
-                    payload = await read_text(response)
-                    if payload is not None and payload[1]:
-                        return FetchedDocument(requested, str(endpoint), payload[0], datetime.now(UTC), payload[1])
+                    payload = await read_document(response, allow_pdf=self.allow_pdf, allowed=allowed)
+                    if payload is not None:
+                        return FetchedDocument(
+                            requested, str(endpoint), payload.media_type, datetime.now(UTC), payload.text,
+                            payload.pdf_pages,
+                        )
                     return None
                 finally:
                     await response.aclose()

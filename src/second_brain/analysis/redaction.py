@@ -2,8 +2,11 @@
 
 import re
 
-from second_brain.analysis.extract import LINKS
-
+LINKS = re.compile(
+    r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)[^\s<>\"']+"
+    r"|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?:#][^\s<>\"']*)?"
+    r"|\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3})[/?:#][^\s<>\"']*"
+)
 PRIVATE_TEXT = re.compile(
     r"(?i)\b(?:bearer|authorization[\"']?\s*[:=]\s*[\"']?basic)\s+[^\s,\"'}]+"
     r"|\b[\w-]*(?:password|secret|token|api[-_ ]?key)[\"']?\s*[:=]\s*"

@@ -1,22 +1,18 @@
 """Build bounded source fragments and validate provider assertions against them."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from second_brain.analysis.fetch import FetchedDocument
+from second_brain.analysis.redaction import LINKS, redacted
 
 SCHEMA_VERSION = "text-grounding-v1"
 MAX_FRAGMENT_CHARS = 1600
 NUMBERS = re.compile(r"(?<!\d)[+-]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,:/-]\d+)*(?:[ \t]?%)?")
-LINKS = re.compile(
-    r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)[^\s<>\"']+"
-    r"|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?:#][^\s<>\"']*)?"
-    r"|\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3})[/?:#][^\s<>\"']*"
-)
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Paragraph = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -71,9 +67,21 @@ class AnalysisInput:
         number = len(self.fragments) + len(self.ocr_fragments) + 1
         documents = []
         for snapshot in snapshots:
-            fragments = source_fragments(snapshot.text, first_number=number)
-            documents.append(DocumentInput(snapshot, fragments))
-            number += len(fragments)
+            fragments: list[Fragment] = []
+            if snapshot.pdf_pages:
+                masked = redacted(snapshot.text)
+                for page in snapshot.pdf_pages:
+                    section = source_fragments(
+                        snapshot.text[page.start:page.end], first_number=number, first_offset=page.start,
+                    )
+                    fragments.extend(replace(fragment, masked_text=masked[
+                        fragment.start:fragment.start + len(fragment.text)
+                    ]) for fragment in section)
+                    number += len(section)
+            else:
+                fragments.extend(source_fragments(snapshot.text, first_number=number))
+                number += len(fragments)
+            documents.append(DocumentInput(snapshot, tuple(fragments)))
         return AnalysisInput(self.origin, self.fragments, self.projects, tuple(documents), self.ocr_fragments)
 
     def source_text(self) -> str:
@@ -124,7 +132,7 @@ class GroundedProposal:
     fragments: tuple[EvidenceFragment, ...]
 
 
-def source_fragments(body: str, *, first_number: int = 1) -> tuple[Fragment, ...]:
+def source_fragments(body: str, *, first_number: int = 1, first_offset: int = 0) -> tuple[Fragment, ...]:
     fragments: list[Fragment] = []
     start = 0
     while start < len(body):
@@ -135,7 +143,7 @@ def source_fragments(body: str, *, first_number: int = 1) -> tuple[Fragment, ...
                 end = newline + 1
         text = body[start:end]
         if text.strip():
-            fragments.append(Fragment(len(fragments) + first_number, start, text))
+            fragments.append(Fragment(len(fragments) + first_number, first_offset + start, text))
         start = end
     return tuple(fragments)
 
