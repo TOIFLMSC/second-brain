@@ -2,6 +2,7 @@ import asyncio
 import os
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
@@ -46,8 +47,10 @@ from second_brain.backup import (
     write_backup,
 )
 from second_brain.db import grant_runtime_privileges
+from second_brain.preflight import PilotSelection, inspect_database, recovery_ready
+from second_brain.restore_proof import read_restore_proof
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
-from second_brain.settings import local_database_url
+from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.normalize import EventKind
 
@@ -137,7 +140,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
         ).render_as_string(hide_password=False)
         source = source_url.render_as_string(hide_password=False)
         target = target_url.render_as_string(hide_password=False)
-        artifact, key_path = tmp_path / "snapshot.sbk", tmp_path / "backup.key"
+        artifact, key_path, proof_file = tmp_path / "snapshot.sbk", tmp_path / "backup.key", tmp_path / "restore.sbp"
         create_key(key_path)
         key = read_key(key_path)
         with seeded_capture(runtime, tmp_path) as context:
@@ -279,7 +282,10 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 assert response.json()["epoch"] == 1
             unavailable = JournalConfig(tmp_path / "missing.sqlite3", journal.journal_id)
             with pytest.raises(JournalUnavailable):
-                restore_backup(target, artifact, key, unavailable, minimum_epoch=expected_epoch, bin_dir=bin_dir)
+                restore_backup(
+                    target, artifact, key, unavailable, minimum_epoch=expected_epoch, bin_dir=bin_dir, proof_file=proof_file,
+                )
+            assert not proof_file.exists()
             old = JournalConfig(old_path, journal.journal_id)
             with pytest.raises(JournalUnavailable):
                 restore_backup(target, artifact, key, old, minimum_epoch=expected_epoch, bin_dir=bin_dir)
@@ -294,9 +300,29 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             # Release the observer connection before the staging isolation check.
             target_engine.dispose()
             assert (
-                restore_backup(target, artifact, key, journal, minimum_epoch=expected_epoch, bin_dir=bin_dir)
+                restore_backup(
+                    target, artifact, key, journal, minimum_epoch=expected_epoch, bin_dir=bin_dir, proof_file=proof_file,
+                )
                 == expected_epoch
             )
+            witness = read_restore_proof(proof_file, key)
+            assert witness.archive_digest == sha256(artifact.read_bytes()).hexdigest()
+            assert witness.epoch == expected_epoch and witness.workspace_id == manifest.workspace_id
+            assert witness.journal_id == manifest.journal_id
+            if kind == "manual":
+                assert manifest.created_at is not None
+                selection = PilotSelection(
+                    workspace_id=manifest.workspace_id, source_id=uuid4(), policy_ref=uuid4(), generation=1, peer_id=1,
+                    bot_id=2, owner_user_id=3, chat_id=3, link_id=uuid4(),
+                )
+                now = datetime.now(UTC)
+                result, identity = inspect_database(Settings(runtime, revocations=journal), selection, None, now)
+                assert identity is not None and {item.name: item.state for item in result}["runtime_database"] == "pass"
+                assert recovery_ready(artifact, proof_file, key, identity, now=now)
+                with source_engine.begin() as conn:
+                    conn.execute(text("GRANT UPDATE (expires_at) ON public.capture_grants TO sb_runtime"))
+                result, identity = inspect_database(Settings(runtime, revocations=journal), selection, None, now)
+                assert identity is None and {item.name: item.state for item in result}["runtime_database"] == "blocked"
             with target_engine.connect() as conn:
                 for table in (
                     "capture_revisions", "capture_jobs", "captures", "telegram_album_parts",

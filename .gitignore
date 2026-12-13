@@ -11,6 +11,7 @@
 *.db*
 *.key
 *.sbk
+*.sbp
 *.pem
 *.pfx
 *.log

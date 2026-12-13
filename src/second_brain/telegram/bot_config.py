@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 
 MAX_TELEGRAM_ID = (1 << 52) - 1
+BOT_CREDENTIAL = re.compile(r"([0-9]{1,16}):[A-Za-z0-9_-]{20,128}")
 
 
 @dataclass(frozen=True)
@@ -27,3 +28,8 @@ class BotConfig:
         if not re.fullmatch(r"[0-9]{1,16}", bot_id) or not re.fullmatch(r"[0-9]{1,16}", owner_id):
             raise ValueError("Set both numeric identifiers for the Telegram personal bot")
         return cls(int(bot_id), username, int(owner_id))
+
+
+def matches_bot_credential(config: BotConfig, credential: str) -> bool:
+    match = BOT_CREDENTIAL.fullmatch(credential)
+    return match is not None and int(match[1]) == config.bot_id

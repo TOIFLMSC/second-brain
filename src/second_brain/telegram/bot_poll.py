@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import os
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from time import monotonic, sleep
@@ -20,7 +19,7 @@ from second_brain.db import Owner
 from second_brain.revocation_journal import JournalConfig
 from second_brain.settings import Settings
 from second_brain.telegram.bot import BotUpdate, receive_start
-from second_brain.telegram.bot_config import BotConfig
+from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.buttons import Markup
 from second_brain.telegram.delivery import (
     BotSendUnknown,
@@ -184,7 +183,7 @@ def main() -> None:
     settings = Settings.from_env()
     config = BotConfig.from_env()
     bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
-    if config is None or not re.fullmatch(r"[0-9]{1,16}:[A-Za-z0-9_-]{20,128}", bot_credential):
+    if config is None or not matches_bot_credential(config, bot_credential):
         raise SystemExit("Configure the personal bot identity and the worker token")
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
     try:

@@ -1,0 +1,41 @@
+# Prepare the one-source pilot
+
+The local preflight reads the proposed pilot selection, the runtime database, the revocation journal and authenticated recovery artifacts. It emits a JSON report with check names and states. Telegram and OpenAI calls belong to the separately approved live check.
+
+## Select the source and recipient
+
+Keep the selection file under `.local`. Populate it from the actual workspace, the registered Telegram binding, its grant and the confirmed personal bot pairing. Below is a synthetic example. Use an exact decimal integer for `peer_id`.
+
+```json
+{
+  "workspace_id": "00000000-0000-4000-8000-000000000001",
+  "source_id": "00000000-0000-4000-8000-000000000002",
+  "policy_ref": "00000000-0000-4000-8000-000000000003",
+  "generation": 1,
+  "peer_id": 87210,
+  "bot_id": 87211,
+  "owner_user_id": 87212,
+  "chat_id": 87212,
+  "link_id": "00000000-0000-4000-8000-000000000004"
+}
+```
+
+The checked runtime database uses the restricted API role and the current migrations. Run the existing runtime grant tool after upgrading. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. The owner must separately confirm the permissions for the actual source and processing operations, including any external model use. Consult the current platform terms before granting those permissions. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
+
+The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
+
+## Prove recovery and run the check
+
+Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore.
+
+```shell
+uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch> --proof-file .local/restore.sbp
+```
+
+The proof is encrypted under a key derived from the backup key. It records the digest of the archive actually restored, its workspace, the journal epoch replayed, and the recovered migration revision. The check compares it against the current runtime database and journal. The authenticated archive creation time must be within the last day. Older-format archives still restore, and a new archive is needed for a fresh pilot check.
+
+```shell
+uv run --frozen python -m second_brain.preflight --profile pilot --selection .local/pilot.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key
+```
+
+A blocked or pending check gives a nonzero exit code. This implementation completes the local inspection. Retention enforcement, source processing approval, storage and budget approval, and live endpoint verification are still pending. The report therefore cannot authorize a live start.

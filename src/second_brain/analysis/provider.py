@@ -85,8 +85,8 @@ class AnalysisRuntime:
             return None
         if name != "openai":
             raise ValueError("Invalid analysis provider")
-        key = os.environ.get("OPENAI_API_KEY", "")
-        model = os.environ.get("SECOND_BRAIN_OPENAI_MODEL", "")
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        model = os.environ.get("SECOND_BRAIN_OPENAI_MODEL", "").strip()
         limit = int(os.environ.get("SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT", "0"))
         raw_sources = os.environ.get("SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES", "")
         sources = frozenset(UUID(value.strip()) for value in raw_sources.split(",") if value.strip())

@@ -60,6 +60,7 @@ def main() -> None:
         command.add_argument("--pg-bin", type=Path)
         if action == "restore":
             command.add_argument("--minimum-epoch", type=int, required=True)
+            command.add_argument("--proof-file", type=Path)
     args = parser.parse_args()
     if args.action == "create-key":
         create_key(args.path)
@@ -97,6 +98,7 @@ def main() -> None:
                 config,
                 minimum_epoch=args.minimum_epoch,
                 bin_dir=args.pg_bin,
+                proof_file=args.proof_file,
             )
             print(f"Isolated restore complete at epoch {epoch}. Runtime access remains disabled.")
 

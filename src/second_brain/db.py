@@ -78,6 +78,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
     namespace = quote(schema)
     connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA {namespace} TO {principal}")
     for table, allowed in {
+        "alembic_version": "SELECT",
         "owners": "SELECT, INSERT",
         "owner_sessions": "SELECT, INSERT, DELETE",
         "projects": (
