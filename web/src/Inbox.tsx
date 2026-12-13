@@ -5,6 +5,9 @@ import type { InboxItem, InboxPage, Project } from "./api";
 import { Finding } from "./Idea";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
+import { batchListPath, messageCount } from "./telegramBatchApi";
+import type { BatchSummary } from "./telegramBatchApi";
+import { useBatchLoad } from "./telegramBatchState";
 
 function itemLabel(item: InboxItem) {
   if (item.title) return item.title;
@@ -17,10 +20,12 @@ function itemLabel(item: InboxItem) {
 export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchParams }>) {
   const project = query.get("project");
   const selected = query.get("id");
+  const selectedSource = query.get("view") === "telegram-batch" ? query.get("source") : null;
   const reading = Boolean(children);
   const { go } = useNavigation();
   const projects = useLoad<Project[]>("/projects");
   const page = useLoad<InboxPage>(withQuery("/inbox", { project_id: project }));
+  const batches = useBatchLoad<BatchSummary[]>(withQuery(batchListPath, { project_id: project }));
   const load = useMutation();
   const [following, setFollowing] = useState<InboxPage | null>(null);
   const [pagesLoaded, setPagesLoaded] = useState(0);
@@ -30,9 +35,15 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
   const [loadingMore, setLoadingMore] = useState(false);
   const [nextError, setNextError] = useState(false);
   const items = page.state === "ready" ? [...page.data.items, ...(following?.items ?? [])] : [];
+  const batchItems = batches.state === "ready" ? batches.data : [];
+  const rows = [
+    ...items.map((item) => ({ kind: "finding" as const, item, time: Date.parse(item.observed_at) })),
+    ...batchItems.map((item) => ({ kind: "batch" as const, item, time: Date.parse(item.occurred_at) })),
+  ].sort((a, b) => b.time - a.time);
   const cursor = following ? following.next_cursor : page.state === "ready" ? page.data.next_cursor : null;
   const projectList = projects.state === "ready" ? projects.data : [];
-  const placeholder = !children && items.length > 0;
+  const first = rows[0];
+  const placeholder = !children && first?.kind === "finding";
   const loadNext = async (explicit = false) => {
     if (!cursor || loadingMore) return;
     setLoadingMore(true);
@@ -78,31 +89,45 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
         {page.state === "loading" && <Notice>Загружаем находки…</Notice>}
         {page.state === "error" && <RequestFailure subject="Входящие не загрузились"
           error={page.error} retry={page.retry} />}
-        {page.state === "ready" && <div data-page-ready={restoringPages ? undefined : true}>
-          {items.length > 0 ? <ol className="items">
-            {items.map((item) => {
+        {batches.state === "error" && <RequestFailure subject="Пачки Telegram не загрузились"
+          error={batches.error} retry={batches.retry} />}
+        {rows.length > 0 || (page.state !== "loading" && batches.state !== "loading") ?
+          <div data-inbox-ready={!restoringPages && page.state !== "loading" && batches.state !== "loading" ? true : undefined}>
+          {rows.length > 0 ? <ol className="items">
+            {rows.map((entry) => {
+              if (entry.kind === "batch") {
+                const batch = entry.item;
+                const key = `${batch.source_id}-${batch.batch_id}`;
+                return <li key={key}><Link className="item" id={`inbox-batch-${key}`}
+                  href={locationFor("telegram-batch", { source: batch.source_id, id: batch.batch_id, project })}
+                  aria-current={selectedSource === batch.source_id && selected === batch.batch_id ? "page" : undefined}>
+                  <span className="item-title">{batch.title}</span>
+                  <span className="item-meta">{batch.source_name} · {messageCount(batch.message_count)} · {dateLabel(batch.occurred_at)}</span>
+                </Link></li>;
+              }
+              const { item } = entry;
               const label = projectList.find((entry) => entry.id === item.project_id)?.name;
               return <li key={item.id}><Link id={`inbox-${item.id}`} className="item"
                 href={locationFor(item.kind === "idea" ? "idea" : "capture-detail", {
                   id: item.id, project, version: item.proposal_version,
-                })} aria-current={selected === item.id || (placeholder && items[0] === item) ? "page" : undefined}>
+                })} aria-current={(!selectedSource && selected === item.id) || (placeholder && first.item === item) ? "page" : undefined}>
                 <span className="item-title">{itemLabel(item)}</span>
                 <span className="item-meta">{label && `${label} · `}{dateLabel(item.observed_at)}</span>
                 <span className={`queue-state${item.status === "failed" ? " warning" : ""}`}>{statusLabel[item.status]}</span>
               </Link></li>;
             })}
-          </ol> : <section className="state-box"><h2>Входящие пусты</h2>
+          </ol> : page.state === "ready" && batches.state === "ready" && <section className="state-box"><h2>Входящие пусты</h2>
             <p>{project ? "Для этого проекта пока нет находок." : "Здесь появятся добавленные материалы."}</p>
             {project && <Link href={locationFor("inbox")}>Все проекты</Link>}
           </section>}
           {nextError && <p className="meta pagination-action" role="status">Следующая страница не загрузилась.</p>}
           {cursor && <button className="button secondary pagination-action" onClick={() => void loadNext(true)}
             disabled={loadingMore}>{loadingMore ? "Загружаем…" : nextError ? "Повторить загрузку" : "Ещё находки"}</button>}
-        </div>}
+        </div> : page.state !== "loading" && batches.state === "loading" && <Notice>Загружаем пачки Telegram…</Notice>}
       </aside>
       {children ?? (placeholder ? <div className="inbox-preview">
-        <Finding id={items[0].id} query={new URLSearchParams({
-          view: items[0].kind === "idea" ? "idea" : "capture-detail",
+        <Finding id={first.item.id} query={new URLSearchParams({
+          view: first.item.kind === "idea" ? "idea" : "capture-detail",
           ...(project ? { project } : {}),
         })} />
       </div> : null)}

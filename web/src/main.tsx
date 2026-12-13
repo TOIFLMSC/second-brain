@@ -8,6 +8,7 @@ import { Compare, Finding } from "./Idea";
 import { DecisionEntry, DecisionJournal } from "./Decisions";
 import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
+import { TelegramBatch } from "./TelegramBatch";
 import { AddSource, Sources } from "./Sources";
 import { clearTelegramSubmission, TelegramSourceCatalog } from "./TelegramSourceCatalog";
 import type { CatalogSubmission } from "./TelegramSourceCatalog";
@@ -139,7 +140,7 @@ function App() {
       }}>
         {section === "inbox" && (view === "inbox" || itemView || !["capture", "compare"].includes(view)) &&
           <Inbox key={location} query={query}>
-            {itemView && <Finding id={id} query={query} />}
+            {view === "telegram-batch" ? <TelegramBatch query={query} /> : itemView ? <Finding id={id} query={query} /> : undefined}
           </Inbox>}
         {view === "capture" && <CaptureForm key={location} projectId={query.get("project")} />}
         {view === "compare" && <Compare key={location} id={id} query={query} />}

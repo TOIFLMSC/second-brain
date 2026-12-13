@@ -183,6 +183,7 @@ def response_boundary(db: Session, identity: Identity, response: Response, read_
     if datetime.now(UTC) >= read_until:
         raise unavailable()
     response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Second-Brain-Access-Until"] = read_until.isoformat()
 
 
 @contextmanager

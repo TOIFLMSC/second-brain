@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
+from telegram_batch_fixture import seed_batches
 
 from second_brain import captures, decisions, ideas, inbox, projects, revoke
 from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognition
@@ -29,7 +30,7 @@ from second_brain.app import create_app
 from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
 from second_brain.comparison_models import PilotComparison
-from second_brain.db import Owner, grant_runtime_privileges
+from second_brain.db import Owner, ProjectSnapshot, grant_runtime_privileges
 from second_brain.decision_models import ProposalContent
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.rss_fetch import RssFetcher
@@ -352,6 +353,14 @@ def main() -> None:
             def telegram_qr_state(body: dict, _: MutationIdentity) -> dict[str, str]:
                 directory.qr_fixture(body.get("state"))
                 return {"state": directory.qr.state if directory.qr else directory.qr_mode}
+
+            @app.post("/testing/telegram-batch-fixture/{project_id}", include_in_schema=False)
+            def telegram_batch_fixture(project_id: UUID, identity: MutationIdentity) -> dict[str, UUID]:
+                with Session(engine) as db, db.begin():
+                    project = db.get(ProjectSnapshot, (identity.workspace_id, project_id, 1))
+                    if project is None:
+                        raise HTTPException(404, "Missing synthetic project")
+                    return {"source_id": seed_batches(db, identity.workspace_id, project, journal.snapshot())}
 
             @app.post("/testing/rss-response", include_in_schema=False)
             def rss_response(body: dict, _: MutationIdentity) -> dict[str, str]:

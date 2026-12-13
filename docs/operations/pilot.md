@@ -88,6 +88,8 @@ Run the preflight and endpoint verification for the new approval before importin
 
 The private import creates batch versions. It uses a two-second gap between consecutive forwarded messages as the starting rule and keeps replies and members of a known Telegram group together. An owner may split between independent messages, including forwards with the same timestamp, or merge two batches in the same scope. Refreshing captures preserves those boundaries.
 
+Open **Входящие** and choose the batch. The project filter applies to both batches and other findings. Open an exact reply from its message row or use **История состава** to view an earlier version. Review the composition before confirming **Разделить пачку** or **Объединить пачки**. If the operation response is lost, check its receipt. A missing receipt offers a repeat of the same request. The Web interface rechecks access to open material and uses the access deadline returned by the API to hide expired text.
+
 - `GET /telegram-batches` lists authorized batches and accepts `project_id`.
 - `GET /telegram-batches/{source_id}/{batch_id}` opens a batch. Use `version` to open an exact historical composition. An absorbed batch returns the destination ID from its latest version.
 - `GET /telegram-batches/{source_id}/{batch_id}/history` lists recent retained compositions, including versions of batches absorbed into this one.

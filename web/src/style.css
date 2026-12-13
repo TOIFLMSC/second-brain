@@ -105,6 +105,27 @@ h3 { font-size: 1rem; }
 .source summary { cursor: pointer; color: var(--accent); font-weight: 650; min-height: 36px; padding-block: 6px; }
 .source blockquote { margin: 12px 0; }
 .source a { overflow-wrap: anywhere; }
+.telegram-batch { overflow-wrap: anywhere; }
+.batch-actions { margin-block: 16px; }
+.batch-series { margin-top: 20px; }
+.batch-timeline { margin: 0; padding: 0; list-style: none; }
+.batch-timeline > li { border-top: 1px solid var(--rule); padding: 12px 0; }
+.batch-timeline .batch-reply { border-inline-start: 2px solid #879c7c; padding-inline-start: 14px; }
+.batch-timeline .meta { margin: 0; }
+.batch-timeline time { font-variant-numeric: tabular-nums; }
+.batch-timeline summary { min-height: 44px; padding-block: 9px; color: var(--accent); font-weight: 650; cursor: pointer; }
+.batch-timeline blockquote { margin: 6px 0 0; padding-inline-start: 14px; border-inline-start: 2px solid var(--rule); }
+.batch-timeline a { display: inline-block; padding-block: 5px; }
+.batch-options { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+.batch-options label { display: flex; align-items: flex-start; gap: 9px; min-height: 44px; padding-block: 8px; }
+.batch-options input { margin-top: .35em; flex: 0 0 auto; }
+.batch-comparison { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-block: 14px; }
+.batch-comparison.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.batch-comparison > section { border-top: 2px solid var(--accent); padding-top: 10px; }
+.batch-history > li { padding: 8px 0 12px; }
+@media (max-width: 760px) {
+  .batch-comparison.two { grid-template-columns: minmax(0, 1fr); }
+}
 .brief-filters {
   display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 24rem) auto;
   max-width: 46rem; align-items: end; margin-bottom: 16px;

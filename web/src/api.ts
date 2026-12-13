@@ -120,7 +120,10 @@ export function withQuery(path: string, values: Record<string, string | number |
 }
 
 export async function request<T>(
-  path: string, options: { method?: string; body?: unknown; csrf?: string; signal?: AbortSignal; keepalive?: boolean } = {},
+  path: string, options: {
+    method?: string; body?: unknown; csrf?: string; signal?: AbortSignal; keepalive?: boolean;
+    onHeaders?: (headers: Headers) => void;
+  } = {},
 ): Promise<T> {
   const { method, body, csrf, signal, keepalive } = options;
   const headers = new Headers();
@@ -134,6 +137,7 @@ export async function request<T>(
     const error = await response.json().catch(() => undefined);
     throw new ApiError(response.status, error?.detail);
   }
+  options.onHeaders?.(response.headers);
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
 
