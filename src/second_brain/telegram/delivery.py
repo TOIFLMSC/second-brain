@@ -42,13 +42,16 @@ from second_brain.telegram.bot_models import (
     PersonalBotDelivery,
     PersonalBotLink,
     PersonalBotPollHealth,
+    PersonalBotReceiptCode,
 )
+from second_brain.telegram.buttons import Markup, card_buttons
 
 router = APIRouter(prefix="/owner/telegram")
 POLL_HISTORY_WINDOW = timedelta(hours=24)
 CARD_CODE = re.compile(r"SB-[0-9A-F]{12}", re.IGNORECASE | re.ASCII)
+RECEIPT_CODE = re.compile(r"RD-[0-9A-F]{12}", re.IGNORECASE | re.ASCII)
 DeliveryState = Literal["queued", "sent", "unknown", "unavailable"]
-SendCard = Callable[[int, str], int]
+SendCard = Callable[[int, str, Markup | None], int]
 
 
 class BotSendUnknown(RuntimeError):
@@ -190,6 +193,11 @@ def dispatch_next(
 ) -> None:
     with factory.begin() as db:
         delivery_id = reserve_delivery(db, workspace_id, config, datetime.now(UTC))
+        reserved = db.get(PersonalBotDelivery, delivery_id) if delivery_id else None
+        markup = None
+        if reserved is not None:
+            content = db.get(ProposalContent, (reserved.workspace_id, reserved.idea_id, reserved.version))
+            markup = card_buttons(db, reserved, datetime.now(UTC), allow_decline=content is not None and content.missing_evidence is None)
     if delivery_id is None:
         return
 
@@ -199,7 +207,7 @@ def dispatch_next(
         if delivery is None:
             return
         try:
-            if _send_reserved(db, journal, link, delivery, send_card):
+            if _send_reserved(db, journal, link, delivery, send_card, markup):
                 return
         except BotSendUnknown:
             return
@@ -212,7 +220,7 @@ def dispatch_next(
 
 def _send_reserved(
     db: Session, journal: JournalConfig | None, link: PersonalBotLink | None,
-    delivery: PersonalBotDelivery, send_card: SendCard,
+    delivery: PersonalBotDelivery, send_card: SendCard, markup: Markup | None,
 ) -> bool:
     if link is None or link.link_id != delivery.link_id or link.chat_id is None:
         return False
@@ -237,7 +245,7 @@ def _send_reserved(
     with store.guard_epoch(snapshot.epoch):
         if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
             return False
-        message_id = send_card(link.chat_id, message)
+        message_id = send_card(link.chat_id, message, markup)
     delivery.state = "sent"
     delivery.message_id = message_id
     return True
@@ -255,25 +263,44 @@ def record_poll_success(db: Session, workspace_id: UUID, config: BotConfig, now:
 
 
 def visible_card(db: Session, journal: JournalConfig | None, delivery: PersonalBotDelivery) -> CardLocation | None:
-    idea = db.get(Idea, (delivery.workspace_id, delivery.idea_id))
+    return visible_reference(db, journal, delivery.workspace_id, delivery.idea_id, delivery.version)
+
+
+def visible_reference(
+    db: Session, journal: JournalConfig | None, workspace_id: UUID, idea_id: UUID, version: int,
+) -> CardLocation | None:
+    idea = db.get(Idea, (workspace_id, idea_id))
     if idea is None:
         return None
     lock_source(db, idea.workspace_id, idea.source_id)
-    store, snapshot = checked_journal(db, journal, delivery.workspace_id)
-    content = readable_content(db, journal, idea, delivery.version)
+    store, snapshot = checked_journal(db, journal, workspace_id)
+    content = readable_content(db, journal, idea, version)
     if content is None:
         return None
-    decision = db.get(Decision, (delivery.workspace_id, delivery.idea_id, delivery.version))
+    decision = db.get(Decision, (workspace_id, idea_id, version))
     try:
         with store.guard_epoch(snapshot.epoch):
-            scope = CaptureScope(delivery.workspace_id, content.source_id, content.policy_ref)
+            scope = CaptureScope(workspace_id, content.source_id, content.policy_ref)
             if not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
                 return CardLocation(
-                    idea_id=delivery.idea_id, version=delivery.version, title=content.title,
+                    idea_id=idea_id, version=version, title=content.title,
                     decision_id=decision.id if decision else None,
                 )
     except JournalUnavailable:
         return None
+    return None
+
+
+def receipt_code(db: Session, delivery: PersonalBotDelivery, version: int) -> str | None:
+    saved = db.get(PersonalBotReceiptCode, (delivery.id, version))
+    if saved is not None:
+        return saved.code
+    for _ in range(3):
+        code = db.scalar(insert(PersonalBotReceiptCode).values(
+            delivery_id=delivery.id, version=version, code=f"RD-{uuid4().hex[:12].upper()}",
+        ).on_conflict_do_nothing().returning(PersonalBotReceiptCode.code))
+        if code is not None:
+            return code
     return None
 
 
@@ -297,20 +324,33 @@ def card_code(
     code: Annotated[str, Query(max_length=15)],
 ) -> CardLocation:
     config = bot_config(request)
-    if config is not None and CARD_CODE.fullmatch(code):
+    if config is not None and (CARD_CODE.fullmatch(code) or RECEIPT_CODE.fullmatch(code)):
         lock_owner_session(db, identity.token_digest)
         link = confirmed(lock_link(db, identity.workspace_id, config), config)
         if link is not None:
-            saved = db.scalar(select(PersonalBotDelivery).where(
+            journal = settings_for(request).revocations
+            scopes = select(PersonalBotDelivery).where(
                 PersonalBotDelivery.workspace_id == identity.workspace_id, PersonalBotDelivery.bot_id == config.bot_id,
-                PersonalBotDelivery.link_id == link.link_id, PersonalBotDelivery.code == code.upper(),
-            ))
-            if saved is not None:
-                location = visible_card(db, settings_for(request).revocations, saved)
-                if location is not None:
-                    active_owner_session(db, identity.token_digest)
-                    response.headers["Cache-Control"] = "no-store"
-                    return location
+                PersonalBotDelivery.link_id == link.link_id,
+            )
+            location = None
+            if CARD_CODE.fullmatch(code):
+                saved = db.scalar(scopes.where(PersonalBotDelivery.code == code.upper()))
+                if saved is not None:
+                    location = visible_card(db, journal, saved)
+            else:
+                alias = db.scalar(select(PersonalBotReceiptCode).where(
+                    PersonalBotReceiptCode.code == code.upper(),
+                    scopes.where(PersonalBotDelivery.id == PersonalBotReceiptCode.delivery_id).exists(),
+                ))
+                if alias is not None:
+                    entry = db.get(PersonalBotDelivery, alias.delivery_id)
+                    if entry is not None:
+                        location = visible_reference(db, journal, identity.workspace_id, entry.idea_id, alias.version)
+            if location is not None:
+                active_owner_session(db, identity.token_digest)
+                response.headers["Cache-Control"] = "no-store"
+                return location
     raise HTTPException(404, "Card unavailable")
 
 

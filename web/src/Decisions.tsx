@@ -5,7 +5,7 @@ import type { Decision, Idea, TelegramCard } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad } from "./state";
 
-const cardCode = /^SB-[0-9A-F]{12}$/i;
+const cardCode = /^(?:SB|RD)-[0-9A-F]{12}$/i;
 
 export function DecisionJournal({ query }: { query: URLSearchParams }) {
   const { go } = useNavigation();

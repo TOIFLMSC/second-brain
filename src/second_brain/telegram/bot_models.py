@@ -89,6 +89,7 @@ class PersonalBotDelivery(Base):
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    observed_card_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class PersonalBotPollHealth(Base):
@@ -107,3 +108,53 @@ class PersonalBotPollHealth(Base):
     last_success: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     gap_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     gap_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PersonalBotAction(Base):
+    __tablename__ = "personal_bot_actions"
+    __table_args__ = (Index("personal_bot_action_expiry", "delivery_id", "expires_at"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    delivery_id: Mapped[UUID] = mapped_column(ForeignKey("personal_bot_deliveries.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(24))
+    version: Mapped[int]
+    draft_id: Mapped[UUID | None]
+    step: Mapped[int | None]
+    choice: Mapped[int | None]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PersonalBotDraft(Base):
+    __tablename__ = "personal_bot_drafts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "idea_id", "version"],
+            ["proposal_contents.workspace_id", "proposal_contents.idea_id", "proposal_contents.version"],
+            ondelete="CASCADE",
+        ),
+        Index("personal_bot_draft_expiry", "workspace_id", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    delivery_id: Mapped[UUID] = mapped_column(ForeignKey("personal_bot_deliveries.id", ondelete="CASCADE"), unique=True)
+    workspace_id: Mapped[UUID]
+    idea_id: Mapped[UUID]
+    version: Mapped[int]
+    stage: Mapped[str] = mapped_column(String(12))
+    step: Mapped[int]
+    prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    reason: Mapped[str | None] = mapped_column(String(2000))
+    constraint_index: Mapped[int | None]
+    return_condition: Mapped[str | None] = mapped_column(String(2000))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PersonalBotReceiptCode(Base):
+    __tablename__ = "personal_bot_receipt_codes"
+    __table_args__ = (UniqueConstraint("code", name="one_personal_receipt_code"),)
+
+    delivery_id: Mapped[UUID] = mapped_column(
+        ForeignKey("personal_bot_deliveries.id", ondelete="CASCADE"), primary_key=True,
+    )
+    version: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    code: Mapped[str] = mapped_column(String(15))

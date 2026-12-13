@@ -39,7 +39,7 @@ To turn off the pilot, stop the reader and restart the owner API without the two
 
 ## Personal bot pairing
 
-Personal pairing and proposal delivery use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic. Replying to a card and recording a refusal inside the bot remain subsequent steps.
+Personal pairing, proposal delivery and decisions use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic. Personal note and screenshot intake and prior-decision lookup from the chat remain subsequent steps.
 
 1. Apply the latest migration and rerun `python tools/grant_db_runtime.py`.
 2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
@@ -60,3 +60,13 @@ The system commits one attempt before calling `sendMessage`. A crash or uncertai
 The same panel shows possible Bot API gaps longer than 24 hours independently of the registered sources' last verified reader check. The outage can remain visible after polling recovers. [Telegram update retention](https://core.telegram.org/bots/api#getting-updates)
 
 Exercise the lost acknowledgement and keyboard search locally with `uv run --frozen pytest tests/test_personal_delivery.py` and `pnpm --dir web exec playwright test personal-delivery.spec.ts` using the same disposable database and browser setup as pairing.
+
+## Review a card in Telegram
+
+Use **Посмотреть основание** for the exact edition and **Ещё** for its Web journal code. When the evidence supports a decision, **Отклонить** opens the reason prompt. Reply to that message or select a constraint from the confirmed project. Reply to the next prompt with the return condition. Review both values, then select **Сохранить отказ**. A new edition requires a comparison and a new confirmation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
+
+The bot and Web use one decision per edition. Concurrent confirmed actions return the receipt that was saved first. Replayed updates do not repeat the write. A new press of a confirmed button reads the same receipt while its evidence is available. The card code and the receipt code after a rebase resolve only through the issuing pairing and an active owner Web session.
+
+Card buttons have a seven-day lifetime. Draft steps use a 30-minute rolling lifetime and require a reply to the current bot message. If the bot cannot confirm delivery of a reply prompt, open **Отклонить** again to replace that prompt. Unlinking or restoring clears the draft. Revoked evidence blocks future reads and actions.
+
+Run `uv run --frozen pytest tests/test_personal_actions.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` for the synthetic Telegram and real Web acceptance path.

@@ -1,0 +1,88 @@
+import { expect, test } from "@playwright/test";
+
+test("shares one receipt when an owner confirms in Telegram and Web together", async ({ page }) => {
+  const session = await page.request.post("/session", { data: { passphrase: "synthetic browser fixture phrase" } });
+  expect(session.status()).toBe(201);
+  const headers = { "X-CSRF-Token": (await session.json()).csrf_token };
+  const post = async (path: string, data?: unknown, expected = 200) => {
+    const response = await page.request.post(path, { headers, data });
+    expect(response.status(), await response.text()).toBe(expected);
+    return response.json();
+  };
+  const user = { id: 3202, is_bot: false };
+  const chat = { id: 3203, type: "private" };
+  const pairing = await post("/owner/telegram/connection", undefined, 201);
+  const challenge = new URL(pairing.url).searchParams.get("start");
+  await post("/testing/personal-bot-update", { update_id: 810, message: {
+    from: user, chat, text: `/start ${challenge}`,
+  } });
+  await post("/owner/telegram/connection/confirm", { link_id: pairing.link_id });
+  const project = await post("/projects", {
+    name: "Совместное решение", question: "Переносятся ли исключения?", constraints: ["Проверить два часовых пояса"],
+  }, 201);
+  await post(`/projects/${project.id}/confirm`, undefined, 201);
+  const source = await post("/testing/personal-delivery-source");
+  const capture = await post("/captures", {
+    ...source, project_id: project.id, external_key: "synthetic-cross-channel", delivery_key: crypto.randomUUID(),
+    source_order: 1, occurred_at: new Date().toISOString(), origin: "https://example.test/decision-delivery",
+    operation: "analyze", owner_selected: true, note: "Два исключения сохранились в первом опыте.",
+  }, 201);
+  const title = "Исключения при переносе повторяющихся записей";
+  const proposal = await post("/testing/proposals", {
+    capture_id: capture.capture_id, project_id: project.id, title,
+    summary: "Проверить экспорт исключений при смене часового пояса.", next_step: "Сравнить два экспорта.",
+  }, 201);
+  await post("/owner/telegram/deliveries", { recipient_id: user.id, proposal_id: proposal.proposal_id, version: 1 }, 202);
+
+  let updateId = 810;
+  const run = (payload?: unknown) => post("/testing/personal-buttons", { updates: payload ? [payload] : [] });
+  type TelegramMessage = { message_id: number; text: string; reply_markup: {
+    inline_keyboard?: { text: string; callback_data: string }[][]; force_reply?: boolean;
+  } | null };
+  const [card]: TelegramMessage[] = (await run()).messages;
+  expect(card.text).toContain(title);
+  const callback = (message: TelegramMessage, label: string) => {
+    const entry = message.reply_markup?.inline_keyboard?.flat().find((button) => button.text === label);
+    if (!entry) throw new Error(`Missing Telegram button ${label}`);
+    const id = ++updateId;
+    return { update_id: id, callback_query: { id: `synthetic-callback-${id}`, from: user, data: entry.callback_data, message } };
+  };
+  const basis = await run(callback(card, "Посмотреть основание"));
+  expect(basis.callbacks).toHaveLength(1);
+  expect(basis.messages[0].text).toContain("Два исключения сохранились");
+  const started = await run(callback(card, "Отклонить"));
+  const causePrompt = started.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
+  expect(causePrompt.text).toBe("Почему отклоняете предложение?");
+  const reply = (prompt: TelegramMessage, text: string) => run({
+    update_id: ++updateId, message: { from: user, chat, reply_to_message: prompt, text },
+  });
+  const condition = await reply(causePrompt, "Причина из Telegram");
+  const conditionPrompt = condition.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
+  expect(conditionPrompt.text).toBe("Когда вернуться к предложению?");
+  const review = await reply(conditionPrompt, "После проверки исключений");
+  const reviewMessage: TelegramMessage = review.messages.at(-1);
+  expect(reviewMessage.text).toContain("Причина из Telegram");
+
+  await page.goto(`/?view=idea&id=${proposal.idea_id}&version=1`);
+  await page.getByRole("button", { name: "Отклонить предложение" }).click();
+  await page.getByLabel("Причина", { exact: true }).fill("Причина из Web");
+  await page.getByLabel("Когда вернуться к предложению").fill("После сравнения экспортов");
+  const decisionResponse = page.waitForResponse((response) => response.request().method() === "POST"
+    && new URL(response.url()).pathname === "/decisions");
+  const [botResult] = await Promise.all([
+    run(callback(reviewMessage, "Сохранить отказ")), page.getByRole("button", { name: "Сохранить отказ" }).click(),
+  ]);
+  const webReceipt = await (await decisionResponse).json();
+  expect(botResult.messages.map((message: TelegramMessage) => message.text).join("\n")).toContain(webReceipt.id);
+  expect(botResult.messages.map((message: TelegramMessage) => message.text).join("\n")).toContain(webReceipt.reason);
+  await expect(page.getByText(webReceipt.reason, { exact: true })).toBeVisible();
+  const repeated = await run(callback(reviewMessage, "Сохранить отказ"));
+  expect(repeated.messages.map((message: TelegramMessage) => message.text).join("\n")).toContain(webReceipt.id);
+  expect((await (await page.request.get("/decisions")).json()).filter((row: { idea_id: string }) => row.idea_id === proposal.idea_id))
+    .toEqual([webReceipt]);
+  await post(`/sources/${source.source_id}/revoke`);
+  const unlinked = await page.request.delete("/owner/telegram/connection", {
+    headers, data: { link_id: pairing.link_id, action: "unlink" },
+  });
+  expect(unlinked.status()).toBe(204);
+});

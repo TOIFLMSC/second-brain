@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import ClassVar
@@ -38,6 +39,7 @@ SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
 GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
 PASSPHRASE = "synthetic browser fixture phrase"
 PERSONAL_BOT = BotConfig(3201, "fixture_personal_brain_bot", 3202)
+PERSONAL_MESSAGES = count(1000)
 
 
 class FixtureClock(datetime):
@@ -193,6 +195,45 @@ def main() -> None:
                     ).poll_once()
                 return {"replies": replies}
 
+            @app.post("/testing/personal-buttons", include_in_schema=False)
+            def personal_buttons(body: dict, _: MutationIdentity) -> dict[str, list]:
+                messages = []
+                callbacks = []
+
+                def poll(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/getUpdates"):
+                        return httpx.Response(200, json={"ok": True, "result": body.get("updates", [])})
+                    if request.url.path.endswith("/answerCallbackQuery"):
+                        callbacks.append(json.loads(request.content))
+                        return httpx.Response(200, json={"ok": True, "result": True})
+                    return httpx.Response(404)
+
+                async def send(request: httpx.Request) -> httpx.Response:
+                    payload = json.loads(request.content)
+                    sent = {
+                        "message_id": next(PERSONAL_MESSAGES), "text": payload["text"],
+                        "chat": {"id": payload["chat_id"], "type": "private"},
+                        "from": {"id": PERSONAL_BOT.bot_id, "is_bot": True},
+                        "reply_markup": payload.get("reply_markup"),
+                    }
+                    messages.append(sent)
+                    return httpx.Response(200, json={"ok": True, "result": sent})
+
+                origin = "https://api.telegram.org/synthetic/"
+                with httpx.Client(base_url=origin, transport=httpx.MockTransport(poll)) as client, asyncio.Runner() as runner:
+                    async_client = httpx.AsyncClient(base_url=origin, transport=httpx.MockTransport(send))
+                    try:
+                        def outbound(chat_id: int, message: str, markup: dict | None) -> int:
+                            return runner.run(send_proposal_card(async_client, chat_id, message, markup))
+
+                        PersonalBotPoller(
+                            app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
+                            journal=settings.revocations, send_card=outbound,
+                        ).poll_once()
+                    finally:
+                        runner.run(async_client.aclose())
+                return {"messages": messages, "callbacks": callbacks}
+
             @app.post("/testing/personal-card-lost-ack", include_in_schema=False)
             def personal_card_lost_ack(_: MutationIdentity) -> dict[str, list[str]]:
                 messages = []
@@ -206,8 +247,8 @@ def main() -> None:
                         base_url="https://api.telegram.org/synthetic/", transport=httpx.MockTransport(emulate),
                     )
                     try:
-                        def send(chat_id: int, message: str) -> int:
-                            return runner.run(send_proposal_card(async_client, chat_id, message))
+                        def send(chat_id: int, message: str, markup: dict | None) -> int:
+                            return runner.run(send_proposal_card(async_client, chat_id, message, markup))
 
                         dispatch_next(app.state.session_factory, settings.revocations, workspace_id, PERSONAL_BOT, send)
                     finally:

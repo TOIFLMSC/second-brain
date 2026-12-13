@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -23,7 +23,12 @@ from second_brain.auth import (
 from second_brain.db import Db, OwnerSession
 from second_brain.settings import Settings
 from second_brain.telegram.bot_config import MAX_TELEGRAM_ID, BotConfig
-from second_brain.telegram.bot_models import PersonalBotLink, PersonalBotUpdate
+from second_brain.telegram.bot_models import (
+    PersonalBotDelivery,
+    PersonalBotDraft,
+    PersonalBotLink,
+    PersonalBotUpdate,
+)
 
 LINK_WINDOW = timedelta(minutes=10)
 UPDATE_HISTORY = timedelta(days=2)
@@ -41,16 +46,39 @@ class BotChat(BaseModel):
     type: str
 
 
+MessageId = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+
+
+class BotMessageReference(BaseModel):
+    message_id: MessageId
+    sender: BotUser | None = Field(default=None, alias="from")
+
+
 class BotMessage(BaseModel):
     sender: BotUser | None = Field(default=None, alias="from")
     chat: BotChat
     text: str | None = None
     forward_origin: object = None
+    reply_to_message: BotMessageReference | None = None
+
+
+class BotCallbackMessage(BotMessageReference):
+    chat: BotChat
+    reply_markup: dict[str, object] | None = None
+    forward_origin: object = None
+
+
+class BotCallback(BaseModel):
+    id: Annotated[str, Field(min_length=1, max_length=128)]
+    sender: BotUser = Field(alias="from")
+    message: BotCallbackMessage | None = None
+    data: str | None = None
 
 
 class BotUpdate(BaseModel):
     update_id: Annotated[int, Field(strict=True, ge=0, lt=2**63 - 1)]
     message: BotMessage | None = None
+    callback_query: BotCallback | None = None
 
 
 class LinkView(BaseModel):
@@ -226,6 +254,11 @@ def unlink(body: UnlinkRequest, db: Db, identity: MutationIdentity, request: Req
             or (body.action == "cancel" and link.session_digest != identity.token_digest)
         ):
             raise HTTPException(409, "Personal Telegram link changed")
+        deliveries = select(PersonalBotDelivery.id).where(
+            PersonalBotDelivery.workspace_id == identity.workspace_id, PersonalBotDelivery.bot_id == config.bot_id,
+            PersonalBotDelivery.link_id == link.link_id,
+        )
+        db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.delivery_id.in_(deliveries)))
         db.delete(link)
         db.commit()
     return Response(status_code=204, headers={"Cache-Control": "no-store"})

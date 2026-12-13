@@ -19,12 +19,14 @@ from second_brain.revocation_journal import JournalConfig
 from second_brain.settings import Settings
 from second_brain.telegram.bot import BotUpdate, receive_start
 from second_brain.telegram.bot_config import BotConfig
+from second_brain.telegram.buttons import Markup
 from second_brain.telegram.delivery import (
     BotSendUnknown,
     SendCard,
     dispatch_next,
     record_poll_success,
 )
+from second_brain.telegram.interactions import cleanup_expired, deliver_effect, process_interaction
 
 OFFSET_WINDOW_SECONDS = 24 * 60 * 60
 UPDATES = TypeAdapter(list[BotUpdate])
@@ -41,6 +43,8 @@ class BotTransport(Protocol):
     def updates(self, offset: int | None) -> list[BotUpdate]: ...
 
     def pairing_received(self, chat_id: int) -> None: ...
+
+    def answer_callback(self, callback_id: str, message: str | None) -> None: ...
 
 
 class TelegramBotAPI:
@@ -66,7 +70,7 @@ class TelegramBotAPI:
             raise BotTransportError("Telegram Bot API account differs from configuration")
 
     def updates(self, offset: int | None) -> list[BotUpdate]:
-        payload: dict[str, object] = {"timeout": 25, "allowed_updates": ["message"]}
+        payload: dict[str, object] = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = offset
         try:
@@ -77,14 +81,25 @@ class TelegramBotAPI:
     def pairing_received(self, chat_id: int) -> None:
         self.call("sendMessage", {"chat_id": chat_id, "text": CONFIRM_IN_WEB, "protect_content": True})
 
+    def answer_callback(self, callback_id: str, message: str | None) -> None:
+        payload: dict[str, object] = {"callback_query_id": callback_id}
+        if message is not None:
+            payload["text"] = message
+        self.call("answerCallbackQuery", payload)
 
-async def send_proposal_card(client: httpx.AsyncClient, chat_id: int, message: str) -> int:
+
+async def send_proposal_card(
+    client: httpx.AsyncClient, chat_id: int, message: str, markup: Markup | None = None,
+) -> int:
+    payload: dict[str, object] = {
+        "chat_id": chat_id, "text": message, "protect_content": True,
+        "link_preview_options": {"is_disabled": True},
+    }
+    if markup is not None:
+        payload["reply_markup"] = markup
     try:
         async with asyncio.timeout(CARD_SEND_SECONDS):
-            reply = await client.post("sendMessage", json={
-                "chat_id": chat_id, "text": message, "protect_content": True,
-                "link_preview_options": {"is_disabled": True},
-            })
+            reply = await client.post("sendMessage", json=payload)
             data = reply.json()
     except (httpx.HTTPError, TimeoutError, ValueError):
         raise BotSendUnknown("Could not confirm Telegram card delivery") from None
@@ -123,7 +138,22 @@ class PersonalBotPoller:
         offset_until = monotonic() + OFFSET_WINDOW_SECONDS
         with self.factory.begin() as db:
             record_poll_success(db, self.workspace_id, self.config, datetime.now(UTC))
+            cleanup_expired(db, self.workspace_id, self.config, datetime.now(UTC))
         for update in sorted(batch, key=lambda event: event.update_id):
+            if update.callback_query is not None or (update.message is not None and update.message.reply_to_message is not None):
+                result = process_interaction(
+                    self.factory, self.journal, self.workspace_id, self.config, update, datetime.now(UTC),
+                )
+                self.offset = update.update_id + 1
+                self.offset_until = offset_until
+                if update.callback_query is not None:
+                    try:
+                        self.transport.answer_callback(update.callback_query.id, result.answer)
+                    except BotTransportError:
+                        log.warning("Telegram did not acknowledge the callback response")
+                if result.effect is not None and self.send_card is not None:
+                    deliver_effect(self.factory, self.journal, self.workspace_id, self.config, result.effect, self.send_card)
+                continue
             with self.factory.begin() as db:
                 chat_id = receive_start(db, self.workspace_id, self.config, update, datetime.now(UTC))
             self.offset = update.update_id + 1
@@ -161,8 +191,8 @@ def main() -> None:
                 transport.verify_identity(config)
                 sender = httpx.AsyncClient(base_url=client.base_url, trust_env=False, follow_redirects=False)
                 try:
-                    def send_card(chat_id: int, message: str) -> int:
-                        return runner.run(send_proposal_card(sender, chat_id, message))
+                    def send_card(chat_id: int, message: str, markup: Markup | None) -> int:
+                        return runner.run(send_proposal_card(sender, chat_id, message, markup))
 
                     poller = PersonalBotPoller(
                         sessionmaker(engine), workspace_id, config, transport,

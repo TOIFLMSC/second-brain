@@ -249,5 +249,5 @@ def test_bot_api_verifies_account_and_uses_only_allowed_update_type():
         events = api.updates(49)
         assert [(event.update_id, event.message) for event in events] == [(49, None)]
         api.pairing_received(CHAT)
-    assert calls[-2] == ("getUpdates", {"timeout": 25, "allowed_updates": ["message"], "offset": 49})
+    assert calls[-2] == ("getUpdates", {"timeout": 25, "allowed_updates": ["message", "callback_query"], "offset": 49})
     assert calls[-1][0] == "sendMessage" and calls[-1][1]["protect_content"] is True

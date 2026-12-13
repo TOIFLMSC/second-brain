@@ -8,15 +8,21 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.auth import MutationIdentity, OwnerIdentity
+from second_brain.auth import (
+    MutationIdentity,
+    OwnerIdentity,
+    active_owner_session,
+    lock_owner_session,
+)
 from second_brain.db import Db, ProjectSnapshot
 from second_brain.decision_models import Decision, DecisionDetail, Idea, Proposal, ProposalContent
 from second_brain.ideas import Description, idea_proposals, readable_content, settings_for
+from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import lock_project, require_active_project
 from second_brain.proposal_store import current_grounded_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
-from second_brain.source_access import lock_source
+from second_brain.source_access import load_grant, lock_source
 
 router = APIRouter(prefix="/decisions")
 
@@ -130,11 +136,22 @@ def verify_repeat(
 def decline_proposal(
     body: DeclineRequest, db: Db, identity: MutationIdentity, request: Request, response: Response
 ) -> DecisionView:
-    result, created = record_decline(db, settings_for(request).revocations, identity.workspace_id, body)
+    config = settings_for(request).revocations
+    lock_owner_session(db, identity.token_digest)
+    journal, snapshot = checked_journal(db, config, identity.workspace_id)
+    result, created = record_decline(db, config, identity.workspace_id, body)
+    content = db.get(ProposalContent, (identity.workspace_id, result.idea_id, result.version))
+    if content is None:
+        raise HTTPException(404, "Proposal unavailable")
+    scope = CaptureScope(identity.workspace_id, content.source_id, content.policy_ref)
+    with journal.guard_epoch(snapshot.epoch):
+        active_owner_session(db, identity.token_digest)
+        if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
+            raise HTTPException(404, "Proposal unavailable")
+        if created:
+            db.commit()
     response.headers["Cache-Control"] = "no-store"
-    if created:
-        db.commit()
-    else:
+    if not created:
         response.status_code = 200
     return result
 
@@ -176,6 +193,9 @@ def record_decline(
         raise HTTPException(409, {"code": "stale_evidence"})
     if body.project_constraint_index is not None:
         snapshot_constraint(db, idea, body.project_constraint_index)
+    previous = db.get(Decision, (workspace_id, idea.id, proposal.version))
+    if previous is not None:
+        return view_decision(db, previous, idea, content), False
 
     receipt = db.scalar(
         insert(Decision).values(

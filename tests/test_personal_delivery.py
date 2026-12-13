@@ -45,7 +45,7 @@ def queue(prepared):
 
 def drain(prepared, send):
     client, _, engine, workspace, *_ = prepared
-    dispatch_next(sessionmaker(engine), client.app.state.settings.revocations, workspace, BOT, send)
+    dispatch_next(sessionmaker(engine), client.app.state.settings.revocations, workspace, BOT, lambda chat, text, _: send(chat, text))
 
 
 def test_unknown_ack_is_one_attempt_and_card_opens_same_edition(prepared):
