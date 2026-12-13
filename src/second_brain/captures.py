@@ -187,7 +187,7 @@ def capture(
                 binding = db.get(TelegramBinding, (target.workspace_id, target.source_id))
                 policy = snapshot.retention[-1] if snapshot.retention else None
                 if (
-                    restriction is None or binding is None
+                    restriction is None or binding is None or binding.username is None
                     or policy is None or (policy.version, policy.rules.digest)
                     != (restriction.retention_version, restriction.retention_digest)
                     or str(envelope.origin) != f"https://t.me/{binding.username.lower()}/{pilot.message_id}"

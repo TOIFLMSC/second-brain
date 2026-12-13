@@ -134,6 +134,8 @@ def read_approval(path: Path) -> PilotApproval:
 
 
 def source_scope(binding: TelegramBinding, starts_at: datetime, expires_at: datetime) -> PilotSourceScope:
+    if binding.username is None:
+        raise ValueError("This approval requires a public Telegram source")
     return PilotSourceScope.model_validate({
         "username": binding.username.lower(), "peer_kind": binding.peer_kind, "role": binding.role,
         "topic_id": binding.topic_id, "owner_id": binding.owner_id,

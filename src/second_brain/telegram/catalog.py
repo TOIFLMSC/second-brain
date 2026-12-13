@@ -9,15 +9,18 @@ from secrets import token_urlsafe
 from time import monotonic
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from telethon import functions, types, utils
 
-from second_brain.telegram.directory import MAX_TOPIC_ID, DirectoryError
+from second_brain.telegram.directory import MAX_TOPIC_ID, DirectoryError, ResolvedSource
 from second_brain.telegram.mtproto_directory import MtprotoDirectory, public_usernames
+from second_brain.telegram.normalize import Peer, Role, public_handle
+from second_brain.telegram.normalize import PeerKind as SourcePeerKind
 
 PAGE_SIZE = 40
 CURSOR_TTL = 300
 MAX_ENTRIES = 512
+MAX_SELECTION = 12
 PeerKind = Literal["channel", "supergroup"]
 PeerId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
 CursorValue = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{32}$")]
@@ -37,6 +40,32 @@ class CatalogPeer(BaseModel):
 
 class TopicsRequest(CatalogPeer):
     cursor: CursorValue | None = None
+
+
+class CatalogScope(CatalogPeer):
+    username: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{3,31}$")] | None
+    topic_id: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")] | None
+
+    @field_validator("topic_id")
+    @classmethod
+    def valid_topic(cls, value: str | None) -> str | None:
+        if value is not None and int(value) > MAX_TOPIC_ID:
+            raise ValueError("Invalid Telegram topic identifier")
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def canonical_username(cls, value: str | None) -> str | None:
+        return public_handle(value) if value is not None else None
+
+
+class CatalogVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sources: list[CatalogScope] = Field(min_length=1, max_length=MAX_SELECTION)
+
+
+class VerifiedCatalog(BaseModel):
+    sources: list[ResolvedSource]
 
 
 class CatalogItem(CatalogPeer):
@@ -62,16 +91,23 @@ class TopicsPage(BaseModel):
 
 
 class CatalogError(Exception):
-    def __init__(self, status: int, code: str, *, retry_after: int | None = None) -> None:
+    def __init__(
+        self, status: int, code: str, *, retry_after: int | None = None, scope: CatalogScope | None = None,
+    ) -> None:
         super().__init__(code)
         self.status = status
         self.code = code
         self.retry_after = retry_after
+        self.scope = scope
 
     def detail(self) -> dict[str, str | int]:
         detail: dict[str, str | int] = {"code": self.code}
         if self.retry_after is not None:
             detail["retry_after"] = self.retry_after
+        if self.scope is not None:
+            detail.update(peer_id=self.scope.peer_id, peer_kind=self.scope.peer_kind)
+            if self.scope.topic_id is not None:
+                detail["topic_id"] = self.scope.topic_id
         return detail
 
 
@@ -104,10 +140,13 @@ def item_for(channel: types.Channel) -> CatalogItem | None:
         return None
     usernames = public_usernames(channel)
     username = usernames[0] if usernames else None
+    forum = bool(channel.megagroup and channel.forum)
+    if username is None and not forum:
+        return None
     return CatalogItem(
         peer_id=str(channel.id), peer_kind="supergroup" if channel.megagroup else "channel",
         title=channel.title.replace("\0", "").strip()[:160], username=username,
-        public=username is not None, forum=bool(channel.megagroup and channel.forum),
+        public=username is not None, forum=forum,
     )
 
 
@@ -124,14 +163,17 @@ class TelegramCatalog:
         try:
             return await self.directory.call(request)
         except DirectoryError as error:
-            if error.reason == "rate_limited":
-                seconds = max(1, ceil(self.directory.retry_after - monotonic()))
-                raise CatalogError(429, "telegram_rate_limited", retry_after=seconds) from None
-            if error.reason == "not_public":
-                raise CatalogError(404, "telegram_catalog_source_unavailable") from None
-            if error.reason == "session_expired":
-                raise CatalogError(503, "telegram_session_unavailable") from None
-            raise CatalogError(503, "telegram_catalog_unavailable") from None
+            raise self.catalog_error(error) from None
+
+    def catalog_error(self, error: DirectoryError) -> CatalogError:
+        if error.reason == "rate_limited":
+            seconds = max(1, ceil(self.directory.retry_after - monotonic()))
+            return CatalogError(429, "telegram_rate_limited", retry_after=seconds)
+        if error.reason == "not_public":
+            return CatalogError(404, "telegram_catalog_source_unavailable")
+        if error.reason == "session_expired":
+            return CatalogError(503, "telegram_session_unavailable")
+        return CatalogError(503, "telegram_catalog_unavailable")
 
     def offset(self, token: str, binding: tuple[str, ...]) -> DialogOffset | TopicOffset:
         record = self.cursors.get(token)
@@ -237,6 +279,45 @@ class TelegramCatalog:
             ]
             next_position = forum_offset(result, position)
             return TopicsPage(topics=topics, next_cursor=self.token(binding, next_position) if next_position else None)
+
+    async def verify(self, request: CatalogVerification) -> VerifiedCatalog:
+        sources = []
+        async with self.lock:
+            for selection in request.sources:
+                try:
+                    sources.append(await self.verify_selection(selection))
+                except CatalogError as error:
+                    if error.status in (404, 409):
+                        raise CatalogError(409, "registration_scope_unavailable", scope=selection) from None
+                    raise
+        return VerifiedCatalog(sources=sources)
+
+    async def verify_selection(self, selection: CatalogScope) -> ResolvedSource:
+        unavailable = CatalogError(409, "registration_scope_unavailable", scope=selection)
+        item, address = await self.refresh_peer(selection)
+        topic_id = int(selection.topic_id) if selection.topic_id is not None else None
+        if (item.username.casefold() if item.username is not None else None) != selection.username:
+            raise unavailable
+        if topic_id is not None and not item.forum:
+            raise unavailable
+        try:
+            if selection.username is not None:
+                found = await self.directory.resolve(selection.username, topic_id=topic_id)
+                if found.peer.id != address.channel_id or found.peer.kind.value != item.peer_kind:
+                    raise unavailable
+                if topic_id is not None and not any(topic.id == topic_id for topic in found.topics):
+                    raise unavailable
+                return found
+            if topic_id is None or not item.forum:
+                raise unavailable
+            topics = await self.directory.forum_topics(address, topic_id)
+            if not any(topic.id == topic_id for topic in topics):
+                raise unavailable
+            # Membership permits metadata discovery. Processing authorization is separate.
+            peer = Peer(address.channel_id, "", SourcePeerKind.SUPERGROUP, public=False, forum=True)
+            return ResolvedSource(peer, item.title, (Role.COLLECTION,), topics=topics)
+        except DirectoryError as error:
+            raise self.catalog_error(error) from None
 
 
 def dialog_offset(result: types.messages.Dialogs | types.messages.DialogsSlice, entities: dict) -> DialogOffset | None:

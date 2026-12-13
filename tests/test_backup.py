@@ -416,3 +416,8 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                         "'EXECUTE')"
                     )
                 )
+                assert not conn.scalar(text(
+                    "SELECT has_function_privilege('sb_runtime', "
+                    "'public.register_telegram_source(uuid,uuid,uuid,bigint,text,text,text,boolean,text,bigint,bigint,jsonb,timestamptz)', "
+                    "'EXECUTE')"
+                ))

@@ -1,14 +1,18 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import IntegrityError
 from telethon import errors, functions, types
 from test_access import bind, client_for
-from test_sources import FixtureDirectory
+from test_sources import FixtureDirectory, grant, input_for
 
+from second_brain import telegram_catalog
 from second_brain.capture_models import Source
 from second_brain.telegram import catalog as catalog_module
 from second_brain.telegram import mtproto_directory
@@ -66,8 +70,22 @@ class CatalogRpc:
                 [dialog(forum, 10)], [types.Message(10, forum, STAMP, "Forum preview fixture")], [FORUM], [],
             )
         if isinstance(request, functions.channels.GetChannelsRequest):
+            if request.id == [types.InputChannel(PUBLIC.id, PUBLIC.access_hash)]:
+                return types.messages.Chats([PUBLIC])
             assert request.id == [types.InputChannel(FORUM.id, FORUM.access_hash)]
             return types.messages.Chats([FORUM] if self.member else [])
+        if isinstance(request, functions.contacts.ResolveUsernameRequest):
+            assert request.username == "fixture_releases"
+            return types.contacts.ResolvedPeer(types.PeerChannel(PUBLIC.id), [PUBLIC], [])
+        if isinstance(request, functions.channels.GetFullChannelRequest):
+            assert request.channel == types.InputChannel(PUBLIC.id, PUBLIC.access_hash)
+            full = types.ChannelFull(PUBLIC.id, "Fixture", 0, 0, 0, types.PhotoEmpty(1), types.PeerNotifySettings(), [], 90)
+            return types.messages.ChatFull(full, [PUBLIC], [])
+        if isinstance(request, functions.messages.GetForumTopicsByIDRequest):
+            assert request.peer == types.InputPeerChannel(FORUM.id, FORUM.access_hash)
+            topic_id, = request.topics
+            topics = [topic(topic_id, "AI releases")] if topic_id in (21, 22) else []
+            return types.messages.ForumTopics(len(topics), topics, [], [], [], 0)
         if isinstance(request, functions.messages.GetForumTopicsRequest):
             assert request.peer == types.InputPeerChannel(FORUM.id, FORUM.access_hash)
             if request.offset_topic == 0:
@@ -209,3 +227,111 @@ def test_owner_catalog_is_read_only_across_the_reader_bridge(database_url, monke
                 assert conn.scalar(select(func.count()).select_from(Source)) == 0
         finally:
             engine.dispose()
+
+
+def test_catalog_batch_replays_one_mixed_receipt_and_keeps_private_topics_denied(capture_context, monkeypatch):
+    monkeypatch.setattr(catalog_module, "PAGE_SIZE", 2)
+    owner, headers, _, _ = capture_context
+    rpc = CatalogRpc()
+    bridge = Bridge(8760, "0" * 64)
+    route = "/sources/catalog/registrations"
+    public = {"peer_id": "11", "peer_kind": "channel", "username": "fixture_releases", "topic_id": None}
+    closed = {"peer_id": "12", "peer_kind": "supergroup", "username": None, "topic_id": "22"}
+    request_id = str(uuid4())
+    command = {"request_id": request_id, "sources": [public, closed, {**closed, "topic_id": "21"}]}
+    with TestClient(build_reader(
+        owner.app.state.settings, bridge, directory=FixtureDirectory(),
+        catalog=TelegramCatalog(MtprotoDirectory(rpc, DIRECT.id)),
+    ), base_url=bridge.url) as reader:
+        def send(request):
+            return reader.request(request.method, request.url.path, headers=request.headers, content=request.content)
+
+        owner.app.state.source_directory = RemoteDirectory(bridge, transport=httpx.MockTransport(send))
+        assert reader.post("/catalog/verify", json={"sources": [closed]}).status_code == 401
+        assert owner.post(route, json=command).status_code == 403
+        assert owner.get(f"{route}/{request_id}").status_code == 404
+        listing = owner.post("/sources/catalog", headers=headers, json={}).json()
+        assert owner.post("/sources/catalog", headers=headers, json={"cursor": listing["next_cursor"]}).status_code == 200
+
+        changed = {"request_id": request_id, "sources": [public, {**closed, "topic_id": "999"}]}
+        unavailable = owner.post(route, headers=headers, json=changed)
+        assert unavailable.status_code == 409, unavailable.text
+        assert unavailable.json()["detail"] == {
+            "code": "registration_scope_unavailable", "peer_id": "12", "peer_kind": "supergroup", "topic_id": "999",
+        }
+        assert owner.get("/sources").json() == []
+        assert owner.get(f"{route}/{request_id}").status_code == 404
+
+        insert = telegram_catalog.insert_source
+
+        def fail_private_insert(db, workspace, source, role, topic_id, authors):
+            return insert(db, workspace, source, role, None if topic_id == 22 else topic_id, authors)
+
+        with monkeypatch.context() as failure:
+            failure.setattr(telegram_catalog, "insert_source", fail_private_insert)
+            with pytest.raises(IntegrityError):
+                owner.post(route, headers=headers, json=command)
+        assert owner.get("/sources").json() == []
+        assert owner.get(f"{route}/{request_id}").status_code == 404
+
+        before = len(rpc.calls)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saves = [pool.submit(owner.post, route, headers=headers, json=command) for _ in range(2)]
+            saved, concurrent = [future.result(timeout=20) for future in saves]
+        assert saved.status_code == concurrent.status_code == 201, saved.text
+        result = saved.json()
+        assert concurrent.json() == result
+        assert saved.headers["Cache-Control"] == "no-store"
+        assert [(source["public"], source["topic_id"], source["mode"]) for source in result["sources"]] == [
+            (True, None, "deny"), (False, "22", "deny"), (False, "21", "deny"),
+        ]
+        assert [source["id"] for source in result["sources"]] == result["source_ids"]
+        assert [call.topics for call in rpc.calls[before:]
+                if isinstance(call, functions.messages.GetForumTopicsByIDRequest)] == [[22], [21]]
+
+        before = len(rpc.calls)
+        owner.app.state.source_directory = None
+        recovered = owner.get(f"{route}/{request_id}")
+        assert recovered.json() == result and recovered.headers["Cache-Control"] == "no-store"
+        assert owner.post(route, headers=headers, json=command).json() == result
+        assert owner.post(route, headers=headers, json=changed).json()["detail"] == {"code": "registration_request_reused"}
+        assert len(rpc.calls) == before
+
+        private_id = result["source_ids"][1]
+        grant(capture_context, private_id, "analyze")
+        assert owner.get(f"/sources/{private_id}").json()["mode"] == "deny"
+        brief = owner.get("/brief", params={"day": datetime.now(UTC).date().isoformat()})
+        assert brief.status_code == 200 and "Project forum" not in brief.text
+        owner.app.state.source_directory = RemoteDirectory(bridge, transport=httpx.MockTransport(send))
+        assert owner.post(f"/sources/{private_id}/coverage", headers=headers, json={"generation": 1}).status_code == 409
+        assert len(rpc.calls) == before
+        assert owner.post(f"/sources/{private_id}/revoke", headers=headers).status_code == 200
+        after_revoke = owner.get(f"{route}/{request_id}").json()
+        assert after_revoke["source_ids"] == result["source_ids"]
+        assert [source["id"] for source in after_revoke["sources"]] == [result["source_ids"][0], result["source_ids"][2]]
+
+
+def test_catalog_rejects_duplicate_whole_scope_and_closed_forum_without_topic(capture_context):
+    owner, headers, _, _ = capture_context
+    whole = {"peer_id": "120", "peer_kind": "supergroup", "username": "fixture_forum", "topic_id": None}
+    route = "/sources/catalog/registrations"
+    for selection, status, code in (
+        ([whole, {**whole, "topic_id": "22"}], 409, "registration_scope_overlaps"),
+        ([whole, whole], 409, "registration_scope_overlaps"),
+        ([{**whole, "username": None}], 422, "private_topic_required"),
+    ):
+        response = owner.post(route, headers=headers, json={"request_id": str(uuid4()), "sources": selection})
+        assert response.status_code == status and response.json()["detail"]["code"] == code
+    assert owner.get("/sources").json() == []
+
+
+def test_whole_forum_conflicts_with_topics_and_its_revoke_survives_new_registration_attempt(capture_context):
+    owner, headers, _, _ = capture_context
+    owner.app.state.source_directory = FixtureDirectory()
+    whole = owner.post("/sources", headers=headers, json=input_for(topic_id=None))
+    assert whole.status_code == 201
+    topic = owner.post("/sources", headers=headers, json=input_for())
+    assert topic.status_code == 409 and topic.json()["detail"] == "This source scope is already registered"
+    assert owner.post(f"/sources/{whole.json()['id']}/revoke", headers=headers).status_code == 200
+    topic = owner.post("/sources", headers=headers, json=input_for())
+    assert topic.status_code == 409 and topic.json()["detail"] == "This source scope was revoked"

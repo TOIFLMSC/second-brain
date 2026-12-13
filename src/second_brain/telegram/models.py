@@ -5,6 +5,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     String,
@@ -12,7 +13,8 @@ from sqlalchemy import (
     false,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -36,7 +38,7 @@ class TelegramBinding(Base):
     policy_ref: Mapped[UUID]
     peer_id: Mapped[int] = mapped_column(BigInteger)
     peer_kind: Mapped[str] = mapped_column(String(16))
-    username: Mapped[str] = mapped_column(String(32))
+    username: Mapped[str | None] = mapped_column(String(32))
     display_name: Mapped[str | None] = mapped_column(String(160))
     forum: Mapped[bool] = mapped_column(server_default=false())
     role: Mapped[str] = mapped_column(String(16))
@@ -53,6 +55,15 @@ Index(
     "uq_telegram_binding_scope", TelegramBinding.workspace_id, TelegramBinding.peer_id,
     func.coalesce(TelegramBinding.topic_id, 0), unique=True,
 )
+
+
+class CatalogRegistrationReceipt(Base):
+    __tablename__ = "telegram_catalog_registrations"
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    request_digest: Mapped[str] = mapped_column(String(64))
+    source_ids: Mapped[list[UUID]] = mapped_column(ARRAY(PG_UUID(as_uuid=True)))
 
 
 class TelegramAlbumPart(Base):

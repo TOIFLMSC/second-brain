@@ -95,7 +95,7 @@ def load_grant(
         return None
     if source.kind == "telegram":
         binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
-        if binding is None or binding.blocked_reason is not None:
+        if binding is None or binding.username is None or binding.blocked_reason is not None:
             return None
         if source_kind == "telegram" and binding.policy_ref != scope.policy_ref:
             return None

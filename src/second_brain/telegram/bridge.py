@@ -15,8 +15,11 @@ from second_brain.telegram.catalog import (
     CatalogError,
     CatalogPage,
     CatalogRequest,
+    CatalogScope,
+    CatalogVerification,
     TopicsPage,
     TopicsRequest,
+    VerifiedCatalog,
 )
 from second_brain.telegram.directory import DirectoryError, ResolvedSource
 
@@ -88,7 +91,12 @@ class RemoteDirectory:
     def catalog_topics(self, body: TopicsRequest) -> TopicsPage:
         return TopicsPage.model_validate(self.catalog_post("/catalog/topics", body.model_dump(exclude_none=True)))
 
-    def catalog_post(self, endpoint: str, payload: dict[str, object]) -> dict[str, Any]:
+    def verify_catalog(self, body: CatalogVerification) -> VerifiedCatalog:
+        return VerifiedCatalog.model_validate(self.catalog_post("/catalog/verify", body.model_dump(), scopes=body.sources))
+
+    def catalog_post(
+        self, endpoint: str, payload: dict[str, object], *, scopes: list[CatalogScope] | None = None,
+    ) -> dict[str, Any]:
         try:
             status, result = self.post(endpoint, payload)
         except (httpx.HTTPError, TypeError, ValueError):
@@ -100,8 +108,14 @@ class RemoteDirectory:
             retry = detail.get("retry_after")
             if type(retry) is int and retry > 0:
                 raise CatalogError(429, "telegram_rate_limited", retry_after=retry)
-        if status == 409:
-            raise CatalogError(409, "stale_catalog_cursor")
+        if status == 409 and isinstance(detail, dict):
+            if detail.get("code") == "stale_catalog_cursor":
+                raise CatalogError(409, "stale_catalog_cursor")
+            if detail.get("code") == "registration_scope_unavailable":
+                scope = next((scope for scope in (scopes or []) if (scope.peer_id, scope.peer_kind, scope.topic_id) == (
+                    detail.get("peer_id"), detail.get("peer_kind"), detail.get("topic_id"),
+                )), None)
+                raise CatalogError(409, "registration_scope_unavailable", scope=scope)
         if status == 404 and isinstance(detail, dict) and detail.get("code") == "telegram_catalog_source_unavailable":
             raise CatalogError(404, "telegram_catalog_source_unavailable")
         if isinstance(detail, dict) and detail.get("code") == "telegram_session_unavailable":

@@ -36,6 +36,7 @@ from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
+from second_brain.telegram.catalog import CatalogError, VerifiedCatalog
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
@@ -134,6 +135,17 @@ class BrowserSourceDirectory:
         if topic_id is None:
             return found
         return replace(found, topics=tuple(topic for topic in found.topics if topic.id == topic_id))
+
+    def verify_catalog(self, body):
+        sources = []
+        for scope in body.sources:
+            if (scope.peer_id, scope.peer_kind, scope.username, scope.topic_id) != ("525", "supergroup", None, "22"):
+                raise CatalogError(409, "registration_scope_unavailable", scope=scope)
+            sources.append(ResolvedSource(
+                Peer(525, "", PeerKind.SUPERGROUP, public=False, forum=True),
+                "Учебный закрытый форум", (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
+            ))
+        return VerifiedCatalog(sources=sources)
 
     def reconcile(self, rule, peer, generation, after, *, mode):
         event = Update(

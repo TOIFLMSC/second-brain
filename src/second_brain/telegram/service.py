@@ -31,9 +31,11 @@ from second_brain.telegram.catalog import (
     CatalogError,
     CatalogPage,
     CatalogRequest,
+    CatalogVerification,
     TelegramCatalog,
     TopicsPage,
     TopicsRequest,
+    VerifiedCatalog,
 )
 from second_brain.telegram.directory import (
     MAX_TOPIC_ID,
@@ -261,6 +263,11 @@ def build_reader(
     async def topics_page(body: TopicsRequest, response: Response) -> TopicsPage:
         response.headers["Cache-Control"] = "no-store"
         return await active_catalog().topics(body)
+
+    @app.post("/catalog/verify", dependencies=[Depends(authenticate)])
+    async def verify_catalog(body: CatalogVerification, response: Response) -> VerifiedCatalog:
+        response.headers["Cache-Control"] = "no-store"
+        return await active_catalog().verify(body)
 
     @app.post("/reconcile", dependencies=[Depends(authenticate)])
     def reconcile(body: ReconcileRequest) -> JSONResponse:
