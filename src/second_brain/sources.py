@@ -177,8 +177,9 @@ def username_for(address: str) -> str:
 
 def resolve_public(request: Request, address: str, *, topic_id: int | None = None) -> ResolvedSource:
     username = username_for(address)
+    adapter = directory(request)
     try:
-        found = directory(request).resolve(username, topic_id=topic_id)
+        found = adapter.resolve(username) if topic_id is None else adapter.resolve(username, topic_id=topic_id)
     except DirectoryError as exc:
         if exc.reason == "not_public":
             raise HTTPException(422, "Source is not public") from exc
@@ -316,7 +317,8 @@ def explicit_check(
     adapter: SourceDirectory | RegisteredDirectory, username: str, *, topic_id: int | None = None,
 ) -> tuple[ResolvedSource | None, str | None]:
     try:
-        return adapter.resolve(username, topic_id=topic_id), None
+        found = adapter.resolve(username) if topic_id is None else adapter.resolve(username, topic_id=topic_id)
+        return found, None
     except DirectoryError as exc:
         return None, exc.reason
 

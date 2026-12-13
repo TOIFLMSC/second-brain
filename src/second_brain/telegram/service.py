@@ -94,7 +94,8 @@ class LoopDirectory:
         self.loop = loop
 
     def resolve(self, username: str, *, topic_id: int | None = None) -> ResolvedSource:
-        return asyncio.run_coroutine_threadsafe(self.client.resolve(username, topic_id=topic_id), self.loop).result()
+        resolved = self.client.resolve(username) if topic_id is None else self.client.resolve(username, topic_id=topic_id)
+        return asyncio.run_coroutine_threadsafe(resolved, self.loop).result()
 
     def reconcile(
         self, rule: SourceRule, peer: Peer, generation: int, after: int | None, *,
@@ -220,7 +221,11 @@ def build_reader(
 
     @app.post("/resolve", dependencies=[Depends(authenticate)])
     def resolve(body: ResolveRequest) -> JSONResponse:
-        found = active_directory().resolve(body.username, topic_id=body.topic_id)
+        adapter = active_directory()
+        found = (
+            adapter.resolve(body.username) if body.topic_id is None
+            else adapter.resolve(body.username, topic_id=body.topic_id)
+        )
         return JSONResponse(SOURCE.dump_python(found, mode="json"))
 
     @app.post("/reconcile", dependencies=[Depends(authenticate)])

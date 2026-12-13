@@ -322,11 +322,11 @@ def test_passive_rechecks_gate_after_metadata_wait(capture_context, sources, mon
     original = directory.resolve
     entered, finish = Event(), Event()
 
-    def delayed(username):
+    def delayed(username, *, topic_id=None):
         if not entered.is_set():
             entered.set()
             assert finish.wait(10)
-        return original(username)
+        return original(username, topic_id=topic_id)
 
     monkeypatch.setattr(directory, "resolve", delayed)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -359,7 +359,8 @@ def test_positioned_deletion_survives_failed_passive_metadata_check(capture_cont
     evidence = f"/evidence/{source['id']}/{preview['revision_id']}"
     assert client.get(evidence).status_code == 200
 
-    def unavailable(username):
+    def unavailable(username, *, topic_id=None):
+        assert topic_id == 41
         raise DirectoryError("unavailable")
 
     monkeypatch.setattr(directory, "resolve", unavailable)
