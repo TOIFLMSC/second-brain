@@ -308,13 +308,14 @@ def capture_view(
                     photo_project_name = project.name if project is not None else None
     pilot = db.get(PilotSourceGrant, (row.workspace_id, row.source_id)) if evidence.local_only else None
     origin = evidence.origin if not evidence.local_only or pilot is not None and pilot.policy_ref == row.policy_ref else None
+    source = db.get(Source, (row.workspace_id, row.source_id)) if not analyze else None
     return CaptureDetail(
         id=row.id,
         kind="capture",
         project_id=row.project_id,
         revision_id=row.revision_id,
         status=status,
-        title=row.title if analyze else None,
+        title=row.title if analyze or source is not None and source.kind == "rss" else None,
         origin=origin,
         note=note,
         photo_ocr=photo_ocr,

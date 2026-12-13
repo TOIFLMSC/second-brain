@@ -35,6 +35,11 @@ class RemovalKey:
         return cls(source_id, kind, sha256(value.encode()).hexdigest(), position)
 
 
+def rss_content_removal(source_id: UUID, external_key: str, content_digest: str) -> RemovalKey:
+    """Keep a content fence that survives restoring a backup with an earlier sequence."""
+    return RemovalKey.for_value(source_id, "delivery", f"rss-content:{external_key}:{content_digest}")
+
+
 @dataclass(frozen=True)
 class RemovalReceipt:
     key: RemovalKey

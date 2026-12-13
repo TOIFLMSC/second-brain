@@ -86,9 +86,12 @@ class Receipt(BaseModel):
     late: bool
 
 
-def expired_receipt(source_kind: Literal["manual", "telegram"]) -> tuple[Receipt, bool]:
+type CaptureKind = Literal["manual", "telegram", "rss"]
+
+
+def expired_receipt(source_kind: CaptureKind) -> tuple[Receipt, bool]:
     # The reader must keep advancing a verified range even when a replay has expired.
-    return Receipt(capture_id=None, status="expired" if source_kind == "telegram" else "denied", late=False), False
+    return Receipt(capture_id=None, status="denied" if source_kind == "manual" else "expired", late=False), False
 
 
 class FailedCaptureJob(BaseModel):
@@ -102,6 +105,13 @@ class FailedCaptureJob(BaseModel):
 
 def digest(*values: object) -> str:
     return sha256(dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def capture_digest(mode: str, origin: str, body: str | None, *, local_only: bool, provenance: str | None) -> str:
+    key = digest(mode, origin, body)
+    if local_only:
+        key = digest(key, "local_only")
+    return digest(key, provenance) if provenance is not None else key
 
 
 def media_content_key(base: str, photos: tuple[PhotoReference, ...], pdfs: tuple[PdfReference, ...]) -> str:
@@ -146,7 +156,7 @@ def capture(
     db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None,
     *, manual_request_id: UUID | None = None,
     local_only: bool = False,
-    source_kind: Literal["manual", "telegram"] = "manual",
+    source_kind: CaptureKind = "manual",
     telegram_topic_id: int | None = None,
     delivery_provenance: str | None = None,
     content_provenance: str | None = None,
@@ -156,6 +166,7 @@ def capture(
     pilot: PilotIntake | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
+    retention_kind: Literal["telegram", "manual"] = "telegram" if source_kind == "telegram" else "manual"
     lock_source(db, workspace_id, scope.source_id)
     if pilot is not None:
         lock_retention_policy(db, workspace_id)
@@ -187,7 +198,7 @@ def capture(
                 ):
                     return None
             return admitted
-        return load_grant(db, target, source_kind="manual")
+        return load_grant(db, target, source_kind=source_kind)
 
     # Scoped evidence stays local until a dedicated pilot runner verifies live dispatch.
     local_only = local_only or pilot is not None
@@ -195,7 +206,7 @@ def capture(
     age_key = RemovalKey.for_value(scope.source_id, "observation", envelope.external_key, envelope.source_order)
     inherited_age = snapshot.observation_ages.get(age_key)
     retention_start = min(age for age in (album_retention_start, inherited_age, now) if age is not None)
-    retired_media = inherited_age is not None and expired(snapshot.retention, inherited_age, source_kind, "media", now=now)
+    retired_media = inherited_age is not None and expired(snapshot.retention, inherited_age, retention_kind, "media", now=now)
     if photos and source_kind != "telegram":
         raise ValueError("Photo references require a trusted Telegram observation")
     if pdfs and source_kind != "telegram":
@@ -222,7 +233,7 @@ def capture(
     admission = admit(scope, operation, request_grant(scope), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
-    if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
+    if expired(snapshot.retention, retention_start, retention_kind, "material", now=now):
         return expired_receipt(source_kind)
     delivery = RemovalKey.for_value(scope.source_id, "delivery", envelope.delivery_key)
     if (
@@ -245,12 +256,8 @@ def capture(
 
     origin = str(envelope.origin)
     occurred = envelope.occurred_at.astimezone(UTC)
-    title = envelope.title if admission.mode is AccessMode.ANALYZE else None
-    base_content_key = digest(admission.mode.value, origin, body)
-    if local_only:
-        base_content_key = digest(base_content_key, "local_only")
-    if content_provenance is not None:
-        base_content_key = digest(base_content_key, content_provenance)
+    title = envelope.title if admission.mode is AccessMode.ANALYZE or source_kind == "rss" else None
+    base_content_key = capture_digest(admission.mode.value, origin, body, local_only=local_only, provenance=content_provenance)
 
     def receipt_for(content_key: str) -> str:
         key = digest(
@@ -294,7 +301,7 @@ def capture(
         admission = admit(scope, operation, request_grant(scope), now=now)
         if admission.denied or is_revoked(snapshot, scope.source_id):
             return Receipt(capture_id=None, status="denied", late=False), False
-        if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
+        if expired(snapshot.retention, retention_start, retention_kind, "material", now=now):
             return expired_receipt(source_kind)
     document = db.scalar(
         select(Document).where(
@@ -372,7 +379,7 @@ def capture(
         )
         db.add(revision)
         db.flush()
-        analyze_media = not expired(snapshot.retention, retention_start, source_kind, "media_derived", now=now)
+        analyze_media = not expired(snapshot.retention, retention_start, retention_kind, "media_derived", now=now)
         for item in photos:
             db.add(TelegramCapturePhoto(
                 workspace_id=workspace_id, source_id=scope.source_id, revision_id=revision.id,

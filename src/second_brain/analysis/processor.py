@@ -288,6 +288,9 @@ def analyze_lease(
         if revision is None or revision.body is None or revision.local_only or not eligible_revision(db, revision):
             complete(db, lease)
             return
+        if fetch_documents:
+            source = db.get(Source, (lease.workspace_id, lease.source_id))
+            fetch_documents = source is not None and source.kind != "rss"
         if native_pdf:
             message_id = telegram_job_message(lease.stage, TELEGRAM_PDF_ANALYSIS_PREFIX)
             snapshot = db.get(TelegramPdfSnapshot, (*revision_key, message_id)) if message_id is not None else None

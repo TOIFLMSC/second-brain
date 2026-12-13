@@ -9,6 +9,8 @@ import { DecisionEntry, DecisionJournal } from "./Decisions";
 import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
 import { AddSource, Sources } from "./Sources";
+import { AddRssSource, SourceKind, initialRssDraft } from "./RssSources";
+import type { RssDraft } from "./RssSources";
 import { Today } from "./Today";
 import { BriefFeedbackHistory } from "./BriefFeedback";
 import { BriefSchedule } from "./BriefSchedule";
@@ -64,14 +66,16 @@ function App() {
   const section = view === "entry" || view === "journal" ? "journal"
     : view === "schedule" ? "telegram"
     : view === "feedback-history" ? "today"
-    : ["sources", "source", "source-add"].includes(view) ? "sources"
+    : ["sources", "source", "source-add", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
   const [boot, retry] = useState(0);
   const [coverage, recheck] = useState(0);
+  const [rssDraft, setRssDraft] = useState<RssDraft>(initialRssDraft);
   const drafts = useRef(new Map<string, Draft>());
   const expire = useCallback(() => {
     drafts.current.clear();
+    setRssDraft(initialRssDraft);
     setAuth({ state: "expired" });
   }, []);
   const refreshCoverage = useCallback((discardDraftFor?: string) => {
@@ -137,8 +141,13 @@ function App() {
           day: query.get("day"), project: query.get("project"),
         })} />}
         {view === "schedule" && <BriefSchedule key={location} query={query} />}
-        {(view === "sources" || view === "source") && <Sources key={location} id={view === "source" ? id : ""} />}
+        {["sources", "source", "rss-source"].includes(view) && <Sources key={location} id={view === "sources" ? "" : id}
+          kind={view === "rss-source" ? "rss" : "telegram"} addFocus={query.get("focus") === "add"}
+          beginAdd={() => setRssDraft(initialRssDraft)} invalidateRss={(address) => setRssDraft((draft) =>
+            draft.preview && draft.preview.address === address ? { ...draft, preview: null } : draft)} />}
         {view === "source-add" && <AddSource key={location} />}
+        {view === "source-kind" && <SourceKind key={location} />}
+        {view === "rss-add" && <AddRssSource key={location} draft={rssDraft} change={setRssDraft} confirming={query.get("step") === "preview"} />}
         {view === "telegram" && <PersonalBot key={location} query={query} />}
       </ClientProvider>}
     </main>

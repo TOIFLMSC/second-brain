@@ -47,6 +47,7 @@ from second_brain.ideas import settings_for
 from second_brain.projects import lock_project
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, proposal_available
+from second_brain.rss_models import RssSubscription
 from second_brain.source_access import lock_source
 from second_brain.sources import source_views
 
@@ -180,7 +181,8 @@ def prepare(
     affected, unaffected = preference_examples(db, workspace, idea.project_id, feed, draft.timezone, now, candidates, events) \
         if draft.action == "feed" else (None, None)
     source = next((item.name for item in source_views(db, workspace, snapshot, source_id=feed)), None)
-    source_name = source or "Ручной захват"
+    rss = db.get(RssSubscription, (workspace, feed)) if source is None else None
+    source_name = source or (rss.name if rss is not None else None) or "Ручной захват"
     manifest = [
         draft.model_dump(mode="json"), str(candidate.proposal.id), str(event.id), str(idea.project_id),
         candidate.project.revision, sorted((str(item.key[0]), str(item.key[1]), role) for item, role in event.publications),

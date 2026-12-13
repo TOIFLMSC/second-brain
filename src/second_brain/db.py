@@ -138,6 +138,12 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id)",
         "brief_restore_fences": "SELECT",
         "brief_feedback": "SELECT, INSERT",
+        "rss_subscriptions": (
+            "SELECT, UPDATE (generation, paused, redirect_blocked, state, sequence, first_success, last_success, last_attempt, "
+            "due_at, lease_id, lease_until, sample_keys, etag, last_modified)"
+        ),
+        "rss_editions": "SELECT, INSERT, UPDATE (digest)",
+        "rss_checks": "SELECT, INSERT",
         "telegram_album_parts": (
             "SELECT, INSERT, UPDATE (position, occurred_at, observed_at, mode, body, photo_id, photo_edited_at, "
             "pdf_document_id, pdf_edited_at, pdf_size)"
@@ -170,6 +176,10 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
     connection.exec_driver_sql(
         f"GRANT EXECUTE ON FUNCTION {namespace}.replace_telegram_scope("
         f"uuid, uuid, integer, uuid, bigint, jsonb, timestamptz) TO {principal}"
+    )
+    connection.exec_driver_sql(
+        f"GRANT EXECUTE ON FUNCTION {namespace}.register_rss_source("
+        f"uuid, uuid, uuid, text, text, text, text, timestamptz) TO {principal}"
     )
     for function in ("telegram_deletion_groups", "telegram_deletion_documents", "purge_telegram_publication"):
         connection.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {namespace}.{function} TO {principal}")

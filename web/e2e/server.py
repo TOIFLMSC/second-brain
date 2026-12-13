@@ -29,6 +29,7 @@ from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
 from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
+from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
@@ -68,6 +69,39 @@ class FixtureClock(datetime):
     @classmethod
     def now(cls, tz=None):
         return datetime.now(tz) + cls.offset
+
+
+class BrowserRssStream(httpx.AsyncByteStream):
+    def __init__(self, content: str) -> None:
+        self.content = content.encode()
+
+    async def __aiter__(self):
+        yield self.content
+
+
+class BrowserRss:
+    state = "normal"
+
+    async def resolve(self, host: str) -> tuple[str, ...]:
+        return ("1.1.1.1",) if host in {"notes.example.test", "journal.example.test"} else ()
+
+    def read(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "1.1.1.1"
+        host = request.headers["Host"]
+        if request.url.path == "/redirect" or self.state == "redirect":
+            return httpx.Response(302, headers={"Location": "https://elsewhere.example.test/feed.xml"})
+        if request.url.path != "/engineering/releases/incident-recovery/feed.xml" or self.state == "failed":
+            return httpx.Response(503)
+        title = "Инженерные заметки" if host == "notes.example.test" else "Учебный журнал выпусков"
+        entry = "Тест восстановления" if self.state != "edit" else "Проверка восстановления после сбоя"
+        etag = '"feed-fixture-edit"' if self.state == "edit" else '"feed-fixture-first"'
+        if request.headers.get("If-None-Match") == etag:
+            return httpx.Response(304, headers={"ETag": etag})
+        stream = BrowserRssStream(f'<rss version="2.0"><channel><title>{title}</title><item>'
+                                  f'<guid isPermaLink="false">fixture-edition</guid><title>{entry}</title>'
+                                  f'<link>https://{host}/entry</link><description>Вымышленный текст испытания.</description>'
+                                  '</item></channel></rss>')
+        return httpx.Response(200, headers={"Content-Type": "application/rss+xml", "ETag": etag}, stream=stream)
 
 
 class BrowserSourceDirectory:
@@ -185,8 +219,19 @@ def main() -> None:
             for module in (captures, decisions, ideas, inbox, projects, revoke):
                 module.datetime = FixtureClock
             directory = BrowserSourceDirectory()
-            app = create_app(settings, source_directory=directory)
+            rss = BrowserRss()
+            app = create_app(settings, source_directory=directory, rss_fetcher=RssFetcher(
+                resolver=rss.resolve, transport=httpx.MockTransport(rss.read),
+            ))
             seed_browser_sources(app, engine, directory)
+
+            @app.post("/testing/rss-response", include_in_schema=False)
+            def rss_response(body: dict, _: MutationIdentity) -> dict[str, str]:
+                choice = body.get("state")
+                if choice not in ("normal", "failed", "redirect", "edit"):
+                    raise HTTPException(422, "Unknown RSS fixture state")
+                rss.state = choice
+                return {"state": rss.state}
 
             @app.post("/testing/advance-week", include_in_schema=False)
             def advance_week(_: MutationIdentity) -> dict[str, str]:

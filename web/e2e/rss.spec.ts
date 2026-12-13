@@ -1,0 +1,90 @@
+import { expect, test } from "@playwright/test";
+
+const url = "https://notes.example.test/engineering/releases/incident-recovery/feed.xml";
+const name = "Инженерные заметки";
+
+test("registers an exact RSS scope and distinguishes reads, gaps, and revocation", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 900 });
+  await page.goto("/?view=sources");
+  await page.getByLabel("Пароль").fill("synthetic browser fixture phrase");
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Добавить источник" })).toBeVisible();
+  const headers = { "X-CSRF-Token": (await (await page.request.get("/session")).json()).csrf_token };
+  const fixture = async (state: string) => {
+    expect((await page.request.post("/testing/rss-response", { headers, data: { state } })).status()).toBe(200);
+  };
+  const add = page.getByRole("link", { name: "Добавить источник" });
+  const selectRss = page.getByRole("link", { name: "RSS-лента", exact: true });
+  await add.press("Enter");
+  await selectRss.press("Enter");
+  const address = page.getByLabel("Адрес RSS-ленты");
+  const check = page.getByRole("button", { name: "Проверить адрес" });
+  await expect(address).toBeFocused();
+  await page.getByRole("link", { name: "К выбору типа" }).press("Enter");
+  await expect(selectRss).toBeFocused();
+  await selectRss.press("Enter");
+  await address.fill("https://notes.example.test/redirect");
+  await check.press("Enter");
+  await expect(page.getByRole("alert")).toHaveText(/перенаправляет/);
+  await expect(page.getByRole("alert")).toBeFocused();
+  await expect(address).toHaveValue("https://notes.example.test/redirect");
+  await address.fill(url);
+  await check.press("Enter");
+  await expect(page.getByRole("heading", { name })).toBeFocused();
+  await expect(page.getByText(url, { exact: true })).toBeVisible();
+  await expect(page.getByText("Тест восстановления", { exact: true })).toBeVisible();
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate((large) => { document.documentElement.style.fontSize = large ? "200%" : ""; }, width <= 390);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+  await page.getByRole("radio", { name: /Анализ текста/ }).check();
+  await page.getByRole("button", { name: "Подключить ленту" }).press("Enter");
+
+  const card = page.locator("article.source-card");
+  const status = card.getByRole("status");
+  const poll = card.getByRole("button", { name: "Проверить сейчас", exact: true });
+  const success = card.locator("dt").filter({ hasText: "Последнее успешное чтение" }).locator("xpath=following-sibling::dd[1]");
+  await expect(status).toHaveText("Ожидаем первую успешную проверку.");
+  await poll.click();
+  await expect(status).toHaveText("Первое чтение подтверждено.");
+  const first = await success.innerText();
+  await fixture("failed");
+  await poll.click();
+  await expect(status).toHaveText(/Лента временно недоступна/);
+  await expect(success).toHaveText(first);
+  await fixture("normal");
+  await card.getByRole("button", { name: "Повторить проверку" }).click();
+  await expect(status).toHaveText(/Нет новых или изменённых записей/);
+  await card.getByRole("button", { name: "Поставить на паузу" }).click();
+  await expect(status).toHaveText(/Проверки приостановлены/);
+  await card.getByRole("button", { name: "Возобновить чтение" }).click();
+  await expect(status).toHaveText(/Чтение возобновлено/);
+  await fixture("edit");
+  await poll.click();
+  await expect(status).toHaveText(/новые или изменённые/);
+  await poll.click();
+  await expect(status).toHaveText(/Нет новых или изменённых/);
+
+  await page.getByRole("link", { name: "Сегодня", exact: true }).click();
+  await page.locator(".brief-coverage summary").click();
+  await expect(page.getByText(name, { exact: true })).toBeVisible();
+  await expect(page.getByText("Есть период без подтверждённого чтения.")).toBeVisible();
+  await page.getByRole("link", { name: "Источники", exact: true }).click();
+  await add.press("Enter");
+  await selectRss.press("Enter");
+  await address.fill(url);
+  await check.click();
+  await expect(page.getByText("Эта лента уже подключена.", { exact: false })).toContainText("Анализ текста");
+  await page.getByRole("link", { name: "Открыть источник" }).press("Enter");
+  await card.getByRole("button", { name: "Отозвать допуск" }).click();
+  await expect(card.getByRole("heading", { name: "Отозвать допуск к ленте?" })).toBeFocused();
+  await card.getByRole("button", { name: "Отозвать допуск" }).press("Enter");
+  await expect(status).toHaveText("Допуск отозван.");
+  await page.goBack();
+  await expect(address).toHaveValue(url);
+  await expect(page.getByRole("button", { name: "Подключить ленту" })).toHaveCount(0);
+  await page.getByRole("link", { name: "К источникам" }).last().press("Enter");
+  await expect(add).toBeFocused();
+  await fixture("normal");
+});

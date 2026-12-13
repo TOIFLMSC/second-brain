@@ -16,6 +16,8 @@ from second_brain.jobs import LOCAL_PREPARATION, Lease, claim, complete, owns_le
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import can_publish, checked_journal
+from second_brain.rss_fetch import RssFetcher
+from second_brain.rss_reader import run_due_feed
 from second_brain.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -89,16 +91,30 @@ def run_once(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Process local Second Brain capture jobs")
     parser.add_argument("--once", action="store_true", help="claim at most one available job")
-    parser.add_argument("--recheck-linked", action="store_true", help="run periodic linked citation rechecks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--recheck-linked", action="store_true", help="run periodic linked citation rechecks")
+    mode.add_argument("--poll-rss", action="store_true", help="check due owner-registered RSS feeds")
     args = parser.parse_args()
     settings = Settings.from_env()
     rechecks = RecheckRuntime.from_env() if args.recheck_linked else None
-    if rechecks is not None and settings.revocations is None:
-        parser.error("--recheck-linked requires the local revocation journal")
-    analysis = AnalysisRuntime.from_env() if rechecks is None else None
+    if (rechecks is not None or args.poll_rss) and settings.revocations is None:
+        parser.error("Scheduled source checks require the local revocation journal")
+    analysis = AnalysisRuntime.from_env() if rechecks is None and not args.poll_rss else None
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
+        if args.poll_rss and settings.revocations is not None:
+            fetcher = RssFetcher()
+            while True:
+                try:
+                    work = run_due_feed(factory, settings.revocations, fetcher)
+                except (JournalUnavailable, OperationalError):
+                    logger.warning("RSS check deferred until local state is available")
+                    work = False
+                if args.once:
+                    return
+                if not work:
+                    sleep(15)
         if rechecks is not None and settings.revocations is not None:
             while True:
                 run_recheck_once(factory, settings.revocations, rechecks)

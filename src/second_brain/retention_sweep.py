@@ -57,10 +57,11 @@ from second_brain.retention_access import (
     retention_observed,
     retention_visible,
 )
-from second_brain.retention_policy import RemovalKey, RemovalKind, RetentionUse
+from second_brain.retention_policy import RemovalKey, RemovalKind, RetentionUse, rss_content_removal
 from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
 from second_brain.revocation_models import RetentionMaintenancePass
 from second_brain.revoke import checked_journal, record_retention_receipts, trusted_snapshot
+from second_brain.rss_models import RssCheck
 from second_brain.source_access import lock_source, try_lock_source
 from second_brain.telegram.bot_models import (
     PersonalBotAction,
@@ -248,6 +249,15 @@ def journal_removals(db: Session, source: Source, snapshot: JournalSnapshot, now
         Capture.workspace_id == source.workspace_id, Capture.source_id == source.id, Capture.revision_id.in_(material),
     )):
         removals[RemovalKey.for_value(source.id, "delivery", key)] = observed
+    if source.kind == "rss":
+        for key, fingerprint, observed in db.execute(select(
+            Document.external_key, Revision.digest, Revision.observed_at,
+        ).join(Revision, and_(
+            Document.workspace_id == Revision.workspace_id, Document.source_id == Revision.source_id,
+            Document.id == Revision.document_id,
+        )).where(Revision.workspace_id == source.workspace_id, Revision.source_id == source.id, Revision.id.in_(material))):
+            marker = rss_content_removal(source.id, key, fingerprint)
+            removals[marker] = min(removals.get(marker, observed), observed)
     if source.kind == "telegram":
         part = TelegramAlbumPart
         part_lifetimes: tuple[tuple[RetentionUse, RemovalKind], ...] = (
@@ -310,6 +320,10 @@ def sweep_source(db: Session, source: Source, snapshot: JournalSnapshot, *, now:
     db.execute(delete(TelegramVerifiedWindow).where(
         TelegramVerifiedWindow.workspace_id == workspace_id, TelegramVerifiedWindow.source_id == source_id,
         ~operational_visible(snapshot, TelegramVerifiedWindow.covered_from, now=now),
+    )).close()
+    db.execute(delete(RssCheck).where(
+        RssCheck.workspace_id == workspace_id, RssCheck.source_id == source_id,
+        ~operational_visible(snapshot, func.coalesce(RssCheck.covered_from, RssCheck.checked_at), now=now),
     )).close()
     retire_proposals(db, source, derived, media)
     retired_jobs = (

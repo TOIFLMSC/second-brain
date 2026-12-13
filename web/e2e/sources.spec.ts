@@ -6,6 +6,7 @@ test("registers, reconciles and replaces Telegram scopes under their own permiss
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Источники", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Добавить источник" }).click();
+  await page.getByRole("link", { name: "Telegram", exact: true }).last().click();
   const address = page.getByLabel("Публичный адрес Telegram");
   await address.fill("https://t.me/+example");
   await address.press("Enter");

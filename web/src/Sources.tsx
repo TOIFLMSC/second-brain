@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
+import { RssDetail, rssName, rssReception } from "./RssSources";
+import type { RssSource } from "./RssSources";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
 
 type Role = "collection" | "editorial" | "feed";
@@ -38,7 +40,7 @@ const access: Record<string, string> = {
   wrong_channel_type: "Этот тип источника больше не подходит для выбранной роли",
 };
 const listLocation = locationFor("sources");
-const addLocation = locationFor("source-add");
+const addLocation = locationFor("source-kind");
 const emptyScope: Scope = { topic_id: null, allowed_author_ids: [] };
 const sourcePath = (id: string) => `/sources/${encodeURIComponent(id)}`;
 
@@ -363,34 +365,55 @@ function SourceDetail({ id, reading, update }: { id: string; reading: boolean; u
   return <SourceCard key={id} initial={data.data} reading={reading} update={update} reload={data.retry} />;
 }
 
-export function Sources({ id }: { id: string }) {
+export function Sources({ id, kind, addFocus, beginAdd, invalidateRss }: {
+  id: string; kind: "telegram" | "rss"; addFocus: boolean;
+  beginAdd: () => void; invalidateRss: (address: string | null) => void;
+}) {
   const read = useLoad<Source[]>("/sources");
+  const rss = useLoad<RssSource[]>("/rss/sources");
+  const add = useRef<HTMLAnchorElement>(null);
   const [updated, setUpdated] = useState<Source | null>(null);
+  const [updatedRss, setUpdatedRss] = useState<RssSource | null>(null);
   const sources = read.state === "ready" ? read.data.map((source) => updated?.id === source.id ? updated : source) : [];
-  const selected = id || sources[0]?.id;
+  const feeds = rss.state === "ready" ? rss.data.map((source) => updatedRss?.id === source.id ? updatedRss : source) : [];
+  const ready = read.state !== "loading" && rss.state !== "loading";
+  const selected = id || (ready ? sources[0]?.id || feeds[0]?.id : undefined);
+  const selectedKind = id ? kind : sources.length ? "telegram" : "rss";
+  useEffect(() => { if (addFocus) add.current?.focus(); }, [addFocus]);
   return <>
     <header className={`page${id ? " page-reading" : ""}`}>
       <h1 id="page-title" tabIndex={-1}>Источники</h1>
-      <Link href={addLocation} className="link-button primary">Добавить источник</Link>
+      <Link ref={add} id="add-source" href={addLocation} className="link-button primary" onClick={beginAdd}>Добавить источник</Link>
     </header>
     <div className={`split${id ? " reading" : ""}`}>
-      <aside className="inbox-list" aria-label="Источники Telegram">
-        {read.state === "loading" && <Notice>Загружаем источники…</Notice>}
-        {read.state === "error" && <RequestFailure subject="Не удалось загрузить источники"
+      <aside className="inbox-list" aria-label="Источники">
+        {(read.state === "loading" || rss.state === "loading") && <Notice>Загружаем источники…</Notice>}
+        {read.state === "error" && <RequestFailure subject="Не удалось загрузить источники Telegram"
           error={read.error} retry={read.retry} />}
-        {read.state === "ready" && <div data-page-ready>
-          {sources.length === 0 ? <p>Здесь появятся выбранные публичные каналы и группы.</p>
-            : <ol className="items">{sources.map((source) => <li key={source.id}>
+        {rss.state === "error" && <RequestFailure subject="Не удалось загрузить RSS-ленты" error={rss.error} retry={rss.retry} />}
+        {(read.state === "ready" || rss.state === "ready") && <div data-page-ready={ready || undefined}>
+          {sources.length + feeds.length === 0 && read.state === "ready" && rss.state === "ready" ?
+            <p>Здесь появятся выбранные публичные каналы, группы и RSS-ленты.</p> :
+            <ol className="items">{sources.map((source) => <li key={source.id}>
               <Link className="item" id={`source-${source.id}`} aria-current={selected === source.id ? "page" : undefined}
                 href={locationFor("source", { id: source.id })}>
                 <span className="item-title">{source.name}</span>
                 <span className="item-meta">{roles[source.role]}</span>
                 <span className="queue-state">{reception(source)} · {modes[source.mode]}</span>
               </Link>
+            </li>)}{feeds.map((feed) => <li key={feed.id}>
+              <Link className="item" id={`rss-source-${feed.id}`} aria-current={selected === feed.id ? "page" : undefined}
+                href={locationFor("rss-source", { id: feed.id })}>
+                <span className="item-title">{rssName(feed)}</span>
+                <span className="item-meta">RSS · {rssReception(feed)}</span>
+                {feed.last_success && <span className="queue-state">Проверена {dateTime(feed.last_success)}</span>}
+              </Link>
             </li>)}</ol>}
         </div>}
       </aside>
-      {selected && <SourceDetail key={selected} id={selected} reading={Boolean(id)} update={setUpdated} />}
+      {selected && (selectedKind === "telegram" ?
+        <SourceDetail key={selected} id={selected} reading={Boolean(id)} update={setUpdated} /> :
+        <RssDetail key={selected} id={selected} reading={Boolean(id)} update={setUpdatedRss} invalidate={invalidateRss} />)}
     </div>
   </>;
 }
