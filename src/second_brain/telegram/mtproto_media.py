@@ -92,7 +92,7 @@ class MtprotoMedia:
         if rule.role is Role.COLLECTION and rule.owner_id != self.directory.account_id:
             raise DirectoryError("scope_unavailable")
         if rule.topic_id is not None or rule.allowed_authors:
-            found = await self.directory.describe(channel, rule.username, before_rpc=before_rpc)
+            found = await self.directory.describe(channel, rule.username, topic_id=rule.topic_id, before_rpc=before_rpc)
             if access_reason(rule, peer.kind, found) is not None:
                 raise DirectoryError("scope_unavailable")
         await before_rpc()

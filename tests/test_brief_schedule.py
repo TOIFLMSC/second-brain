@@ -46,7 +46,7 @@ def test_schedule_defaults_to_off_and_requires_explicit_paired_enable(capture_co
     assert default.status_code == 200 and default.headers["cache-control"] == "no-store"
     assert default.json() == {
         "state": "off", "local_time": "09:00", "timezone": "Europe/Moscow", "version": 0,
-        "confirmed_link_id": None, "next_due_at": None, "pause_reason": None,
+        "confirmed_link_id": None, "next_due_at": None, "next_report_day": None, "pause_reason": None,
         "last_run": None, "history_available": True,
         "preview_due_at": None,
     }

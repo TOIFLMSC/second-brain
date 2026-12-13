@@ -127,11 +127,14 @@ class OpenAIProvider:
         texts.extend((document.snapshot.text, document.fragments) for document in request.documents)
         for document, (text, pieces) in enumerate(texts):
             source = redacted(text)
-            fragments.extend({
-                "number": fragment.number,
-                "document": document,
-                "text": source[fragment.start:fragment.start+len(fragment.text)],
-            } for fragment in pieces)
+            for fragment in pieces:
+                row: dict[str, int | str] = {
+                    "number": fragment.number, "document": document,
+                    "text": source[fragment.start:fragment.start+len(fragment.text)],
+                }
+                if fragment.message_number is not None:
+                    row["message"] = fragment.message_number
+                fragments.append(row)
         for _, group in groupby(request.ocr_fragments, key=lambda row: row.ocr.image_digest if row.ocr else None):
             # Each supplied line keeps its own fragment number and local offsets.
             rows = tuple(group)
@@ -146,10 +149,14 @@ class OpenAIProvider:
             "goal": redacted(project.goal) if project.goal is not None else None,
             "constraints": [redacted(item) for item in project.constraints],
         } for project in request.projects]
+        instructions = INSTRUCTIONS
+        if any(fragment.message_number is not None for fragment in request.fragments):
+            instructions += ("\nNumbered messages belong to one selected Telegram batch in chronological order. "
+                             "Consider the messages together and cite each message that supports the proposal.")
         body = json.dumps({
             "model": self.model,
             "store": False,
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions,
             "input": json.dumps({
                 "fragments": fragments,
                 "projects": projects,

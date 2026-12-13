@@ -52,7 +52,7 @@ from second_brain.retention_access import (
 )
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
-from second_brain.source_access import load_grant, lock_source
+from second_brain.source_access import load_grant, lock_source, manual_analysis_grants
 from second_brain.telegram.models import TelegramBinding
 
 router = APIRouter(prefix="/inbox")
@@ -153,11 +153,7 @@ def manual_scope(
     _, snapshot = checked_journal(db, config, workspace_id)
     if previous is not None:
         return CaptureScope(workspace_id, previous.source_id, previous.policy_ref)
-    options = db.execute(
-        active_grants(workspace_id, snapshot)
-        .where(Grant.mode == "analyze", Source.kind == "manual")
-        .limit(2)
-    ).all()
+    options = db.scalars(manual_analysis_grants(workspace_id, snapshot, datetime.now(UTC)).limit(2)).all()
     if len(options) != 1:
         raise HTTPException(409, {"code": "manual_source_unavailable"})
     return CaptureScope(workspace_id, options[0].source_id, options[0].id)

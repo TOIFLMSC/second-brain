@@ -61,6 +61,7 @@ class ScheduleView(BaseModel):
     timezone: str
     confirmed_link_id: UUID | None
     next_due_at: datetime | None = None
+    next_report_day: date | None = None
     pause_reason: Literal["link_changed"] | None = None
     last_run: RunView | None = None
     history_available: bool = True
@@ -211,6 +212,7 @@ def read_schedule(
                             confirmed_link_id=link_id, preview_due_at=preview_due)
     paused_for_pairing = schedule.state == "active" and not pairing_matches(schedule, pairing)
     active = schedule.state == "active" and not paused_for_pairing
+    next_due_at = schedule.next_due_at if active else None
     last_run = None
     history_available = True
     if schedule.last_run_day is not None:
@@ -226,7 +228,7 @@ def read_schedule(
     return ScheduleView(
         state="active" if active else "paused", version=schedule.version, local_time=schedule.local_time,
         timezone=schedule.timezone, confirmed_link_id=link_id,
-        next_due_at=schedule.next_due_at if active else None,
+        next_due_at=next_due_at, next_report_day=report_day(next_due_at, schedule.timezone) if next_due_at else None,
         pause_reason="link_changed" if paused_for_pairing else None,
         last_run=last_run, history_available=history_available,
         preview_due_at=preview_due,

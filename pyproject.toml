@@ -15,6 +15,7 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "pypdf==6.21.4",
     "pypdfium2==5.14.0",
+    "segno==1.6.6",
     "sqlalchemy>=2.0,<2.1",
     "telethon==1.46.0",
     "tzdata>=2026.6; sys_platform == 'win32'",

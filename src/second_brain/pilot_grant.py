@@ -13,7 +13,8 @@ from second_brain.backup import backup_url
 from second_brain.capture_models import Cursor, Grant, PilotSourceGrant, Revision, Source
 from second_brain.pilot_approval import (
     PilotApproval,
-    PilotSelection,
+    PilotTarget,
+    PrivatePilotSourceScope,
     read_approval,
     read_selection,
     source_scope,
@@ -37,8 +38,12 @@ class PilotGrantUnavailable(ValueError):
     """The owner-approved pilot grant cannot be issued on this binding."""
 
 
-def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, approval: PilotApproval) -> bool:
+def issue_grant(
+    db: Session, config: JournalConfig, selection: PilotTarget, approval: PilotApproval,
+    *, previous_approval: PilotApproval | None = None,
+) -> bool:
     selected = approval.source_scope
+    private = isinstance(selected, PrivatePilotSourceScope)
     key = selection.workspace_id, selection.source_id
     lock_telegram_peer(db, selection.workspace_id, selected.peer_kind, selection.peer_id)
     lock_source(db, *key)
@@ -58,13 +63,26 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
         or (binding.policy_ref, binding.generation, binding.peer_id)
         != (selection.policy_ref, selection.generation, selection.peer_id)
         or cursor is None or cursor.generation != selection.generation
-        or source is None or source.kind != "telegram" or not source.is_public or not source.enabled
+        or source is None or source.kind != "telegram" or source.is_public == private or not source.enabled
     ):
-        raise PilotGrantUnavailable("The public binding changed")
+        raise PilotGrantUnavailable("The Telegram binding changed")
+    if isinstance(selected, PrivatePilotSourceScope):
+        binding_matches = (
+            binding.username is None and binding.forum and binding.peer_kind == selected.peer_kind
+            and binding.role == selected.role and binding.topic_id == selected.topic_id
+            and binding.owner_id is None
+        )
+        private_identity: tuple[int | None, int | None] = (selected.topic_id, approval.reader_user_id)
+    else:
+        binding_matches = (
+            binding.username is not None
+            and source_scope(binding, selected.grant_starts_at, selected.grant_expires_at) == selected
+            and (selected.role != "collection" or selected.owner_id is not None)
+            and (selected.owner_id is None or selected.owner_id == approval.reader_user_id)
+        )
+        private_identity = (None, None)
     if (
-        source_scope(binding, selected.grant_starts_at, selected.grant_expires_at) != selected
-        or selected.role == "collection" and selected.owner_id is None
-        or selected.owner_id is not None and selected.owner_id != approval.reader_user_id
+        not binding_matches
         or any(publication_deleted(snapshot, binding.peer_kind, binding.peer_id, message) for message in approval.message_ids)
     ):
         raise PilotGrantUnavailable("The approved message scope changed")
@@ -84,18 +102,36 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
         raise PilotGrantUnavailable("The registry grant is unavailable")
     existing = pilot_restriction(db, binding)
     if existing is not None:
-        if (
-            existing.source_id == selection.source_id and existing.approval_digest == approval.digest
+        same_scope = (
+            existing.source_id == selection.source_id
             and (existing.policy_ref, existing.generation, existing.peer_kind, existing.peer_id)
             == (selection.policy_ref, selection.generation, binding.peer_kind, binding.peer_id)
-            and (tuple(existing.message_ids), existing.project_id, existing.project_revision, existing.project_digest, existing.expires_at)
-            == (approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at)
+            and (existing.project_id, existing.project_revision, existing.project_digest, existing.expires_at)
+            == (approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at)
             and (existing.retention_version, existing.retention_digest) == (approval.retention_version, approval.retention_digest)
+            and (existing.private_topic_id, existing.private_reader_id) == private_identity
             and (grant.mode, grant.starts_at, grant.expires_at)
             == (AccessMode.DENY.value, selected.grant_starts_at, selected.grant_expires_at)
-        ):
+        )
+        if same_scope and existing.approval_digest == approval.digest and tuple(existing.message_ids) == approval.message_ids:
             return False
+        if private and same_scope and previous_approval is not None:
+            changeable = {"message_ids", "consent_reference", "approved_at"}
+            if (
+                previous_approval.digest == existing.approval_digest
+                and previous_approval.message_ids == tuple(existing.message_ids)
+                and set(previous_approval.message_ids) < set(approval.message_ids)
+                and previous_approval.approved_at <= approval.approved_at
+                and previous_approval.model_dump(exclude=changeable) == approval.model_dump(exclude=changeable)
+            ):
+                with journal.guard_epoch(snapshot.epoch):
+                    existing.message_ids = list(approval.message_ids)
+                    existing.approval_digest = approval.digest
+                    db.flush()
+                return True
         raise PilotGrantUnavailable("This peer already has a different pilot restriction")
+    if previous_approval is not None:
+        raise PilotGrantUnavailable("There is no private pilot grant to extend")
     siblings = db.scalars(select(TelegramBinding).where(
         TelegramBinding.workspace_id == selection.workspace_id, TelegramBinding.source_id != selection.source_id,
         TelegramBinding.peer_kind == binding.peer_kind, TelegramBinding.peer_id == binding.peer_id,
@@ -119,6 +155,7 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
             message_ids=list(approval.message_ids), project_id=approval.project_id, project_revision=approval.project_revision,
             project_digest=approval.project_digest, retention_version=approval.retention_version,
             retention_digest=approval.retention_digest, expires_at=approval.expires_at, approval_digest=approval.digest,
+            private_topic_id=private_identity[0], private_reader_id=private_identity[1],
         ))
         grant.starts_at = selected.grant_starts_at
         grant.expires_at = selected.grant_expires_at
@@ -130,6 +167,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Record the owner-approved Telegram pilot grant locally")
     parser.add_argument("--selection", required=True, type=Path)
     parser.add_argument("--approval", required=True, type=Path)
+    parser.add_argument("--extend-from", type=Path, help="Previously issued approval for the same private topic")
     args = parser.parse_args()
     try:
         selection, approval = read_selection(args.selection), read_approval(args.approval)
@@ -140,7 +178,8 @@ def main() -> None:
         engine = create_engine(url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4})
         try:
             with Session(engine) as db, db.begin():
-                created = issue_grant(db, config, selection, approval)
+                previous = read_approval(args.extend_from) if args.extend_from is not None else None
+                created = issue_grant(db, config, selection, approval, previous_approval=previous)
         finally:
             engine.dispose()
     except (ValueError, KeyError, OSError, RuntimeError, SQLAlchemyError):

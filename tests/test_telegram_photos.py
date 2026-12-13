@@ -344,7 +344,8 @@ def test_photo_scope_requires_current_collection_owner_and_topic(failure):
         return types.contacts.ResolvedPeer(types.PeerChannel(peer.id), [found], [])
 
     class Directory(MtprotoDirectory):
-        async def describe(self, channel, username, *, before_rpc=None):
+        async def describe(self, channel, username, *, topic_id=None, before_rpc=None):
+            assert topic_id == 41
             return ResolvedSource(peer, "Synthetic collection", (Role.COLLECTION,), owner_id=self.account_id)
 
     directory = Directory(rpc, 99 if failure == "different_owner" else 17)

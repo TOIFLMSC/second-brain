@@ -16,7 +16,7 @@ type Resolved = {
   allowed_roles: Role[]; topics: Choice[]; authors: Choice[];
 };
 type Source = Scope & {
-  id: string; name: string; username: string; peer_id: string; peer_kind: Kind; forum: boolean;
+  id: string; name: string; username: string | null; peer_id: string; peer_kind: Kind; forum: boolean;
   role: Role; mode: Mode; blocked_reason: string | null; since: string; paused: boolean;
   revoked: boolean; generation: number; last_received_at: string | null;
   coverage: { through: string; highest_seen: string; gap_after: string | null; gap_through: string | null;
@@ -49,6 +49,7 @@ function dateTime(value: string) {
 }
 
 function reception(source: Source) {
+  if (source.username === null) return source.revoked ? "Подключение отозвано" : "Нужен допуск";
   if (source.revoked) return "Допуск отозван";
   if (source.blocked_reason) return "Приём остановлен";
   if (source.paused) return "На паузе";
@@ -85,6 +86,12 @@ function ScopeFields({ options, scope, change }: {
 }
 
 export function AddSource() {
+  return <><Page title="Добавить источник" /><ManualTelegramSource /></>;
+}
+
+export function ManualTelegramSource({ visible = true, onCancel, onSaving }: {
+  visible?: boolean; onCancel?: () => void; onSaving?: (saving: boolean) => void;
+}) {
   const { go } = useNavigation();
   const mutate = useMutation();
   const [address, setAddress] = useState("");
@@ -96,8 +103,12 @@ export function AddSource() {
   const input = useRef<HTMLInputElement>(null);
   const result = useRef<HTMLHeadingElement>(null);
   const checkVersion = useRef(0);
+  const isVisible = useRef(visible);
+  isVisible.current = visible;
 
-  useEffect(() => { if (options) result.current?.focus(); }, [options]);
+  useEffect(() => { if (visible && options) result.current?.focus(); }, [visible, options]);
+  useEffect(() => { if (visible && onCancel) input.current?.focus(); }, [visible, onCancel]);
+  useEffect(() => { if (!visible) { checkVersion.current++; setPending(null); } }, [visible]);
 
   const check = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -105,11 +116,11 @@ export function AddSource() {
     setPending("check"); setError(null); setOptions(null);
     try {
       const found = await mutate<Resolved>("/sources/check", { address });
-      if (version !== checkVersion.current) return;
+      if (version !== checkVersion.current || !isVisible.current) return;
       setRole(found.allowed_roles.includes("collection") ? "collection" : found.allowed_roles[0]);
       setScope(emptyScope); setOptions(found);
     } catch (failure) {
-      if (version !== checkVersion.current) return;
+      if (version !== checkVersion.current || !isVisible.current) return;
       setError(failure instanceof ApiError && failure.status === 422
         ? "Укажите доступный публичный канал или супергруппу. Ссылка по приглашению не подходит."
         : "Публичный адрес не удалось проверить. Проверьте сеанс Telegram и повторите.");
@@ -119,24 +130,22 @@ export function AddSource() {
 
   const save = async () => {
     if (!options || pending) return;
-    setPending("save"); setError(null);
+    setPending("save"); setError(null); onSaving?.(true);
     try {
       const saved = await mutate<Source>("/sources", {
         address, role, expected_peer_id: options.peer_id, expected_peer_kind: options.peer_kind,
         ...(role === "collection" ? scope : emptyScope),
       });
-      if (input.current) go(locationFor("source", { id: saved.id }), true);
+      if (input.current && isVisible.current) go(locationFor("source", { id: saved.id }), true);
     } catch (failure) {
       setError(failure instanceof ApiError && failure.status === 409
         ? "Источник уже добавлен или адрес изменился. Проверьте адрес ещё раз."
         : "Источник не удалось сохранить. Проверьте адрес и выбранные настройки.");
       setOptions(null); input.current?.focus();
-    } finally { setPending(null); }
+    } finally { setPending(null); onSaving?.(false); }
   };
 
-  return <>
-    <Page title="Добавить источник" />
-    <section className="stack source-setup" data-page-ready>
+  return <section className="stack source-setup" data-page-ready hidden={!visible}>
       <form className="form" onSubmit={(event) => void check(event)}>
         <label htmlFor="source-address">Публичный адрес Telegram</label>
         <input ref={input} id="source-address" value={address} required maxLength={180}
@@ -150,7 +159,8 @@ export function AddSource() {
           <button className="button primary" disabled={pending !== null}>
             {pending === "check" ? "Проверяем адрес…" : "Проверить адрес"}
           </button>
-          <Link className="link-button secondary" href={listLocation}>К источникам</Link>
+          {onCancel ? <button type="button" className="button secondary" onClick={onCancel} disabled={pending === "save"}>
+            Закрыть ввод</button> : <Link className="link-button secondary" href={listLocation}>К источникам</Link>}
         </div>
       </form>
       {options && <section className="case-block" aria-labelledby="resolved-source">
@@ -169,8 +179,7 @@ export function AddSource() {
           {pending === "save" ? "Сохраняем…" : "Сохранить источник"}
         </button></div>
       </section>}
-    </section>
-  </>;
+  </section>;
 }
 
 function SourceCard({ initial, reading, update, reload }: {
@@ -190,17 +199,24 @@ function SourceCard({ initial, reading, update, reload }: {
   const settings = useRef<HTMLButtonElement>(null);
   const revoke = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
+  const topicStatus = useRef<HTMLElement>(null);
   const attempt = useRef(0);
+  const privateTopic = source.username === null;
 
   useEffect(() => {
     if (reading && ["", "main", "page-title"].includes(document.activeElement?.id ?? "")) heading.current?.focus();
     return () => { attempt.current++; };
   }, [reading]);
-  useEffect(() => { if (revoking || editing) panel.current?.querySelector<HTMLElement>("input, select, button")?.focus(); },
-    [revoking, editing]);
+  useEffect(() => {
+    if (revoking || editing) panel.current?.querySelector<HTMLElement>(
+      privateTopic ? "[data-cancel-revoke]" : "input, select, button",
+    )?.focus();
+  }, [revoking, editing, privateTopic]);
+  useEffect(() => { if (privateTopic && source.revoked && message) topicStatus.current?.focus(); },
+    [privateTopic, source.revoked, message]);
 
   const closePanel = () => {
-    if (revoking) { setRevoking(false); revoke.current?.focus(); }
+    if (revoking) { setRevoking(false); if (privateTopic) setMessage(""); revoke.current?.focus(); }
     if (editing) { setEditing(null); settings.current?.focus(); }
   };
   const goBack = () => back(listLocation, "sources");
@@ -225,7 +241,9 @@ function SourceCard({ initial, reading, update, reload }: {
       if (version !== attempt.current) return;
       if (failure instanceof ApiError && [403, 404, 409].includes(failure.status)) {
         setStale(true); setMessage("Состояние источника изменилось. Обновите карточку.");
-      } else setMessage("Запрос не завершился. Проверьте подключение и повторите.");
+      } else setMessage(privateTopic && action === "revoke"
+        ? "Не удалось отозвать подключение. Повторите попытку."
+        : "Запрос не завершился. Проверьте подключение и повторите.");
     } finally { if (version === attempt.current) setPending(null); }
   };
   const action = (name: string, values: object = {}) => {
@@ -273,13 +291,15 @@ function SourceCard({ initial, reading, update, reload }: {
       if (version !== attempt.current) return;
       setRevoking(false);
       apply({ ...source, mode: "deny", revoked: true, coverage: null, last_received_at: null });
-      setMessage("Допуск отозван."); heading.current?.focus();
+      setMessage(privateTopic ? "Подключение отозвано" : "Допуск отозван.");
+      if (!privateTopic) heading.current?.focus();
     });
   };
 
-  const publicAccess = !source.blocked_reason && !source.revoked;
+  const publicAccess = !privateTopic && !source.blocked_reason && !source.revoked;
   const canPreview = publicAccess && source.mode !== "deny" && !stale;
-  const canEdit = publicAccess || source.blocked_reason === "topic_unavailable" || source.blocked_reason === "scope_unavailable";
+  const canEdit = !privateTopic && (publicAccess || source.blocked_reason === "topic_unavailable"
+    || source.blocked_reason === "scope_unavailable");
   const busy = pending !== null;
   const coverage = source.coverage;
   const canManage = !source.revoked && !stale;
@@ -291,33 +311,41 @@ function SourceCard({ initial, reading, update, reload }: {
       ? ` Пропуск после позиции ${coverage.gap_after} до ${coverage.gap_through}.` : ""}` : "Ещё не проверен"],
     ["Режим приёма", reception(source)], ["Начало наблюдения", dateTime(source.since)],
     ["Последнее принятое событие", source.last_received_at ? dateTime(source.last_received_at) : "Пока нет"],
-    ...(source.role === "collection" && source.forum ? [["Тема", source.topic_id ? `ID ${source.topic_id}` : "Все темы"]] : []),
+    ...(source.forum && (source.role === "collection" || source.topic_id) ? [["Тема", source.topic_id ? `ID ${source.topic_id}` : "Все темы"]] : []),
     ...(source.role === "collection" ? [["Авторы", source.allowed_author_ids.length > 0
       ? `Владелец и ${source.allowed_author_ids.length} доп.` : "Владелец"]] : []),
   ];
 
   return <article className="case source-card" data-page-ready>
     <Link href={listLocation} className="mobile-back" onClick={(event) => { event.preventDefault(); goBack(); }}>К источникам</Link>
-    <p className="trail">{roles[source.role]}</p>
+    {!privateTopic && <p className="trail">{roles[source.role]}</p>}
     <h2 className="case-title" id="detail-title" tabIndex={-1} ref={heading}>{source.name}</h2>
-    <p className="meta origin">@{source.username} · ID {source.peer_id}</p>
-    <dl className="source-facts">{facts.map(([label, value]) => <div key={label}>
+    <p className="meta origin">{privateTopic ? "Закрытый форум" : `@${source.username} · ID ${source.peer_id}`}</p>
+    {privateTopic ? <dl className="source-facts">
+      <div><dt>Тема</dt><dd>ID {source.topic_id}</dd></div>
+      <div><dt>Обработка</dt><dd role="status" tabIndex={-1} ref={topicStatus}>{reception(source)}</dd></div>
+    </dl> : <dl className="source-facts">{facts.map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
-    </div>)}</dl>
+    </div>)}</dl>}
+    {privateTopic && !source.revoked && <p>Чтение начнётся после подтверждения темы и авторов.</p>}
     {source.blocked_reason === "address_reassigned" && <Notice>Сохранён прежний ID. Новый канал не подключён.</Notice>}
     {publicAccess && source.mode === "deny" && <Notice action={<Link href={locationFor("capture")}>
       Добавить личную заметку</Link>}>Для материала нет допуска к разбору.</Notice>}
-    {message && <Notice action={stale && <button className="button secondary" onClick={reload}>Обновить</button>}>
+    {message && !(privateTopic && (revoking || source.revoked)) && <Notice action={stale && <button className="button secondary" onClick={reload}>Обновить</button>}>
       {message}</Notice>}
-    <div className="actions case-actions">
+    {!privateTopic && <div className="actions case-actions">
       {!source.revoked && <button className="button primary" disabled={!canPreview || source.paused || busy}
         onClick={() => void action("coverage")}>
         {pending === "coverage" ? "Проверяем охват…" : "Проверить охват"}
       </button>}
       {canPreview && <button className="button secondary" disabled={busy}
         aria-expanded={preview !== null} onClick={() => void openPreview()}>Предпросмотр</button>}
-    </div>
-    {canManage && <details className="source-operations">
+    </div>}
+    {canManage && <details className="source-operations" onToggle={(event) => {
+      if (privateTopic && revoking && !event.currentTarget.open) {
+        setRevoking(false); setMessage(""); event.currentTarget.querySelector("summary")?.focus();
+      }
+    }}>
       <summary>Управление источником</summary>
       <div className="actions case-actions">
         {publicAccess && source.mode !== "deny" && <button className="button secondary" disabled={busy}
@@ -325,18 +353,21 @@ function SourceCard({ initial, reading, update, reload }: {
         {canEdit && source.role === "collection" && <button className="button secondary" ref={settings}
           disabled={busy && pending !== "coverage"} onClick={() => void edit()}>
           {source.forum ? "Изменить тему и авторов" : "Изменить авторов"}</button>}
-        <button className="button secondary" disabled={busy} onClick={() => void action("recheck")}>Проверить доступ</button>
+        {!privateTopic && <button className="button secondary" disabled={busy} onClick={() => void action("recheck")}>Проверить доступ</button>}
         <button className="button secondary" ref={revoke} disabled={pending === "revoke"} onClick={() => {
           attempt.current++; setPending(null); setPreview(null); setEditing(null); setRevoking(true);
-        }}>Отозвать допуск</button>
+        }}>{privateTopic ? "Отозвать подключение" : "Отозвать допуск"}</button>
       </div>
     </details>}
     {revoking && <section className="case-block" ref={panel} aria-labelledby="revoke-title">
-      <h3 id="revoke-title">Отозвать допуск для этого источника?</h3>
-      <p>Текст полученных материалов и зависимые данные станут недоступны.</p>
+      <h3 id="revoke-title">{privateTopic ? "Отозвать подключение темы?" : "Отозвать допуск для этого источника?"}</h3>
+      <p>{privateTopic ? "Эту тему больше нельзя будет подключить в Second Brain."
+        : "Текст полученных материалов и зависимые данные станут недоступны."}</p>
+      {privateTopic && message && <Notice action={stale && <button className="button secondary" onClick={reload}>Обновить</button>}>
+        {message}</Notice>}
       <div className="actions"><button className="button primary" disabled={busy || stale}
         onClick={() => void confirmRemoval()}>Подтвердить отзыв</button>
-      <button className="button secondary" disabled={busy} onClick={closePanel}>Отмена</button></div>
+      <button className="button secondary" data-cancel-revoke disabled={busy} onClick={closePanel}>Отмена</button></div>
     </section>}
     {editing && <section className="case-block" ref={panel} aria-label="Настройки подборки">
       <ScopeFields options={editing} scope={scope} change={setScope} />
@@ -393,13 +424,14 @@ export function Sources({ id, kind, addFocus, beginAdd, invalidateRss }: {
         {rss.state === "error" && <RequestFailure subject="Не удалось загрузить RSS-ленты" error={rss.error} retry={rss.retry} />}
         {(read.state === "ready" || rss.state === "ready") && <div data-page-ready={ready || undefined}>
           {sources.length + feeds.length === 0 && read.state === "ready" && rss.state === "ready" ?
-            <p>Здесь появятся выбранные публичные каналы, группы и RSS-ленты.</p> :
+            <p>Здесь появятся выбранные каналы, темы Telegram и RSS-ленты.</p> :
             <ol className="items">{sources.map((source) => <li key={source.id}>
               <Link className="item" id={`source-${source.id}`} aria-current={selected === source.id ? "page" : undefined}
                 href={locationFor("source", { id: source.id })}>
                 <span className="item-title">{source.name}</span>
-                <span className="item-meta">{roles[source.role]}</span>
-                <span className="queue-state">{reception(source)} · {modes[source.mode]}</span>
+                <span className="item-meta">{source.username === null ? `Закрытый форум · Тема ID ${source.topic_id}`
+                  : roles[source.role]}</span>
+                <span className="queue-state">{reception(source)}{source.username !== null && ` · ${modes[source.mode]}`}</span>
               </Link>
             </li>)}{feeds.map((feed) => <li key={feed.id}>
               <Link className="item" id={`rss-source-${feed.id}`} aria-current={selected === feed.id ? "page" : undefined}

@@ -47,7 +47,7 @@ test("confirms a daily schedule and reconciles a lost save answer", async ({ pag
   await expect(settings).toBeFocused();
 
   await settings.click();
-  await clock.fill("07:35");
+  await clock.fill("00:00");
   await page.getByRole("button", { name: "Проверить настройку" }).click();
   let committed = 0;
   await page.route("**" + path + "/actions", async (route) => {
@@ -60,8 +60,8 @@ test("confirms a daily schedule and reconciles a lost save answer", async ({ pag
   expect(committed).toBe(201);
   await page.getByRole("button", { name: "Проверить состояние" }).press("Enter");
   await expect(page.getByRole("heading", { name: "Рассылка включена" })).toBeFocused();
-  await expect(page.getByText("07:35 · Москва", { exact: true })).toBeVisible();
-  await expect(page.locator(".schedule-panel").getByRole("status")).toHaveText("Расписание подтверждено.");
+  await expect(page.getByText("00:00 · Москва", { exact: true })).toBeVisible();
+  await expect(page.locator(".schedule-panel > [role='status']")).toHaveText("Расписание подтверждено.");
   for (const width of [320, 390, 768, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     await page.evaluate((large) => { document.documentElement.style.fontSize = large ? "200%" : ""; }, width <= 390);
@@ -75,9 +75,79 @@ test("confirms a daily schedule and reconciles a lost save answer", async ({ pag
     expect(overflow.width, JSON.stringify(overflow)).toBeLessThanOrEqual(width);
   }
 
+  const upcoming = page.getByRole("region", { name: "Важность ближайшего обзора" });
+  const important = upcoming.getByRole("button", { name: "Важно", exact: true });
+  const status = upcoming.getByRole("status");
+  await page.setViewportSize({ width: 320, height: 900 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  await expect(important).toBeVisible();
+  const schedule = await (await page.request.get(path)).json();
+  const comparisonPath = `/brief/comparisons/${schedule.next_report_day}`;
+  const openDay = await page.request.post(comparisonPath, { headers, data: { timezone: "Europe/Moscow" } });
+  expect(openDay.status()).toBe(409);
+
+  let markResponse = 0;
+  await page.route("**" + comparisonPath + "/window", async (route) => {
+    const response = await route.fetch();
+    markResponse = response.status();
+    expect(route.request().postDataJSON()).toEqual({
+      important: true, version: schedule.version, due_at: schedule.next_due_at,
+    });
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await important.press("Space");
+  const verifyMark = upcoming.getByRole("button", { name: "Проверить отметку" });
+  await expect(verifyMark).toBeFocused();
+  expect(markResponse).toBe(200);
+  await verifyMark.press("Enter");
+  await expect(important).toBeFocused();
+  await expect(important).toHaveAttribute("aria-pressed", "true");
+  await page.reload();
+  await expect(important).toHaveAttribute("aria-pressed", "true");
+  await expect(status).toHaveText("Отмечена как важная.");
+
+  const preview = await (await page.request.get(path + "?preview_time=00:15")).json();
+  const shifted = await page.request.post(path + "/actions", { headers, data: {
+    id: crypto.randomUUID(), action: "set_time", expected_version: schedule.version,
+    local_time: "00:15", expected_due_at: preview.preview_due_at,
+  } });
+  expect(shifted.status()).toBe(201);
+  await upcoming.getByRole("button", { name: "Неважно" }).press("Enter");
+  const updateSchedule = upcoming.getByRole("button", { name: "Обновить расписание" });
+  await expect(updateSchedule).toBeFocused();
+  await updateSchedule.press("Enter");
+  await expect(important).toBeFocused();
+  await expect(status).toHaveText("Не отмечена.");
+  await expect(upcoming.locator("time")).toHaveAttribute("datetime", preview.preview_due_at);
+  await expect(important).toHaveAttribute("aria-pressed", "false");
+
+  const secondWindow = await (await page.request.get(path)).json();
+  let releaseResponse!: () => void;
+  let confirmCommit!: (status: number) => void;
+  const pendingResponse = new Promise<void>((resolve) => { releaseResponse = resolve; });
+  const saveCommitted = new Promise<number>((resolve) => { confirmCommit = resolve; });
+  await page.route(`**/brief/comparisons/${secondWindow.next_report_day}/window`, async (route) => {
+    const response = await route.fetch();
+    confirmCommit(response.status());
+    await pendingResponse;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await important.press("Space");
+    expect(await saveCommitted).toBe(200);
+    await page.getByRole("button", { name: "Изменить время" }).click();
+    await clock.fill("00:30");
+    await page.getByRole("button", { name: "Проверить настройку" }).click();
+    await page.getByRole("button", { name: "Сохранить время" }).click();
+    await expect(page.getByText("00:30 · Москва", { exact: true })).toBeVisible();
+  } finally { releaseResponse(); }
+  await expect(status).toHaveText("Не отмечена.");
+  await expect(important).toHaveAttribute("aria-pressed", "false");
+
   await page.getByRole("button", { name: "Поставить на паузу" }).click();
   await expect(page.getByRole("heading", { name: "Рассылка на паузе" })).toBeVisible();
   await expect(page.getByText("Следующая проверка")).toHaveCount(0);
+  await expect(upcoming).toHaveCount(0);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Рассылка на паузе" })).toBeVisible();
   await page.getByRole("button", { name: "Возобновить", exact: true }).click();
@@ -96,8 +166,17 @@ test("confirms a daily schedule and reconciles a lost save answer", async ({ pag
   await page.getByRole("button", { name: "Повторить сохранение" }).click();
   expect((await retried).postDataJSON().id).toBe(actionId);
   await expect(page.getByRole("heading", { name: "Рассылка включена" })).toBeVisible();
-  await page.getByRole("button", { name: "Поставить на паузу" }).click();
+  await expect(important).toBeVisible();
+  const resumed = await (await page.request.get(path)).json();
+  const paused = await page.request.post(path + "/actions", { headers, data: {
+    id: crypto.randomUUID(), action: "pause", expected_version: resumed.version,
+  } });
+  expect(paused.status()).toBe(201);
+  await important.press("Space");
+  await expect(updateSchedule).toBeFocused();
+  await updateSchedule.press("Enter");
   await expect(page.getByRole("heading", { name: "Рассылка на паузе" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Возобновить", exact: true })).toBeFocused();
   await page.getByRole("link", { name: "К обзору" }).press("Enter");
   await expect(page.getByLabel("День обзора")).toHaveValue("2026-03-08");
   await expect(scheduleLink).toBeFocused();

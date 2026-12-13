@@ -127,6 +127,7 @@ class BriefRun(Base):
     state: Mapped[str] = mapped_column(String(12))
     coverage_complete: Mapped[bool | None] = mapped_column(Boolean)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class BriefRestoreFence(Base):

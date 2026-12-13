@@ -48,7 +48,8 @@ def media_scope(
         return None
     lock_source(db, lease.workspace_id, lease.source_id)
     binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id), populate_existing=True)
-    if binding is None or binding.policy_ref != lease.policy_ref or binding.paused or pilot_restriction(db, binding) is not None:
+    if (binding is None or binding.username is None or binding.policy_ref != lease.policy_ref
+            or binding.paused or pilot_restriction(db, binding) is not None):
         return None
     revision = db.get(Revision, (lease.workspace_id, lease.source_id, lease.revision_id))
     if revision is None or not eligible_revision(db, revision):

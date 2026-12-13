@@ -69,6 +69,8 @@ def admitted_targets(db: Session, settings: Settings) -> set[Target]:
     snapshots: dict[UUID, JournalSnapshot] = {}
     targets = set()
     for row in rows:
+        if row.username is None:
+            continue
         if row.workspace_id not in snapshots:
             _, snapshots[row.workspace_id] = checked_journal(db, settings.revocations, row.workspace_id)
         if not is_revoked(snapshots[row.workspace_id], row.source_id):

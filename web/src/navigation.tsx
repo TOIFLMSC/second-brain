@@ -57,9 +57,9 @@ export function Navigator({ children }: PropsWithChildren) {
     const restore = () => {
       const target = typeof focus === "string" && document.getElementById(focus);
       const current = new URLSearchParams(location).get("view") ?? "inbox";
-      const ready = current === "inbox" ? ".inbox-list [data-page-ready], .login"
-        : "[data-page-ready], .login";
-      if (!target && !document.querySelector(ready)) return;
+      const ready = current === "inbox" ? ".inbox-list [data-inbox-ready], .login"
+        : current === "telegram-batch" ? ".telegram-batch[data-page-ready], .login" : "[data-page-ready], .login";
+      if ((!target || current === "inbox") && !document.querySelector(ready)) return;
       if (target) {
         for (let details = target.closest("details"); details; details = details.parentElement?.closest("details") ?? null) {
           details.open = true;
@@ -83,14 +83,18 @@ export function Navigator({ children }: PropsWithChildren) {
     else {
       const current = pageQuery(currentRoute()).get("view") ?? "inbox";
       const next = pageQuery(destination).get("view");
-      const entrance = current === "inbox" && (next === "idea" || next === "capture-detail");
+      const batchEntry = current === "inbox" && next === "telegram-batch";
+      const batchSteps = history.state?.batchDepth;
+      const batchDepth = batchEntry ? 1
+        : current === "telegram-batch" && next === "telegram-batch" && typeof batchSteps === "number" ? batchSteps + 1 : undefined;
+      const entrance = (current === "inbox" && (next === "idea" || next === "capture-detail")) || batchDepth !== undefined;
       const parents = history.state?.groupingDepth;
       const groupingDepth = next === "grouping" && current === "today" ? 1
         : next === "grouping" && current === "grouping" && typeof parents === "number" ? parents + 1 : undefined;
       history.replaceState({
         ...history.state, focus: document.activeElement?.id, scroll: window.scrollY,
       }, "");
-      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0, groupingDepth }, "", destination);
+      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0, groupingDepth, batchDepth }, "", destination);
     }
     setRoute(destination);
     setRestoring(false);
@@ -98,8 +102,10 @@ export function Navigator({ children }: PropsWithChildren) {
   };
   const back = (fallback: string, sourceView: string) => {
     const depth = history.state?.groupingDepth;
+    const batchDepth = history.state?.batchDepth;
     const current = pageQuery(currentRoute()).get("view");
     if (current === "grouping" && sourceView === "today" && typeof depth === "number" && depth > 0) history.go(-depth);
+    else if (current === "telegram-batch" && sourceView === "inbox" && typeof batchDepth === "number" && batchDepth > 0) history.go(-batchDepth);
     else if (sourceView === "search" && history.state?.from && pageQuery(currentRoute()).get("from") === "search") history.back();
     else if (history.state?.from === sourceView) history.back();
     else go(fallback);

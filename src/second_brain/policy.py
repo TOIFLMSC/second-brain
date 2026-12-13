@@ -34,6 +34,7 @@ class SourceGrant:
     starts_at: datetime
     expires_at: datetime
     revoked_at: datetime | None = None
+    private_pilot_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ def admit(
     """Evaluate trusted grant metadata without inspecting the captured body."""
     if grant is None or grant.scope != scope:
         return Admission(AccessMode.DENY, "grant_unavailable")
-    if not grant.is_public or not grant.source_enabled or grant.revoked_at is not None:
+    if not (grant.is_public or grant.private_pilot_only) or not grant.source_enabled or grant.revoked_at is not None:
         return Admission(AccessMode.DENY, "source_unavailable")
     if any(value.utcoffset() is None for value in (now, grant.starts_at, grant.expires_at)):
         return Admission(AccessMode.DENY, "grant_time_invalid")

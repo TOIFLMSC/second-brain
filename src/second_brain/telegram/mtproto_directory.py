@@ -10,7 +10,7 @@ from telethon import errors, functions, types
 from second_brain.policy import AccessMode
 from second_brain.telegram.album import MAX_ALBUM_MEMBERS, AlbumProbe
 from second_brain.telegram.coverage import VerifiedRange, VerifiedSnapshot
-from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
+from second_brain.telegram.directory import MAX_TOPIC_ID, Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.mtproto_events import channel_id, decode_difference, decode_message
 from second_brain.telegram.normalize import (
     EventKind,
@@ -28,6 +28,11 @@ Rpc = Callable[[object], Awaitable[object]]
 PAGE_SIZE = 50
 MAX_PAGES = 4
 TRANSPORT_COOLDOWN_SECONDS = 60
+
+
+def public_usernames(channel: types.Channel) -> tuple[str, ...]:
+    primary = (channel.username,) if channel.username else ()
+    return (*primary, *(alias.username for alias in channel.usernames or () if alias.active))
 
 
 class MtprotoDirectory:
@@ -57,6 +62,10 @@ class MtprotoDirectory:
         except (errors.UsernameInvalidError, errors.UsernameNotOccupiedError, errors.ChannelPrivateError,
                 errors.ChannelInvalidError, errors.ChannelPublicGroupNaError):
             raise DirectoryError("not_public") from None
+        except errors.TopicDeletedError:
+            raise DirectoryError(
+                "topic_unavailable" if isinstance(request, functions.messages.GetForumTopicsByIDRequest) else "unavailable"
+            ) from None
         except (errors.RPCError, errors.TypeNotFoundError, ConnectionError, OSError):
             raise DirectoryError("unavailable") from None
 
@@ -71,9 +80,7 @@ class MtprotoDirectory:
         for channel in resolved.chats:
             if not isinstance(channel, types.Channel) or channel.id != resolved.peer.channel_id or channel.min:
                 continue
-            names = {alias.username.casefold() for alias in channel.usernames or () if alias.active}
-            if channel.username:
-                names.add(channel.username.casefold())
+            names = {name.casefold() for name in public_usernames(channel)}
             if canonical in names and bool(channel.broadcast) != bool(channel.megagroup) and not channel.monoforum:
                 return channel
         raise DirectoryError("not_public")
@@ -101,12 +108,13 @@ class MtprotoDirectory:
             return (Role.FEED, Role.COLLECTION)
         return (Role.FEED,)
 
-    async def resolve(self, username: str) -> ResolvedSource:
+    async def resolve(self, username: str, *, topic_id: int | None = None) -> ResolvedSource:
         channel = await self.channel(username)
-        return await self.describe(channel, username)
+        return await self.describe(channel, username, topic_id=topic_id)
 
     async def describe(
-        self, channel: types.Channel, username: str, *, before_rpc: Callable[[], Awaitable[None]] | None = None,
+        self, channel: types.Channel, username: str, *, topic_id: int | None = None,
+        before_rpc: Callable[[], Awaitable[None]] | None = None,
     ) -> ResolvedSource:
         peer = self.peer(username, channel)
         roles = self.roles(channel)
@@ -124,17 +132,34 @@ class MtprotoDirectory:
                     start = current.full_chat.pts
             if start is None:
                 raise DirectoryError("unavailable")
-            if channel.forum and Role.COLLECTION in roles:
+            if channel.forum and (Role.COLLECTION in roles or topic_id is not None):
                 if before_rpc is not None:
                     await before_rpc()
-                result = await self.call(functions.messages.GetForumTopicsRequest(
-                    types.InputPeerChannel(address.channel_id, address.access_hash), None, 0, 0, 100,
-                ))
-                if isinstance(result, types.messages.ForumTopics):
-                    topics = tuple(Choice(topic.id, topic.title) for topic in result.topics
-                                   if isinstance(topic, types.ForumTopic) and topic.id > 0 and not topic.hidden)
+                topics = await self.forum_topics(address, topic_id)
         return ResolvedSource(peer, channel.title, roles, self.account_id if Role.COLLECTION in roles else None,
                               topics=topics, start_after=start)
+
+    async def forum_topics(self, address: types.InputChannel, topic_id: int | None) -> tuple[Choice, ...]:
+        peer = types.InputPeerChannel(address.channel_id, address.access_hash)
+        if topic_id is None:
+            result = await self.call(functions.messages.GetForumTopicsRequest(peer, None, 0, 0, 100))
+        else:
+            if not 0 < topic_id <= MAX_TOPIC_ID:
+                return ()
+            try:
+                result = await self.call(functions.messages.GetForumTopicsByIDRequest(peer, [topic_id]))
+            except DirectoryError as error:
+                if error.reason == "topic_unavailable":
+                    return ()
+                raise
+            if not isinstance(result, types.messages.ForumTopics):
+                raise DirectoryError("unavailable")
+        if not isinstance(result, types.messages.ForumTopics):
+            return ()
+        return tuple(Choice(topic.id, topic.title) for topic in result.topics if (
+            isinstance(topic, types.ForumTopic) and 0 < topic.id <= MAX_TOPIC_ID and not topic.hidden
+            and (topic_id is None or topic.id == topic_id)
+        ))
 
     async def confirm_album(
         self, rule: SourceRule, peer: Peer, probe: AlbumProbe, *, mode: AccessMode,

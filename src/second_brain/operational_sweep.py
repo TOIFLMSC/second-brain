@@ -9,6 +9,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.budget import AnalysisBudget
 from second_brain.brief_models import BriefRun
+from second_brain.comparison_models import (
+    PilotBallot,
+    PilotComparison,
+    PilotImportance,
+    PilotObservation,
+)
 from second_brain.decision_models import LinkedRecheck
 from second_brain.retention_access import operational_visible
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
@@ -30,6 +36,20 @@ def sweep_operational_records(db: Session, workspace_id: UUID, snapshot: Journal
     # The schedule's last_run_day remains after old diagnostics are removed.
     db.execute(delete(BriefRun).where(
         BriefRun.workspace_id == workspace_id, ~operational_visible(snapshot, BriefRun.recorded_at, now=now),
+    )).close()
+    db.execute(delete(PilotBallot).where(
+        PilotBallot.workspace_id == workspace_id, ~operational_visible(snapshot, PilotBallot.recorded_at, now=now),
+    )).close()
+    db.execute(update(PilotComparison).where(
+        PilotComparison.workspace_id == workspace_id,
+        or_(func.jsonb_array_length(PilotComparison.slots) > 0, PilotComparison.omission_refs.is_not(None)),
+        ~operational_visible(snapshot, PilotComparison.created_at, now=now),
+    ).values(slots=[], omission_refs=None)).close()
+    db.execute(delete(PilotImportance).where(
+        PilotImportance.workspace_id == workspace_id, ~operational_visible(snapshot, PilotImportance.recorded_at, now=now),
+    )).close()
+    db.execute(delete(PilotObservation).where(
+        PilotObservation.workspace_id == workspace_id, ~operational_visible(snapshot, PilotObservation.recorded_at, now=now),
     )).close()
     # mark_update locks replay guards before receipt rows. This transaction
     # does not take a bot-link lock.

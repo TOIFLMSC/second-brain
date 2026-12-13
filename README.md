@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API and Web interface support sign-in, project passports, source capture, decision history, and a registry for Telegram and public RSS. The browser acceptance suite uses fictional sources. A live Telegram adapter is in development.
+The local API and Web interface support sign-in, project passports, source capture, decision history, and a registry for Telegram and public RSS. The browser acceptance suite uses fictional sources. The [Telegram pilot guide](docs/operations/pilot.md) covers the local rehearsal and the steps for the first live run.
 
 ```mermaid
 flowchart LR
@@ -43,6 +43,17 @@ Use Python 3.12, uv and PostgreSQL 17. Docker Compose can start PostgreSQL on `1
 
 For `uv run --frozen pytest -q`, set `SECOND_BRAIN_TEST_DATABASE_URL` to a migration account for the disposable test database and `SECOND_BRAIN_TEST_RUNTIME_PASSWORD` to the test server's restricted role password. Run `uv run --frozen ruff check .` and `uv run --frozen mypy src` for the remaining backend checks.
 
+### PowerShell setup
+
+Docker Compose reads `.env` for `POSTGRES_PASSWORD`. The application, Alembic and Vite read process environment variables. Set them in the terminals that run those commands. With the Compose database already started, open the maintenance console with `docker compose exec db psql -U sb_local -d second_brain_dev` to create the runtime role in step 2.
+
+```powershell
+$env:SECOND_BRAIN_MIGRATION_DATABASE_URL = 'postgresql+psycopg://sb_local:<encoded-password>@127.0.0.1:55432/second_brain_dev'
+$env:SECOND_BRAIN_DATABASE_URL = 'postgresql+psycopg://sb_runtime:<encoded-password>@127.0.0.1:55432/second_brain_dev'
+```
+
+Use the two respective passwords, URL-encoded where needed. For native PostgreSQL, use the loopback port and the maintenance account and database you created. After owner bootstrap, stop the API before `Remove-Item Env:SECOND_BRAIN_BOOTSTRAP_TOKEN`. Configure the [revocation journal](docs/operations/restore.md#set-up-the-journal) and start the API again. Pure local startup can leave the Telegram bridge and bot environment variables unset. After restarting, sign in through Web and open **Входящие** to check the application path.
+
 ## Capture and prepare
 
 The local API accepts material from a registered manual source with a current grant. The capture request names the source and grant, supplies an external document key and a delivery key, and includes the source revision order and occurrence time. The server records when it observed the capture. Repeating the same delivery returns the existing receipt. A reference-only capture stores its origin URL and creates no analysis job.
@@ -74,13 +85,24 @@ pnpm --dir web install --frozen-lockfile
 pnpm --dir web dev
 ```
 
-Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner's passphrase. The development server proxies API requests to `http://127.0.0.1:8000`. Set `SECOND_BRAIN_WEB_API_ORIGIN` before starting Web if the API uses another loopback port. To add a note in Web, register one active public manual source with an analyze grant.
+Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner's passphrase. The development server proxies API requests to `http://127.0.0.1:8000`. Set `SECOND_BRAIN_WEB_API_ORIGIN` in the Web terminal before starting it if the API uses another loopback port.
+
+### Enable manual captures
+
+After initializing the owner and journal, use the local maintenance shell to authorize the manual source for material you select and have permission to process. The PowerShell example uses a 30-day grant. Choose an expiry with a UTC offset.
+
+```powershell
+$expires = (Get-Date).ToUniversalTime().AddDays(30).ToString('o')
+uv run --frozen python -m second_brain.manual_source --expires-at $expires
+```
+
+The command returns the source ID, grant ID and effective expiry. A repeat with one active grant returns that grant. After expiry or revocation a new grant has a new source ID, so earlier evidence keeps its own access history. Open **Входящие → Добавить находку** and save a permitted note with its source URL. The same manual grant supports [personal Telegram notes](docs/operations/telegram.md#capture-a-personal-note-or-question) once their approved bot workflow is active.
 
 - `GET /inbox` returns the latest authorized proposals and captured materials with separate preparation states. It accepts a project filter, page size and continuation cursor.
 - `POST /inbox/captures` takes a request UUID, title, HTTPS origin, note and optional project. The server chooses the manual grant. The same UUID and input return the original receipt.
 - `POST /inbox/captures/{id}/retry` returns a failed preparation job to the queue under current authorization. Reference-only captures show the source URL without the note.
 - `GET /ideas/{id}?version=1` opens that exact version under current authorization.
-- **Сегодня** opens the daily brief. Follow the [daily brief guide](docs/operations/brief.md) for filters, evidence relationships and coverage states.
+- **Сегодня** opens the daily brief. Follow the [daily brief guide](docs/operations/brief.md) for filters, evidence relationships and coverage states. Open **Сравнить обзоры** to rate a project-ranked and a general review for a closed day. The [review pilot guide](docs/operations/pilot-comparison.md) covers the transition from the exact-post pilot and the measured schedule.
 
 The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. The browser suite injects a directory with fictional sources. Follow the [local Telegram reader setup](docs/operations/telegram.md) for a dedicated MTProto session.
 

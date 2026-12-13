@@ -35,7 +35,7 @@ from second_brain.pilot_probe import (
     configure_pilot_logging,
     locked_pilot_connection,
 )
-from second_brain.preflight import BACKUP_MAX_AGE, LocalPilot, inspect_local_pilot
+from second_brain.preflight import LocalPilot, inspect_local_pilot
 from second_brain.retention_access import operational_expired, retention_observed
 from second_brain.retention_policy import expired
 from second_brain.revocation_journal import JournalUnavailable
@@ -71,9 +71,10 @@ class DeliveryOutcome:
 
 def load_card(db: Session, local: LocalPilot, message_id: int, proposal_id: UUID) -> PilotCard:
     approval = local.approval
-    selection = approval.selection
+    selection = local.delivery_selection
     workspace = selection.workspace_id
-    link = confirmed(lock_link(db, workspace, local.bot), local.bot)
+    bot = local.delivery_bot
+    link = confirmed(lock_link(db, workspace, bot), bot)
     if link is None or (link.link_id, link.user_id, link.chat_id) != (
         selection.link_id, selection.owner_user_id, selection.chat_id,
     ):
@@ -95,7 +96,7 @@ def load_card(db: Session, local: LocalPilot, message_id: int, proposal_id: UUID
             selection.source_id, target.revision.document_id, approval.project_id, approval.project_revision,
         )
         or (content.source_id, content.policy_ref, content.revision_id, content.analysis_provider) != (
-            selection.source_id, selection.policy_ref, target.revision.id, approval.budget.provider,
+            selection.source_id, selection.policy_ref, target.revision.id, approval.hosted_budget.provider,
         )
         or proposal.source_order != target.revision.source_order
         or content.media_input is not False
@@ -118,7 +119,7 @@ def deliver_approved_card(
     local: LocalPilot, factory: sessionmaker[Session], message_id: int, proposal_id: UUID,
     require: Callable[[], None], send: SendPilotCard,
 ) -> DeliveryOutcome:
-    selection = local.approval.selection
+    selection = local.delivery_selection
     require()
     with ExitStack() as guard, factory.begin() as db:
         card = load_card(db, local, message_id, proposal_id)
@@ -169,7 +170,7 @@ def deliver_approved_card(
                 now = datetime.now(UTC)
                 if (
                     not local.approval.current(selection, target.journal.journal_id, now)
-                    or now >= local.recovery.archive_created_at + BACKUP_MAX_AGE
+                    or now >= local.ready_until
                     or expired(target.snapshot.retention, observed, "telegram", "derived", now=now)
                     or operational_expired(target.snapshot, reserved_at, now=now)
                 ):
@@ -235,7 +236,7 @@ def main() -> None:
         _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
         if local is None or args.message_id not in local.approval.message_ids:
             raise ProbeUnavailable("Complete local preflight and select the approved card")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+        credentials = EndpointCredentials.from_env(local.delivery_bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )

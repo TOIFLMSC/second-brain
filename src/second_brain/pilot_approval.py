@@ -14,7 +14,9 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
     field_validator,
+    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -43,7 +45,7 @@ def iso_timestamp(value: object) -> datetime:
 PilotTimestamp = Annotated[AwareDatetime, BeforeValidator(iso_timestamp)]
 
 
-class PilotSelection(BaseModel):
+class PilotAddress(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     workspace_id: UUID
@@ -51,10 +53,20 @@ class PilotSelection(BaseModel):
     policy_ref: UUID
     generation: PeerId
     peer_id: PeerId
+
+
+class PilotSelection(PilotAddress):
     bot_id: TelegramId
     owner_user_id: TelegramId
     chat_id: TelegramId
     link_id: UUID
+
+
+class WebPilotSelection(PilotAddress):
+    mode: Literal["web"]
+
+
+type PilotTarget = PilotSelection | WebPilotSelection
 
 
 class PilotSourceScope(BaseModel):
@@ -76,6 +88,17 @@ class PilotSourceScope(BaseModel):
         return tuple(sorted(set(authors)))
 
 
+class PrivatePilotSourceScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    username: None
+    peer_kind: Literal["supergroup"]
+    role: Literal["collection"]
+    topic_id: PositiveInt
+    grant_starts_at: PilotTimestamp
+    grant_expires_at: PilotTimestamp
+
+
 class PilotBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -90,9 +113,9 @@ class PilotBudget(BaseModel):
 class PilotApproval(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    selection: PilotSelection
+    selection: PilotTarget
     journal_id: UUID
-    source_scope: PilotSourceScope
+    source_scope: PilotSourceScope | PrivatePilotSourceScope
     reader_user_id: TelegramId
     message_ids: tuple[PositiveInt, ...] = Field(min_length=1)
     consent_reference: LocalReference
@@ -102,10 +125,12 @@ class PilotApproval(BaseModel):
     retention_version: PeerId
     retention_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     sweep_interval_seconds: int = Field(strict=True, gt=0, le=86400)
-    encrypted_storage_reference: LocalReference
-    budget: PilotBudget
+    encrypted_storage_reference: LocalReference | None = Field(default=None, exclude_if=lambda value: value is None)
+    local_storage_reference: LocalReference | None = Field(default=None, exclude_if=lambda value: value is None)
+    budget: PilotBudget | None = Field(default=None, exclude_if=lambda value: value is None)
     approved_at: PilotTimestamp
     expires_at: PilotTimestamp
+    grouping_only: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
     @field_validator("message_ids")
     @classmethod
@@ -114,7 +139,31 @@ class PilotApproval(BaseModel):
             raise ValueError("Duplicate approved message")
         return tuple(sorted(values))
 
-    def current(self, selection: PilotSelection, journal_id: UUID, now: datetime) -> bool:
+    @model_validator(mode="after")
+    def bound_private_batch(self) -> "PilotApproval":
+        if isinstance(self.selection, WebPilotSelection) and not isinstance(self.source_scope, PrivatePilotSourceScope):
+            raise PydanticCustomError("web_pilot_topic", "The Web-only pilot requires an exact private topic")
+        if isinstance(self.source_scope, PrivatePilotSourceScope) and len(self.message_ids) > 100:
+            raise ValueError("A private pilot can approve up to 100 exact messages")
+        if self.local_storage_reference is not None:
+            if self.encrypted_storage_reference is not None or not isinstance(self.selection, WebPilotSelection):
+                raise ValueError("Use one documented storage location for the Web-only pilot")
+        elif self.encrypted_storage_reference is None:
+            raise ValueError("Record the approved pilot storage location")
+        if self.grouping_only:
+            if self.local_storage_reference is None or self.budget is not None:
+                raise ValueError("Grouping-only approval requires local Web storage and no hosted budget")
+        elif self.budget is None:
+            raise ValueError("Record the approved hosted budget")
+        return self
+
+    @property
+    def hosted_budget(self) -> PilotBudget:
+        if self.grouping_only or self.budget is None:
+            raise ValueError("This approval does not authorize hosted analysis")
+        return self.budget
+
+    def current(self, selection: PilotTarget, journal_id: UUID, now: datetime) -> bool:
         return (
             self.selection == selection and self.journal_id == journal_id
             and self.approved_at <= now < self.expires_at <= self.source_scope.grant_expires_at
@@ -125,8 +174,8 @@ class PilotApproval(BaseModel):
         return sha256(self.model_dump_json().encode()).hexdigest()
 
 
-def read_selection(path: Path) -> PilotSelection:
-    return PilotSelection.model_validate(read_document(path, MAX_SELECTION_BYTES))
+def read_selection(path: Path) -> PilotTarget:
+    return TypeAdapter[PilotTarget](PilotTarget).validate_python(read_document(path, MAX_SELECTION_BYTES))
 
 
 def read_approval(path: Path) -> PilotApproval:
@@ -134,12 +183,18 @@ def read_approval(path: Path) -> PilotApproval:
 
 
 def source_scope(binding: TelegramBinding, starts_at: datetime, expires_at: datetime) -> PilotSourceScope:
+    if binding.username is None:
+        raise ValueError("This approval requires a public Telegram source")
     return PilotSourceScope.model_validate({
         "username": binding.username.lower(), "peer_kind": binding.peer_kind, "role": binding.role,
         "topic_id": binding.topic_id, "owner_id": binding.owner_id,
         "allowed_authors": tuple(binding.allowed_authors), "since": binding.since,
         "grant_starts_at": starts_at, "grant_expires_at": expires_at,
     })
+
+
+def private_origin(peer_id: int, topic_id: int, message_id: int) -> str:
+    return f"https://t.me/c/{peer_id}/{topic_id}/{message_id}"
 
 
 def read_document(path: Path, limit: int) -> object:

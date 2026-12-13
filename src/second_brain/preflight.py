@@ -29,6 +29,8 @@ from second_brain.pilot_approval import (
     PilotApproval,
     PilotSelection,
     PilotSourceScope,
+    PilotTarget,
+    PrivatePilotSourceScope,
     read_approval,
     read_selection,
     source_scope,
@@ -45,7 +47,7 @@ from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
 from second_brain.revocation_models import RetentionApprovalReceipt, RetentionMaintenancePass
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
-from second_brain.source_access import load_grant
+from second_brain.source_access import load_grant, private_pilot_grant
 from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.bot_models import PersonalBotLink
 from second_brain.telegram.bridge import Bridge
@@ -73,13 +75,14 @@ class DatabaseIdentity:
     journal_id: UUID
     epoch: int
     schema_revision: str
-    source_scope: PilotSourceScope | None = None
+    source_scope: PilotSourceScope | PrivatePilotSourceScope | None = None
     hosted_projects: tuple[tuple[UUID, int, str], ...] = ()
     retention: tuple[int, str, datetime] | None = None
     maintenance: tuple[int, datetime, datetime] | None = None
     deleted_message_ids: frozenset[int] = frozenset()
     pilot_grant_digest: str | None = None
     pilot_grant_limits: tuple[tuple[int, ...], UUID, int, str, datetime, int, str] | None = None
+    private_reader_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,15 +92,44 @@ class RecoveryEvidence:
 
 
 @dataclass(frozen=True)
+class LocalGrouping:
+    approval: PilotApproval
+    identity: DatabaseIdentity
+    settings: Settings = field(repr=False)
+
+
+@dataclass(frozen=True)
 class LocalPilot:
     approval: PilotApproval
     identity: DatabaseIdentity
-    recovery: RecoveryEvidence
+    recovery: RecoveryEvidence | None
     settings: Settings = field(repr=False)
     runtime: AnalysisRuntime
-    bot: BotConfig
+    bot: BotConfig | None
     bot_credential: str = field(repr=False)
     backup_key: bytes = field(repr=False)
+
+    @property
+    def delivery_selection(self) -> PilotSelection:
+        if not isinstance(self.approval.selection, PilotSelection):
+            raise TypeError("The pilot has no approved Telegram delivery recipient")
+        return self.approval.selection
+
+    @property
+    def delivery_bot(self) -> BotConfig:
+        if self.bot is None or not isinstance(self.approval.selection, PilotSelection):
+            raise ValueError("The pilot has no approved Telegram delivery recipient")
+        return self.bot
+
+    @property
+    def archive_digest(self) -> str | None:
+        return self.recovery.archive_digest if self.recovery else None
+
+    @property
+    def ready_until(self) -> datetime:
+        if self.recovery is None:
+            return self.approval.expires_at
+        return min(self.approval.expires_at, self.recovery.archive_created_at + BACKUP_MAX_AGE)
 
     @property
     def provider(self) -> OpenAIProvider:
@@ -111,8 +143,8 @@ class LocalPilot:
 
     def proof_matches(self, proof: EndpointProof, credentials: EndpointCredentials, *, now: datetime) -> bool:
         return proof.matches(
-            self.approval, self.credential_digest(credentials), archive_digest=self.recovery.archive_digest,
-            archive_created_at=self.recovery.archive_created_at, epoch=self.identity.epoch,
+            self.approval, self.credential_digest(credentials), archive_digest=self.archive_digest,
+            archive_created_at=self.recovery.archive_created_at if self.recovery else None, epoch=self.identity.epoch,
             schema_revision=self.identity.schema_revision, now=now, max_age=BACKUP_MAX_AGE,
         )
 
@@ -122,7 +154,7 @@ def check(name: str, ok: bool) -> Check:
 
 
 def source_ready(
-    db: Session, selection: PilotSelection, snapshot: JournalSnapshot, *, now: datetime,
+    db: Session, selection: PilotTarget, snapshot: JournalSnapshot, *, now: datetime,
 ) -> bool:
     bindings = db.scalars(select(TelegramBinding).where(
         TelegramBinding.workspace_id == selection.workspace_id,
@@ -134,6 +166,10 @@ def source_ready(
             continue
         scope = CaptureScope(selection.workspace_id, binding.source_id, binding.policy_ref)
         grant = load_grant(db, scope, source_kind="telegram")
+        if binding.source_id == selection.source_id and binding.username is None:
+            pilot = db.get(PilotSourceGrant, (selection.workspace_id, binding.source_id))
+            if pilot is not None:
+                grant = private_pilot_grant(db, scope, pilot, binding)
         if binding.source_id != selection.source_id:
             if grant is not None and not admit(scope, AccessMode.REFERENCE, grant, now=max(now, grant.starts_at)).denied:
                 return False
@@ -148,11 +184,24 @@ def source_ready(
     return selected
 
 
-def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceScope | None:
+def bound_source_scope(db: Session, selection: PilotTarget) -> PilotSourceScope | PrivatePilotSourceScope | None:
     binding = db.get(TelegramBinding, (selection.workspace_id, selection.source_id))
     scope = CaptureScope(selection.workspace_id, selection.source_id, selection.policy_ref)
+    if binding is None:
+        return None
+    if binding.username is None:
+        pilot = db.get(PilotSourceGrant, (selection.workspace_id, selection.source_id))
+        if pilot is None or pilot.private_topic_id is None:
+            return None
+        private_grant = private_pilot_grant(db, scope, pilot, binding)
+        if private_grant is None:
+            return None
+        return PrivatePilotSourceScope(
+            username=None, peer_kind="supergroup", role="collection", topic_id=pilot.private_topic_id,
+            grant_starts_at=private_grant.starts_at, grant_expires_at=private_grant.expires_at,
+        )
     grant = load_grant(db, scope, source_kind="telegram")
-    if binding is None or grant is None:
+    if grant is None:
         return None
     return source_scope(binding, grant.starts_at, grant.expires_at)
 
@@ -177,12 +226,17 @@ def provider_ready(runtime: AnalysisRuntime | None, source_id: UUID) -> bool:
     return runtime.provider.estimate(smallest_request) <= runtime.daily_token_limit * 4 // 5
 
 
-def text_only_runtime(settings: Settings | None, runtime: AnalysisRuntime | None) -> bool:
+def text_only_intake(settings: Settings | None) -> bool:
     return (
         settings is not None and not (settings.telegram_photo_sources or settings.telegram_pdf_sources)
-        and runtime is not None and runtime.fetcher is None
-        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
         and os.environ.get("SECOND_BRAIN_TELEGRAM_PASSIVE") != "1"
+    )
+
+
+def text_only_runtime(settings: Settings | None, runtime: AnalysisRuntime | None) -> bool:
+    return (
+        text_only_intake(settings) and runtime is not None and runtime.fetcher is None
+        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
     )
 
 
@@ -216,7 +270,7 @@ def verified_restore(
 
 
 def inspect_database(
-    settings: Settings, selection: PilotSelection, bot: BotConfig | None, now: datetime,
+    settings: Settings, selection: PilotTarget, bot: BotConfig | None, now: datetime,
 ) -> tuple[list[Check], DatabaseIdentity | None]:
     url = backup_url(settings.database_url)
     if settings.synthetic_proposals or settings.bootstrap_token is not None or (
@@ -230,6 +284,10 @@ def inspect_database(
         with Session(engine) as db, db.begin():
             db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             owner_matches = db.scalar(select(Owner.workspace_id)) == selection.workspace_id
+            heads = MigrationContext.configure(db.connection()).get_current_heads()
+            checkout = ScriptDirectory(Path(__file__).resolve().parents[2] / "migrations").get_heads()
+            if not owner_matches or len(heads) != 1 or tuple(checkout) != heads:
+                return [check("runtime_database", False)], None
             role_ok = db.scalar(text("""
                 SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
                     AND NOT has_table_privilege(rolname, 'public.capture_revisions', 'DELETE,TRUNCATE')
@@ -263,14 +321,36 @@ def inspect_database(
                            OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')
                            OR has_any_column_privilege(rolname, tables.name, 'INSERT,UPDATE')
                     )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'public.telegram_batch_analysis_attempts', 'public.telegram_batch_analysis_results',
+                            'public.telegram_batch_analysis_inputs'
+                        ]) AS tables(name)
+                        WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
+                           OR NOT has_table_privilege(rolname, tables.name, 'INSERT')
+                           OR has_table_privilege(rolname, tables.name, 'UPDATE,DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+                           OR has_any_column_privilege(rolname, tables.name,
+                               'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
+                           OR (tables.name <> 'public.telegram_batch_analysis_attempts'
+                               AND has_any_column_privilege(rolname, tables.name, 'UPDATE'))
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY['attempt_id', 'approval_digest', 'state']) AS expected(name)
+                        WHERE NOT has_column_privilege(rolname, 'public.telegram_batch_analysis_attempts', expected.name, 'UPDATE')
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'workspace_id', 'source_id', 'batch_id', 'version', 'project_id', 'project_revision'
+                        ]) AS fixed(name)
+                        WHERE has_column_privilege(rolname, 'public.telegram_batch_analysis_attempts', fixed.name, 'UPDATE')
+                    )
                 FROM pg_roles WHERE rolname = current_user AND rolname = 'sb_runtime'
             """))
-            heads = MigrationContext.configure(db.connection()).get_current_heads()
-            checkout = ScriptDirectory(Path(__file__).resolve().parents[2] / "migrations").get_heads()
-            if not owner_matches or role_ok is not True or len(heads) != 1 or tuple(checkout) != heads:
+            if role_ok is not True:
                 return [check("runtime_database", False)], None
             results = [check("runtime_database", True)]
-            results.append(check("personal_recipient", recipient_ready(db, selection, bot)))
+            if isinstance(selection, PilotSelection):
+                results.append(check("personal_recipient", recipient_ready(db, selection, bot)))
             try:
                 journal, snapshot = checked_journal(db, settings.revocations, selection.workspace_id)
             except JournalUnavailable:
@@ -309,6 +389,7 @@ def inspect_database(
                 (tuple(pilot.message_ids), pilot.project_id, pilot.project_revision, pilot.project_digest, pilot.expires_at,
                  pilot.retention_version, pilot.retention_digest)
                 if issued and pilot is not None else None,
+                pilot.private_reader_id if issued and pilot is not None else None,
             )
             return results, identity
     finally:
@@ -333,7 +414,7 @@ def telegram_files_ready(backup_key: bytes | None) -> list[Check]:
 
 
 def approval_checks(
-    approval_file: Path | None, selection: PilotSelection, identity: DatabaseIdentity | None,
+    approval_file: Path | None, selection: PilotTarget, identity: DatabaseIdentity | None,
     runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
 ) -> list[Check]:
     if approval_file is None:
@@ -345,12 +426,13 @@ def approval_checks(
     return validate_approval(approval, selection, identity, runtime, now=now, storage_checked=storage_checked, text_only=text_only)
 
 
-def validate_approval(
-    approval: PilotApproval, selection: PilotSelection, identity: DatabaseIdentity | None,
-    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+def approved_scope_checks(
+    approval: PilotApproval, selection: PilotTarget, identity: DatabaseIdentity | None,
+    *, now: datetime, text_only: bool,
 ) -> list[Check]:
+    gates = APPROVAL_GATES[:2]
     if identity is None or not approval.current(selection, identity.journal_id, now):
-        return [check(name, False) for name in APPROVAL_GATES]
+        return [check(name, False) for name in gates]
     retention_ok = False
     if identity.retention is not None and identity.maintenance is not None:
         version, digest, approved_at = identity.retention
@@ -360,6 +442,11 @@ def validate_approval(
             and approved_at <= started_at <= completed_at <= now
             and now - started_at <= timedelta(seconds=approval.sweep_interval_seconds)
         )
+    source = approval.source_scope
+    reader_matches = identity.private_reader_id == approval.reader_user_id if isinstance(source, PrivatePilotSourceScope) else (
+        (source.role != "collection" or source.owner_id is not None)
+        and (source.owner_id is None or approval.reader_user_id == source.owner_id)
+    )
     source_ok = (
         text_only and identity.source_scope == approval.source_scope
         and identity.pilot_grant_digest == approval.digest
@@ -367,22 +454,46 @@ def validate_approval(
             approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at,
             approval.retention_version, approval.retention_digest,
         )
-        and (approval.source_scope.role != "collection" or approval.source_scope.owner_id is not None)
-        and (approval.source_scope.owner_id is None or approval.reader_user_id == approval.source_scope.owner_id)
+        and reader_matches
         and identity.deleted_message_ids.isdisjoint(approval.message_ids)
         and identity.hosted_projects == ((approval.project_id, approval.project_revision, approval.project_digest),)
     )
+    return [check(name, ok) for name, ok in zip(gates, (retention_ok, source_ok), strict=True)]
+
+
+def validate_approval(
+    approval: PilotApproval, selection: PilotTarget, identity: DatabaseIdentity | None,
+    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+) -> list[Check]:
+    budget = approval.budget
     budget_ok = (
-        storage_checked and runtime is not None and isinstance(runtime.provider, OpenAIProvider)
+        identity is not None and approval.current(selection, identity.journal_id, now)
+        and storage_checked and not approval.grouping_only and budget is not None
+        and runtime is not None and isinstance(runtime.provider, OpenAIProvider)
         and provider_ready(runtime, selection.source_id)
         and (runtime.provider.name, runtime.provider.model, runtime.daily_token_limit)
-        == (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit)
+        == (budget.provider, budget.model, budget.daily_token_limit)
     )
-    return [check(name, ok) for name, ok in zip(APPROVAL_GATES, (retention_ok, source_ok, budget_ok), strict=True)]
+    gate = APPROVAL_GATES[2] if approval.local_storage_reference is None else "local_storage_and_budget_approval"
+    return [*approved_scope_checks(approval, selection, identity, now=now, text_only=text_only), check(gate, budget_ok)]
+
+
+def inspect_local_grouping(selection_file: Path, approval_file: Path) -> LocalGrouping:
+    selection, approval = read_selection(selection_file), read_approval(approval_file)
+    if not approval.grouping_only or approval.selection != selection:
+        raise ValueError("A matching grouping-only approval is required")
+    settings = Settings.from_env()
+    checks, identity = inspect_database(settings, selection, None, datetime.now(UTC))
+    checks.extend(approved_scope_checks(
+        approval, selection, identity, now=datetime.now(UTC), text_only=text_only_intake(settings),
+    ))
+    if identity is None or any(row.state != "pass" for row in checks):
+        raise ValueError("The exact local grouping scope is unavailable")
+    return LocalGrouping(approval, identity, settings)
 
 
 def inspect_local_pilot(
-    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+    selection_file: Path, backup: Path | None, proof: Path | None, backup_key_file: Path, approval_file: Path | None = None,
 ) -> tuple[list[Check], LocalPilot | None]:
     now = datetime.now(UTC)
     results: list[Check] = []
@@ -391,12 +502,14 @@ def inspect_local_pilot(
     except (OSError, ValueError):
         return [check("pilot_selection", False), *(Check(name, "pending") for name in APPROVAL_GATES)], None
     results.append(check("pilot_selection", True))
-    try:
-        bot = BotConfig.from_env()
-    except ValueError:
-        bot = None
-    bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
-    results.append(check("bot_credential_config", bot is not None and matches_bot_credential(bot, bot_credential)))
+    bot, bot_credential = None, ""
+    if isinstance(selection, PilotSelection):
+        try:
+            bot = BotConfig.from_env()
+        except ValueError:
+            pass
+        bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
+        results.append(check("bot_credential_config", bot is not None and matches_bot_credential(bot, bot_credential)))
     try:
         settings = Settings.from_env()
         db_results, identity = inspect_database(settings, selection, bot, now)
@@ -411,29 +524,35 @@ def inspect_local_pilot(
         results.append(check("hosted_provider_config", provider_ready(runtime, selection.source_id)))
     except (ValueError, RuntimeError, OSError):
         results.append(check("hosted_provider_config", False))
+    approval = None
+    if approval_file is not None:
+        try:
+            approval = read_approval(approval_file)
+        except (OSError, ValueError):
+            pass
+    local_only = approval is not None and approval.selection == selection and approval.local_storage_reference is not None
     backup_key = None
     recovery = None
     try:
         backup_key = read_key(backup_key_file)
-        if identity is not None:
+        if not local_only and identity is not None and backup is not None and proof is not None:
             recovery = verified_restore(backup, proof, backup_key, identity)
     except (OSError, ValueError, RuntimeError):
         pass
-    results.append(check("recent_isolated_restore", recovery is not None))
+    if not local_only:
+        results.append(check("recent_isolated_restore", recovery is not None))
     files = telegram_files_ready(backup_key)
     results.extend(files)
     if approval_file is None:
         return [*results, *(Check(name, "pending") for name in APPROVAL_GATES)], None
-    try:
-        approval = read_approval(approval_file)
-    except (OSError, ValueError):
+    if approval is None:
         return [*results, *(check(name, False) for name in APPROVAL_GATES)], None
     results.extend(validate_approval(
         approval, selection, identity, runtime, now=datetime.now(UTC), text_only=text_only_runtime(settings, runtime),
-        storage_checked=recovery is not None and all(item.state == "pass" for item in files),
+        storage_checked=(local_only or recovery is not None) and all(item.state == "pass" for item in files),
     ))
     if (
-        settings is None or runtime is None or bot is None or identity is None or recovery is None or backup_key is None
+        settings is None or runtime is None or identity is None or backup_key is None
         or any(result.state != "pass" for result in results)
     ):
         return results, None
@@ -441,7 +560,7 @@ def inspect_local_pilot(
 
 
 def run_checks(
-    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+    selection_file: Path, backup: Path | None, proof: Path | None, backup_key_file: Path, approval_file: Path | None = None,
     endpoint_file: Path | None = None,
 ) -> list[Check]:
     results, local = inspect_local_pilot(selection_file, backup, proof, backup_key_file, approval_file)
@@ -450,7 +569,7 @@ def run_checks(
     ok = False
     if local is not None:
         try:
-            credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+            credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
             endpoint = read_endpoint_proof(endpoint_file, local.backup_key)
             ok = local.proof_matches(endpoint, credentials, now=datetime.now(UTC))
         except (OSError, ValueError, RuntimeError, TypeError, struct.error):
@@ -463,9 +582,9 @@ def main() -> None:
     parser.add_argument("--profile", choices=("pilot",), required=True)
     parser.add_argument("--stage", choices=("local", "live"), default="live")
     parser.add_argument("--selection", type=Path, required=True)
-    parser.add_argument("--backup", type=Path, required=True)
-    parser.add_argument("--restore-proof", type=Path, required=True)
-    parser.add_argument("--backup-key-file", type=Path, required=True)
+    parser.add_argument("--backup", type=Path)
+    parser.add_argument("--restore-proof", type=Path)
+    parser.add_argument("--backup-key-file", "--proof-key-file", type=Path, required=True)
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--endpoint-proof", type=Path)
     args = parser.parse_args()

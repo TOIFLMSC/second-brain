@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from itertools import count
@@ -21,24 +22,37 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
+from telegram_batch_fixture import BrowserBatchAnalysis, seed_batches
 
 from second_brain import captures, decisions, ideas, inbox, projects, revoke
 from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognition
 from second_brain.app import create_app
 from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
-from second_brain.db import Owner, grant_runtime_privileges
+from second_brain.comparison_models import PilotComparison
+from second_brain.db import Owner, ProjectSnapshot, grant_runtime_privileges
+from second_brain.decision_models import ProposalContent
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
+from second_brain.telegram.catalog import (
+    CatalogError,
+    CatalogItem,
+    CatalogPage,
+    TopicItem,
+    TopicsPage,
+    VerifiedCatalog,
+)
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
 from second_brain.telegram.personal_photo_transport import PhotoSize, download_photo
+from second_brain.telegram.qr_login import qr_png
+from second_brain.telegram.qr_types import QrError, QrStatus
 from second_brain.telegram.reader import ReadBatch
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
@@ -106,6 +120,20 @@ class BrowserRss:
 
 class BrowserSourceDirectory:
     reassigned = False
+    stale_topic = False
+    qr: QrStatus | None = None
+    qr_session: str | None = None
+    qr_mode = "ready"
+    next_page = "fixture-catalog-next-page-key-01"
+    catalog_entries = (
+        CatalogItem(peer_id="526", peer_kind="channel", username="fixture_catalog_news", title="Учебные новости ИИ",
+                    public=True, forum=False),
+        CatalogItem(peer_id="527", peer_kind="supergroup", username="fixture_catalog_open", title="Учебный открытый форум",
+                    public=True, forum=True),
+        CatalogItem(peer_id="528", peer_kind="supergroup", username=None, title="Учебная лаборатория", public=False, forum=True),
+        CatalogItem(peer_id="529", peer_kind="channel", username="fixture_catalog_far", title="Дальняя лента",
+                    public=True, forum=False),
+    )
     entries: ClassVar[dict[str, ResolvedSource]] = {
         "fixture_browser_forum": ResolvedSource(
             Peer(521, "fixture_browser_forum", PeerKind.SUPERGROUP, public=True, forum=True),
@@ -122,13 +150,109 @@ class BrowserSourceDirectory:
         ),
     }
 
-    def resolve(self, username):
+    def resolve(self, username, *, topic_id=None):
         found = self.entries.get(username)
         if found is None:
             raise DirectoryError("not_public")
         if self.reassigned and username == "fixture_browser_reused":
             return ResolvedSource(Peer(524, username, PeerKind.CHANNEL, public=True), "Другая лента", (Role.FEED,))
-        return found
+        if topic_id is None:
+            return found
+        return replace(found, topics=tuple(topic for topic in found.topics if topic.id == topic_id))
+
+    def catalog_page(self, body):
+        if self.qr_mode == "missing":
+            raise CatalogError(503, "telegram_session_missing")
+        if self.qr_mode == "connecting":
+            raise CatalogError(503, "telegram_reader_connecting")
+        query = body.query.casefold()
+        entries = self.catalog_entries[3:] if body.cursor else self.catalog_entries[:3]
+        return CatalogPage(items=[entry for entry in entries if query in entry.title.casefold() or query in (entry.username or "")],
+                           next_cursor=None if body.cursor else self.next_page)
+
+    def catalog_topics(self, body):
+        if body.peer_id == "527" and not body.cursor:
+            return TopicsPage(topics=[TopicItem(id="51", label="Архив")], next_cursor=None)
+        if body.peer_id == "528":
+            if body.cursor:
+                return TopicsPage(topics=[TopicItem(id="62", label="Разбор моделей")], next_cursor=None)
+            topics = [TopicItem(id="61", label="Интеграции")]
+            if not self.stale_topic:
+                topics.append(TopicItem(id="63", label="Устаревшая тема"))
+            return TopicsPage(topics=topics, next_cursor=self.next_page)
+        raise CatalogError(404, "telegram_catalog_source_unavailable")
+
+    def verify_catalog(self, body):
+        sources = []
+        for scope in body.sources:
+            if (scope.peer_id, scope.peer_kind, scope.username, scope.topic_id) == ("525", "supergroup", None, "22"):
+                sources.append(ResolvedSource(
+                    Peer(525, "", PeerKind.SUPERGROUP, public=False, forum=True),
+                    "Учебный закрытый форум", (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
+                ))
+                continue
+            entry = next((entry for entry in self.catalog_entries if (
+                entry.peer_id, entry.peer_kind, entry.username,
+            ) == (scope.peer_id, scope.peer_kind, scope.username)), None)
+            if entry is None:
+                raise CatalogError(409, "registration_scope_unavailable", scope=scope)
+            peer = Peer(int(entry.peer_id), entry.username or "", PeerKind(entry.peer_kind), entry.public, entry.forum)
+            if entry.peer_id == "528":
+                if scope.topic_id not in ("61", "62"):
+                    self.stale_topic = True
+                    raise CatalogError(409, "registration_scope_unavailable", scope=scope)
+                topics = (Choice(61, "Интеграции"), Choice(62, "Разбор моделей"))
+                sources.append(ResolvedSource(peer, entry.title, (Role.COLLECTION,), topics=topics))
+            elif entry.forum and scope.topic_id in (None, "51"):
+                sources.append(ResolvedSource(peer, entry.title, (Role.COLLECTION, Role.FEED), owner_id=17,
+                                              topics=(Choice(51, "Архив"),)))
+            elif not entry.forum and scope.topic_id is None:
+                sources.append(ResolvedSource(peer, entry.title, (Role.FEED,)))
+            else:
+                raise CatalogError(409, "registration_scope_unavailable", scope=scope)
+        return VerifiedCatalog(sources=sources)
+
+    def qr_request(self, action, payload):
+        if action == "start":
+            if self.qr_mode != "missing":
+                raise QrError(409, "telegram_qr_session_exists")
+            self.qr_session = payload["session_digest"]
+            self.qr = QrStatus(attempt_id=uuid4(), state="scanning", reader="missing",
+                               qr_png=qr_png(b"synthetic initial image"), expires_at=datetime.now(UTC) + timedelta(seconds=30))
+            return self.qr
+        active = self.qr
+        if active is None or str(active.attempt_id) != payload.get("attempt_id") or self.qr_session != payload.get("session_digest"):
+            raise QrError(404, "telegram_qr_attempt_unavailable")
+        if action == "cancel":
+            self.qr = QrStatus(attempt_id=active.attempt_id, state="cancelled", reader="missing")
+        elif action == "password":
+            if payload.get("password") == "fixture two-step code":
+                self.qr_mode = "connecting"
+                self.qr = QrStatus(attempt_id=active.attempt_id, state="saved", reader="connecting")
+            else:
+                self.qr = QrStatus(attempt_id=active.attempt_id, state="password", reader="missing",
+                                   error="telegram_qr_password_invalid")
+        return self.qr
+
+    def qr_fixture(self, state):
+        if state == "missing":
+            self.qr_mode = "missing"
+            self.qr = None
+            return
+        if self.qr is None:
+            raise HTTPException(409, "No synthetic QR attempt")
+        if state == "refresh":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="starting", reader="missing")
+        elif state == "refresh_ready":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="scanning", reader="missing",
+                               qr_png=qr_png(b"synthetic updated image"), expires_at=datetime.now(UTC) + timedelta(seconds=30))
+        elif state == "scan":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="password", reader="missing")
+        elif state == "ready":
+            self.qr_mode = "ready"
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="saved", reader="ready")
+        else:
+            raise HTTPException(422, "Unknown Telegram fixture state")
 
     def reconcile(self, rule, peer, generation, after, *, mode):
         event = Update(
@@ -220,10 +344,47 @@ def main() -> None:
                 module.datetime = FixtureClock
             directory = BrowserSourceDirectory()
             rss = BrowserRss()
+            analysis_fixture = BrowserBatchAnalysis()
             app = create_app(settings, source_directory=directory, rss_fetcher=RssFetcher(
                 resolver=rss.resolve, transport=httpx.MockTransport(rss.read),
-            ))
+            ), batch_runner=analysis_fixture.runner)
             seed_browser_sources(app, engine, directory)
+
+            @app.post("/testing/telegram-qr", include_in_schema=False)
+            def telegram_qr_state(body: dict, _: MutationIdentity) -> dict[str, str]:
+                directory.qr_fixture(body.get("state"))
+                return {"state": directory.qr.state if directory.qr else directory.qr_mode}
+
+            @app.post("/testing/telegram-batch-fixture/{project_id}", include_in_schema=False)
+            def telegram_batch_fixture(project_id: UUID, identity: MutationIdentity) -> dict[str, UUID]:
+                with Session(engine) as db, db.begin():
+                    project = db.get(ProjectSnapshot, (identity.workspace_id, project_id, 1))
+                    if project is None:
+                        raise HTTPException(404, "Missing synthetic project")
+                    return {"source_id": seed_batches(db, identity.workspace_id, project, journal.snapshot())}
+
+            @app.post("/testing/telegram-analysis-fixture/{project_id}", include_in_schema=False)
+            def telegram_analysis_fixture(project_id: UUID, identity: MutationIdentity) -> dict[str, UUID]:
+                with Session(engine) as db, db.begin():
+                    project = db.get(ProjectSnapshot, (identity.workspace_id, project_id, 1))
+                    if project is None:
+                        raise HTTPException(404, "Missing synthetic project")
+                    return {"source_id": analysis_fixture.seed(db, identity.workspace_id, project, journal, settings)}
+
+            @app.post("/testing/telegram-analysis/{source_id}/{action}", include_in_schema=False)
+            def telegram_analysis_action(source_id: UUID, action: str, identity: MutationIdentity) -> dict[str, int | bool]:
+                key = identity.workspace_id, source_id
+                fixture = analysis_fixture.states.get(key)
+                if fixture is None:
+                    raise HTTPException(404, "Missing synthetic analysis")
+                if action == "release":
+                    fixture.released.set()
+                elif action == "cleanup":
+                    with Session(engine) as db, db.begin():
+                        analysis_fixture.cleanup(db, *key)
+                elif action != "status":
+                    raise HTTPException(422, "Choose a fixture action")
+                return {"calls": fixture.calls, "awaiting_body": fixture.awaiting_body.is_set()}
 
             @app.post("/testing/rss-response", include_in_schema=False)
             def rss_response(body: dict, _: MutationIdentity) -> dict[str, str]:
@@ -239,6 +400,27 @@ def main() -> None:
                     raise HTTPException(409, "The fixture clock already advanced")
                 FixtureClock.offset = timedelta(days=7)
                 return {"now": FixtureClock.now(UTC).isoformat()}
+
+            @app.post("/testing/compare-fixture", include_in_schema=False)
+            def compare_fixture(idea: UUID, identity: MutationIdentity) -> dict[str, str]:
+                now = datetime.now(UTC)
+                day = now.date() - timedelta(days=1)
+                with Session(engine) as db, db.begin():
+                    proposal = db.get(ProposalContent, (identity.workspace_id, idea, 1))
+                    if proposal is None:
+                        raise HTTPException(404, "Missing synthetic proposal")
+                    event_id = str(uuid4())
+                    slots = [{
+                        "id": str(uuid4()), "arm": arm, "event_id": event_id, "source_id": str(proposal.source_id),
+                        "revision_id": str(proposal.revision_id), "policy_ref": str(proposal.policy_ref),
+                        "idea_id": str(idea) if arm == "a" else None, "version": 1 if arm == "a" else None,
+                    } for arm in ("a", "b")]
+                    db.add(PilotComparison(
+                        workspace_id=identity.workspace_id, day=day, id=uuid4(), timezone="Europe/Moscow", created_at=now,
+                        cutoff=now - timedelta(days=1), state="ready", project_first=True,
+                        coverage_complete=True, corpus_digest="0" * 64, slots=slots,
+                    ))
+                return {"day": day.isoformat()}
 
             @app.post("/testing/personal-bot-update", include_in_schema=False)
             def personal_bot_update(body: dict, _: MutationIdentity) -> dict[str, list[int]]:

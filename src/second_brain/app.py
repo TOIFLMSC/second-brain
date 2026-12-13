@@ -14,8 +14,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from second_brain import (
     auth,
     brief,
+    brief_comparison,
     brief_feedback,
     brief_grouping,
+    brief_omissions,
+    brief_pilot_scope,
     brief_schedule,
     captures,
     decisions,
@@ -27,6 +30,9 @@ from second_brain import (
     revoke,
     rss_sources,
     sources,
+    telegram_batches,
+    telegram_catalog,
+    telegram_login,
 )
 from second_brain.analysis.fetch import DocumentFetcher
 from second_brain.analysis.ocr import OCREngine, TesseractEngine
@@ -35,6 +41,7 @@ from second_brain.revocation_journal import JournalUnavailable
 from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings
 from second_brain.telegram import bot, delivery
+from second_brain.telegram.batch_web import WebBatchRunner
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bridge import Bridge, RemoteDirectory
 from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
@@ -42,7 +49,7 @@ from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
 def create_app(
     settings: Settings, *, source_directory: SourceDirectory | RegisteredDirectory | None = None,
-    ocr_engine: OCREngine | None = None, rss_fetcher: RssFetcher | None = None,
+    ocr_engine: OCREngine | None = None, rss_fetcher: RssFetcher | None = None, batch_runner: WebBatchRunner | None = None,
 ) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
@@ -57,6 +64,7 @@ def create_app(
         title="Second Brain", lifespan=lifespan, docs_url=None, redoc_url=None
     )
     app.state.settings = settings
+    app.state.batch_runner = batch_runner if batch_runner is not None else WebBatchRunner.from_settings(settings)
     app.state.source_directory = source_directory
     app.state.ocr_engine = (
         TesseractEngine(settings.ocr_executable) if ocr_engine is None and settings.ocr_executable is not None
@@ -80,9 +88,15 @@ def create_app(
     app.include_router(handoffs.router)
     app.include_router(inbox.router)
     app.include_router(brief.router)
+    app.include_router(brief_pilot_scope.router)
+    app.include_router(brief_comparison.router)
     app.include_router(brief_feedback.router)
     app.include_router(brief_grouping.router)
+    app.include_router(brief_omissions.router)
     app.include_router(brief_schedule.router)
+    app.include_router(telegram_batches.router)
+    app.include_router(telegram_catalog.router)
+    app.include_router(telegram_login.router)
     app.include_router(sources.router)
     app.include_router(rss_sources.router)
 

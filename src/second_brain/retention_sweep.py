@@ -63,6 +63,7 @@ from second_brain.revocation_models import RetentionMaintenancePass
 from second_brain.revoke import checked_journal, record_retention_receipts, trusted_snapshot
 from second_brain.rss_models import RssCheck
 from second_brain.source_access import lock_source, try_lock_source
+from second_brain.telegram.batch_analysis_models import BatchAnalysisInput, BatchAnalysisResult
 from second_brain.telegram.bot_models import (
     PersonalBotAction,
     PersonalBotDelivery,
@@ -388,6 +389,18 @@ def sweep_source(db: Session, source: Source, snapshot: JournalSnapshot, *, now:
             reference.workspace_id == workspace_id, reference.source_id == source_id, reference.revision_id.in_(media),
         )).close()
     if source.kind == "telegram":
+        dependency = BatchAnalysisInput
+        has_expired_input = select(dependency.result_id).join(Capture, and_(
+            Capture.workspace_id == dependency.workspace_id, Capture.source_id == dependency.source_id,
+            Capture.id == dependency.capture_id,
+        )).where(
+            dependency.workspace_id == workspace_id, dependency.source_id == source_id,
+            Capture.revision_id.in_(derived),
+        ).correlate(None)
+        db.execute(delete(BatchAnalysisResult).where(
+            BatchAnalysisResult.workspace_id == workspace_id, BatchAnalysisResult.source_id == source_id,
+            or_(BatchAnalysisResult.retained_until <= now, BatchAnalysisResult.id.in_(has_expired_input)),
+        )).close()
         clear_album_parts(db, source, snapshot, now)
     return retire_revisions(db, source, material)
 

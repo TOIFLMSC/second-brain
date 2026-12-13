@@ -15,6 +15,7 @@ from second_brain import brief_delivery
 from second_brain.brief_delivery import dispatch_brief
 from second_brain.brief_models import BriefRun, TelegramVerifiedWindow
 from second_brain.brief_windows import PollWindow
+from second_brain.comparison_models import PilotComparison
 from second_brain.db import Owner
 from second_brain.telegram import bot_poll
 from second_brain.telegram.bot_poll import BotTransportError, PersonalBotPoller, send_proposal_card
@@ -33,11 +34,12 @@ def activate(context):
     return factory, client.app.state.settings.revocations, workspace, due
 
 
-def send_at_due(schedule, send, clock=None):
+def send_at_due(schedule, send, clock=None, comparison_origin=None, *, local_comparison=False):
     factory, journal, workspace, due = schedule
     at = due + timedelta(seconds=2)
     dispatch_brief(factory, journal, workspace, BOT, PollWindow(at, due - timedelta(seconds=2)),
-                   send, require_worker=lambda: None, clock=clock or (lambda: at))
+                   send, require_worker=lambda: None, clock=clock or (lambda: at), comparison_origin=comparison_origin,
+                   local_comparison=local_comparison)
 
 
 def run_state(schedule):
@@ -74,6 +76,112 @@ def test_scheduled_brief_sends_only_one_guarded_message(decision_context):
     send_at_due(schedule, send)
     assert calls == ["/sendMessage"]
     assert run_state(schedule) == ("sent", 81, False)
+
+
+def test_comparison_mode_sends_a_single_private_link_without_review_content(decision_context):
+    publish(decision_context, new_project(decision_context), title="Synthetic project information")
+    schedule = activate(decision_context)
+    messages = []
+
+    def send(chat, message, before_body):
+        before_body()
+        assert chat == CHAT
+        messages.append(message)
+        return 81
+
+    send_at_due(schedule, send, comparison_origin="https://private.example.test/")
+    send_at_due(schedule, send, comparison_origin="https://private.example.test/")
+    with schedule[0]() as db:
+        row = db.scalars(select(BriefRun)).one()
+        pair = db.scalars(select(PilotComparison)).one()
+        assert row.day == pair.day and row.delivered_at == schedule[3] + timedelta(seconds=2)
+        assert messages == [f"Second Brain · Сравнение обзоров\nhttps://private.example.test/?view=brief-comparison&day={pair.day}"]
+        assert row.state == "sent"
+
+
+def test_local_comparison_sends_one_protected_reminder_and_records_the_acknowledgement(decision_context):
+    publish(decision_context, new_project(decision_context), title="Synthetic ordinary brief card")
+    schedule = activate(decision_context)
+    factory, _, _, due = schedule
+    requested = []
+
+    async def transport(request):
+        body = json.loads(await request.aread())
+        with factory() as db:
+            row = db.scalars(select(BriefRun)).one()
+            pair = db.scalars(select(PilotComparison)).one()
+            assert row.day == pair.day and row.state == "unknown"
+        assert body["chat_id"] == CHAT and body["protect_content"] is True
+        assert body["text"] == (
+            f"Second Brain · Сравнение обзоров\nДень сравнения · {pair.day:%d.%m.%Y}\n"
+            "На компьютере откройте «Сегодня» → «Сравнить обзоры» и выберите указанный день."
+        )
+        requested.append(request.url.path)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 81, "chat": {"id": CHAT, "type": "private"}}})
+
+    def send(chat, message, before_body):
+        async def run():
+            async with httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(transport)) as client:
+                return await send_proposal_card(client, chat, message, before_body=before_body)
+        return asyncio.run(run())
+
+    send_at_due(schedule, send, local_comparison=True)
+    send_at_due(schedule, send, local_comparison=True)
+    assert requested == ["/sendMessage"]
+    with factory() as db:
+        row = db.scalars(select(BriefRun)).one()
+        assert (row.state, row.message_id, row.delivered_at) == ("sent", 81, due + timedelta(seconds=2))
+
+
+@pytest.mark.parametrize("local_comparison", [False, True])
+def test_comparison_stays_frozen_when_private_acknowledgement_is_lost(capture_context, local_comparison):
+    schedule = activate(capture_context)
+    attempts = []
+
+    def send(chat, message, before_body):
+        before_body()
+        attempts.append(message)
+        raise BotSendUnknown("Synthetic lost acknowledgement")
+
+    for _ in range(2):
+        origin = None if local_comparison else "https://private.example.test"
+        send_at_due(schedule, send, comparison_origin=origin, local_comparison=local_comparison)
+    with schedule[0]() as db:
+        row = db.scalars(select(BriefRun)).one()
+        pair = db.scalars(select(PilotComparison)).one()
+        assert row.state == "unknown" and row.day == pair.day and len(attempts) == 1
+    result = capture_context[0].get(f"/brief/comparisons/{pair.day}")
+    assert result.status_code == 200 and result.json()["id"] == str(pair.id)
+
+
+def test_local_comparison_keeps_missed_window_without_a_catch_up_reminder(capture_context):
+    factory, journal, workspace, due = activate(capture_context)
+    now = due + timedelta(minutes=5)
+
+    def forbidden(*_):
+        pytest.fail("A missed window attempted a late Telegram reminder")
+
+    dispatch_brief(factory, journal, workspace, BOT, PollWindow(now, None), forbidden,
+                   require_worker=lambda: None, clock=lambda: now, local_comparison=True)
+    with factory() as db:
+        assert db.scalars(select(BriefRun)).one().state == "missed"
+        assert db.scalars(select(PilotComparison)).one_or_none() is None
+
+
+@pytest.mark.parametrize(("local", "origin"), [
+    ("1", "https://private.example.test"), ("yes", ""), ("0", "http://example.test"),
+])
+def test_invalid_comparison_configuration_stops_the_poller_before_startup(monkeypatch, local, origin):
+    monkeypatch.setenv("SECOND_BRAIN_COMPARISON_LOCAL", local)
+    monkeypatch.setenv("SECOND_BRAIN_COMPARISON_WEB_ORIGIN", origin)
+
+    def forbidden(*_, **__):
+        pytest.fail("The worker tried to open a connection with an invalid comparison configuration")
+
+    monkeypatch.setattr(bot_poll.Settings, "from_env", forbidden)
+    monkeypatch.setattr(bot_poll, "create_engine", forbidden)
+    with pytest.raises(SystemExit, match="comparison"):
+        bot_poll.main()
 
 
 @pytest.mark.parametrize("complete", [True, False])

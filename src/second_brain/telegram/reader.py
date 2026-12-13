@@ -386,6 +386,8 @@ def read_batch(
     binding = db.get(TelegramBinding, (workspace_id, source_id), populate_existing=True)
     if binding is None:
         return ReadResult(None, stopped="source_unavailable")
+    if binding.username is None:
+        return ReadResult(None, stopped="grant_unavailable")
     stale = binding.generation != batch.generation
     matching_peer = binding.peer_id == batch.peer.id and binding.peer_kind == batch.peer.kind
     if stale and not matching_peer:

@@ -1,5 +1,4 @@
 import asyncio
-import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -10,8 +9,8 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from conftest import seeded_capture
-from sqlalchemy import create_engine, text
+from conftest import native_backup_databases, seeded_capture
+from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 from test_analysis import (
     BODY,
@@ -60,7 +59,7 @@ from second_brain.retention_policy import RetentionRules
 from second_brain.retention_sweep import sweep_local
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import can_publish
-from second_brain.settings import Settings, local_database_url
+from second_brain.settings import Settings
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.normalize import EventKind
 from second_brain.telegram.reader import ReadBatch, read_batch
@@ -120,36 +119,9 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
                                  "album_publication", "linked", "pdf", "native_pdf",
                                  "native_scan", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
-    pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
-    if not pg_tools:
-        pytest.skip("Set SECOND_BRAIN_PG_BIN_DIR to run the native pg_dump/pg_restore check")
-    bin_dir = Path(pg_tools)
-    maintenance = local_database_url(os.environ["SECOND_BRAIN_TEST_DATABASE_URL"])
-    assert maintenance.database and maintenance.database.endswith("_test")
-    suffix = uuid4().hex[:12]
-    source_name, target_name = f"sb_a5_{suffix}_source", f"sb_a5_{suffix}_restore"
-    source_url, target_url = (
-        maintenance.set(database=source_name),
-        maintenance.set(database=target_name),
-    )
-    admin = create_engine(maintenance, hide_parameters=True, isolation_level="AUTOCOMMIT")
-    source_engine = create_engine(source_url, hide_parameters=True)
-    target_engine = create_engine(target_url, hide_parameters=True)
-    created = []
-    try:
-        with admin.connect() as conn:
-            for name in (source_name, target_name):
-                conn.execute(text(f"CREATE DATABASE {name}"))
-                created.append(name)
-            conn.execute(text(f"REVOKE CONNECT ON DATABASE {target_name} FROM PUBLIC, sb_runtime"))
-        with source_engine.begin() as conn:
-            config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-            config.attributes["connection"] = conn
-            command.upgrade(config, "head")
-            grant_runtime_privileges(conn, "sb_runtime")
-        runtime = source_url.set(
-            username="sb_runtime", password=os.environ["SECOND_BRAIN_TEST_RUNTIME_PASSWORD"]
-        ).render_as_string(hide_password=False)
+    with native_backup_databases() as (admin, source_engine, target_engine, runtime, bin_dir):
+        source_url, target_url = source_engine.url, target_engine.url
+        source_name, target_name = source_url.database, target_url.database
         source = source_url.render_as_string(hide_password=False)
         target = target_url.render_as_string(hide_password=False)
         artifact, key_path, proof_file = tmp_path / "snapshot.sbk", tmp_path / "backup.key", tmp_path / "restore.sbp"
@@ -269,6 +241,7 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             journal = context[0].app.state.settings.revocations
             if kind == "album_publication":
                 # Create an archive from the schema immediately before publication receipts existed.
+                config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
                 with source_engine.begin() as conn:
                     config.attributes["connection"] = conn
                     command.downgrade(config, "005_albums")
@@ -443,12 +416,8 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                         "'EXECUTE')"
                     )
                 )
-    finally:
-        source_engine.dispose()
-        target_engine.dispose()
-        try:
-            with admin.connect() as conn:
-                for name in reversed(created):
-                    conn.execute(text(f"DROP DATABASE {name}"))
-        finally:
-            admin.dispose()
+                assert not conn.scalar(text(
+                    "SELECT has_function_privilege('sb_runtime', "
+                    "'public.register_telegram_source(uuid,uuid,uuid,bigint,text,text,text,boolean,text,bigint,bigint,jsonb,timestamptz)', "
+                    "'EXECUTE')"
+                ))

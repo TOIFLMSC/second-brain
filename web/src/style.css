@@ -50,6 +50,7 @@ button { cursor: pointer; }
 .search-status:not(:empty) { margin-top: .9rem; }
 .search-results { margin-top: .6rem; }
 .workspace { max-width: 1440px; margin: auto; padding: 32px 42px 44px; }
+.workspace:has(.analysis-reading) { container: analysis-workspace / inline-size; }
 header.page {
   display: flex; align-items: baseline; justify-content: space-between;
   gap: 18px; margin-bottom: 24px;
@@ -105,6 +106,39 @@ h3 { font-size: 1rem; }
 .source summary { cursor: pointer; color: var(--accent); font-weight: 650; min-height: 36px; padding-block: 6px; }
 .source blockquote { margin: 12px 0; }
 .source a { overflow-wrap: anywhere; }
+.telegram-batch { overflow-wrap: anywhere; }
+.batch-actions { margin-block: 16px; }
+.batch-series { margin-top: 20px; }
+.batch-timeline { margin: 0; padding: 0; list-style: none; }
+.batch-timeline > li { border-top: 1px solid var(--rule); padding: 12px 0; }
+.batch-timeline .batch-reply { border-inline-start: 2px solid #879c7c; padding-inline-start: 14px; }
+.batch-timeline .meta { margin: 0; }
+.batch-timeline time { font-variant-numeric: tabular-nums; }
+.batch-timeline summary { min-height: 44px; padding-block: 9px; color: var(--accent); font-weight: 650; cursor: pointer; }
+.batch-timeline blockquote { margin: 6px 0 0; padding-inline-start: 14px; border-inline-start: 2px solid var(--rule); }
+.batch-timeline a { display: inline-block; padding-block: 5px; }
+.batch-options { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+.batch-options label { display: flex; align-items: flex-start; gap: 9px; min-height: 44px; padding-block: 8px; }
+.batch-options input { margin-top: .35em; flex: 0 0 auto; }
+.batch-comparison { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-block: 14px; }
+.batch-comparison.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.batch-comparison > section { border-top: 2px solid var(--accent); padding-top: 10px; }
+.batch-history > li { padding: 8px 0 12px; }
+.batch-analysis-details dt { font-weight: 650; margin-top: 12px; }
+.batch-analysis-details dd { margin: 3px 0 0; }
+.batch-citations { padding-inline-start: 1.25rem; }
+.batch-citations > li { margin-bottom: .8rem; }
+.batch-citations blockquote { margin: 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--rule); }
+.batch-citations a { display: inline-flex; align-items: center; min-block-size: 32px; }
+@container analysis-workspace (width < 34rem) {
+  .split.analysis-reading { grid-template-columns: minmax(0, 1fr); }
+  .analysis-reading .inbox-list { display: none; }
+  .analysis-reading .case { border-left: none; padding-inline: 16px; }
+  .analysis-reading .mobile-back { display: block; }
+}
+@media (max-width: 760px) {
+  .batch-comparison.two { grid-template-columns: minmax(0, 1fr); }
+}
 .brief-filters {
   display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 24rem) auto;
   max-width: 46rem; align-items: end; margin-bottom: 16px;
@@ -266,6 +300,37 @@ h3 { font-size: 1rem; }
 .source-operations summary { cursor: pointer; }
 .source-preview { list-style: none; padding: 0; }
 .source-preview li + li { margin-top: 12px; }
+.telegram-catalog { max-width: 62rem; overflow-wrap: anywhere; }
+.telegram-catalog-page .page { flex-wrap: wrap; }
+.telegram-catalog-page .page h1 { min-width: 0; overflow-wrap: anywhere; font-size: clamp(1.6rem, 3.2vw, 2.4rem); }
+.telegram-catalog-page .link-button, .telegram-catalog .button { max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+.telegram-search { font-weight: 650; display: block; margin-bottom: .35rem; }
+#telegram-source-search { min-width: 0; width: 100%; padding: .5rem; border: 1px solid var(--rule); border-radius: 3px;
+  color: var(--ink); background: var(--surface); }
+.telegram-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 7rem), 1fr)); gap: .5rem; margin-block: 1rem; }
+.telegram-tile.button { display: grid; position: relative; justify-items: center; align-content: start; gap: .25rem;
+  text-align: center; min-width: 0; min-height: 8.6rem; padding: .7rem .4rem; overflow-wrap: anywhere; line-height: 1.25; }
+.telegram-tile[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
+.telegram-tile-check { position: absolute; top: .15rem; right: .3rem; font-weight: 700; }
+.telegram-initials { display: grid; place-items: center; width: min(3.35rem, 80%); aspect-ratio: 1; border-radius: 50%;
+  background: var(--selected); color: var(--accent); font-weight: 650; }
+.telegram-selected { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.7rem), 1fr)); gap: .45rem; }
+.telegram-selected .button { min-width: 0; white-space: normal; }
+.telegram-choices { display: grid; gap: .15rem; padding: .5rem 0; border: 0; min-width: 0; margin: 0; }
+.telegram-choices legend { font-weight: 650; }
+.telegram-choices label { display: flex; align-items: center; min-height: 2rem; gap: .5rem; }
+.telegram-choices input { width: auto; min-height: 0; flex: none; }
+.telegram-actions { margin-top: 1rem; }
+.telegram-review-list { padding-inline-start: 1.25em; }
+.telegram-review-list li + li { margin-top: .4rem; }
+.telegram-qr-image { display: block; width: min(13.5rem, 100%); height: auto; margin-block: 1rem; }
+.telegram-qr > p { margin-block: .45rem; }
+.telegram-qr-password { max-width: 24rem; }
+.telegram-qr-password input { min-width: 0; width: 100%; }
+@media (max-width: 620px) {
+  .telegram-catalog { padding: .8rem; }
+  .telegram-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 5.5rem), 1fr)); gap: .35rem; }
+}
 @media (max-width: 760px) {
   .tabs { gap: 0 14px; }
   .source-facts > div { grid-template-columns: 1fr; gap: 4px; }
@@ -277,6 +342,12 @@ h3 { font-size: 1rem; }
 .schedule-facts dt, .schedule-facts dd { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--rule); }
 .schedule-facts dt { font-weight: 650; padding-right: .55rem; }
 .schedule-panel input[type="time"] { width: auto; max-width: 100%; }
+.upcoming-importance { border-top: 1px solid var(--rule); padding-top: 1rem; margin-top: 1rem; }
+.upcoming-importance h3 { margin: 0 0 .25rem; }
+.upcoming-importance p { margin: 0; }
+.upcoming-importance [role="status"] { min-height: 1.48em; margin: .55rem 0; }
+.upcoming-importance button[aria-pressed="true"] { background: var(--selected); }
+.upcoming-importance button[aria-disabled="true"] { cursor: default; }
 @media (max-width: 540px) {
   .schedule-facts { grid-template-columns: minmax(0, 1fr); }
   .schedule-facts dt { padding-bottom: 0; border: 0; }
@@ -285,3 +356,22 @@ h3 { font-size: 1rem; }
 .codex-draft-text { border-block: 1px solid var(--rule); padding-block: 1rem; }
 .codex-draft-text section + section { margin-top: 1rem; }
 .codex-draft-text h4 { margin: 0 0 .25rem; }
+.pilot-comparison { max-width: 62rem; overflow-wrap: anywhere; }
+.comparison-date { max-width: 20rem; }
+.pilot-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }
+.pilot-variant { border-block: 1px solid var(--rule); padding-block: 1rem; }
+.pilot-jump a { display: inline-flex; min-height: 2rem; align-items: center; }
+.pilot-card { padding-block: .45rem; }
+.pilot-card + .pilot-card { border-top: 1px solid var(--rule); }
+.pilot-ratings, .pilot-choice { padding: .6rem 0 0; min-inline-size: 0; border: 0; border-top: 1px solid var(--rule); margin: .55rem 0 0; }
+.pilot-ratings legend, .pilot-choice legend { font-weight: 650; max-inline-size: 100%; }
+.pilot-ratings label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: .45rem; margin-block: .25rem; }
+.pilot-choice label { display: flex; align-items: center; gap: .35rem; min-height: 2rem; }
+.pilot-comparison select { min-inline-size: 0; max-inline-size: 100%; }
+.pilot-stats { display: grid; gap: .45rem; margin-block: .6rem; }
+.pilot-stats div { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 1fr); gap: .4rem; }
+.pilot-stats dd { margin: 0; }
+@media (max-width: 48rem) {
+  .pilot-columns, .pilot-ratings label, .pilot-stats div { grid-template-columns: minmax(0, 1fr); }
+  .pilot-comparison form > div > button { width: 100%; }
+}

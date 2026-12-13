@@ -229,7 +229,7 @@ def brief_coverage(
 ) -> list[Coverage]:
     entries = []
     for source in source_views(db, workspace_id, snapshot):
-        if source.id not in scope_ids:
+        if source.id not in scope_ids or not source.public:
             continue
         entry = Coverage(source_id=source.id, name=source.name, status="unknown", mode=source.mode)
         entries.append(entry)
@@ -532,7 +532,9 @@ def get_brief(
 ) -> BriefView:
     workspace = identity.workspace_id
     start, end = day_bounds(day, timezone)
-    known_sources = set(db.scalars(select(Source.id).where(Source.workspace_id == workspace)))
+    known_sources = set(db.scalars(select(Source.id).where(
+        Source.workspace_id == workspace, (Source.kind != "telegram") | Source.is_public,
+    )))
     scopes = known_sources if source_id is None else known_sources.intersection(source_id)
     if source_id is not None and not set(source_id).issubset(known_sources):
         raise HTTPException(404, "Brief source unavailable")

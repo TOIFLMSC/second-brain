@@ -16,8 +16,8 @@ from second_brain.analysis.budget import record_usage, reserve
 from second_brain.analysis.extract import (
     AnalysisInput,
     AnalysisInvalid,
-    AnalysisOutput,
     ProjectContext,
+    safe_output,
     source_fragments,
     verify_output,
 )
@@ -44,6 +44,7 @@ from second_brain.retention_policy import RemovalKey
 from second_brain.revocation_journal import Journal, JournalSnapshot
 from second_brain.revoke import checked_journal, evidence_available, publication_deleted
 from second_brain.source_access import PilotIntake, load_telegram_intake_grant, lock_source
+from second_brain.telegram.batch_analysis import analyze_approved_batch
 from second_brain.telegram.bot import lock_bot
 
 type AttemptKey = tuple[UUID, UUID, UUID, str, int, UUID, int]
@@ -67,7 +68,7 @@ class AnalysisOutcome:
 
 def load_target(db: Session, local: LocalPilot, message_id: int) -> AnalysisTarget:
     approval, config = local.approval, local.settings.revocations
-    selection = approval.selection
+    selection = local.delivery_selection
     workspace, source = selection.workspace_id, selection.source_id
     if config is None or message_id not in approval.message_ids:
         raise ProbeUnavailable("The message is outside the approved pilot")
@@ -140,13 +141,6 @@ def load_target(db: Session, local: LocalPilot, message_id: int) -> AnalysisTarg
     return AnalysisTarget(revision, key, request, journal, snapshot)
 
 
-def safe_output(output: AnalysisOutput) -> bool:
-    return all(text is None or text == redacted(text) for proposal in output.proposals for text in (
-        proposal.title, proposal.benefit, proposal.counterargument, proposal.check, proposal.uncertainty,
-        proposal.missing_evidence,
-    ))
-
-
 def analyze_approved_post(
     local: LocalPilot, factory: sessionmaker[Session], message_id: int, require: Callable[[], None],
 ) -> AnalysisOutcome:
@@ -160,7 +154,7 @@ def analyze_approved_post(
         request, key, revision_id = target.request, target.key, target.revision.id
         reservation = reserve(
             db, approval.selection.workspace_id, datetime.now(UTC).date(), tokens=local.provider.estimate(request),
-            limit=approval.budget.daily_token_limit, background=True,
+            limit=approval.hosted_budget.daily_token_limit, background=True,
         )
         if reservation is None:
             raise ProbeUnavailable("The pilot has insufficient token budget")
@@ -249,9 +243,12 @@ def checked_target_before_commit(db: Session, local: LocalPilot, expected: Analy
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Explicitly analyze one approved pilot post", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="Explicitly analyze one approved pilot post or private batch", allow_abbrev=False)
     parser.add_argument("--confirm-network-analysis", action="store_true", required=True)
-    parser.add_argument("--message-id", type=int, required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--message-id", type=int)
+    target.add_argument("--batch-id", type=UUID)
+    parser.add_argument("--version", type=int)
     parser.add_argument("--selection", type=Path, required=True)
     parser.add_argument("--approval", type=Path, required=True)
     parser.add_argument("--backup", type=Path, required=True)
@@ -259,13 +256,17 @@ def main() -> None:
     parser.add_argument("--backup-key-file", type=Path, required=True)
     parser.add_argument("--endpoint-proof", type=Path, required=True)
     args = parser.parse_args()
+    if args.batch_id is not None and (args.version is None or not 1 <= args.version <= 2**31 - 1):
+        parser.error("--batch-id requires a positive --version")
+    if args.message_id is not None and args.version is not None:
+        parser.error("--version applies only to --batch-id")
     configure_pilot_logging()
     try:
         inputs = ProbeInputs(args.selection, args.approval, args.backup, args.restore_proof, args.backup_key_file)
         _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
-        if local is None or args.message_id not in local.approval.message_ids:
-            raise ProbeUnavailable("Complete the local preflight and select an approved message")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+        if local is None or args.message_id is not None and args.message_id not in local.approval.message_ids:
+            raise ProbeUnavailable("Complete the local preflight and select an approved target")
+        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )
@@ -275,14 +276,20 @@ def main() -> None:
                     require_endpoint(local, credentials, inputs, args.endpoint_proof)
                     verify_connection()
 
-                outcome = analyze_approved_post(local, sessionmaker(engine), args.message_id, require)
+                factory = sessionmaker(engine)
+                if args.batch_id is not None:
+                    batch = analyze_approved_batch(local, factory, args.batch_id, args.version, require)
+                    state, object_id, label = batch.state, batch.result_id, "Batch result"
+                else:
+                    post = analyze_approved_post(local, factory, args.message_id, require)
+                    state, object_id, label = post.state, post.proposal_id, "Proposal"
         finally:
             engine.dispose()
     except PILOT_ERRORS:
         parser.exit(1, "Pilot analysis failed. Check local readiness and the recorded attempt before retrying.\n")
-    print(f"Pilot analysis state: {outcome.state}.")
-    if outcome.proposal_id is not None:
-        print(f"Proposal: {outcome.proposal_id}")
+    print(f"Pilot analysis state: {state}.")
+    if object_id is not None:
+        print(f"{label}: {object_id}")
 
 
 if __name__ == "__main__":

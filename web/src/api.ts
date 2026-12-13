@@ -120,20 +120,24 @@ export function withQuery(path: string, values: Record<string, string | number |
 }
 
 export async function request<T>(
-  path: string, options: { method?: string; body?: unknown; csrf?: string; signal?: AbortSignal } = {},
+  path: string, options: {
+    method?: string; body?: unknown; csrf?: string; signal?: AbortSignal; keepalive?: boolean;
+    onHeaders?: (headers: Headers) => void;
+  } = {},
 ): Promise<T> {
-  const { method, body, csrf, signal } = options;
+  const { method, body, csrf, signal, keepalive } = options;
   const headers = new Headers();
   if (csrf) headers.set("X-CSRF-Token", csrf);
   if (body !== undefined) headers.set("Content-Type", "application/json");
   const response = await fetch(path, {
-    method, headers, signal, credentials: "same-origin", cache: "no-store",
+    method, headers, signal, keepalive, credentials: "same-origin", cache: "no-store",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => undefined);
     throw new ApiError(response.status, error?.detail);
   }
+  options.onHeaders?.(response.headers);
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
 

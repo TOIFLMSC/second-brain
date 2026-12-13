@@ -17,12 +17,13 @@ from telethon.extensions import BinaryReader
 from test_mtproto_adapter import resolved
 from test_personal_bot import BOT
 from test_pilot_intake import offline_approval as shared_approval
-from test_pilot_intake import offline_recovery, point_approval
+from test_pilot_intake import offline_recovery, point_approval, private_approval
 
 from second_brain import pilot_import, pilot_probe, preflight
 from second_brain.analysis.budget import AnalysisBudget
 from second_brain.analysis.provider import OpenAIProvider, ProviderUnavailable, SubmissionDenied
 from second_brain.db import Owner
+from second_brain.pilot_approval import PilotApproval, WebPilotSelection
 from second_brain.pilot_endpoint_proof import (
     EndpointCredentials,
     read_endpoint_proof,
@@ -90,6 +91,45 @@ def with_model_transport(local, handler):
 def model_total(factory):
     with factory() as db:
         return db.scalar(select(AnalysisBudget.total))
+
+
+def test_web_only_probe_verifies_reader_and_provider_without_a_bot(probe_fixture, monkeypatch):
+    paired, credentials, factory = probe_fixture
+    original = paired.approval.selection
+    selection = WebPilotSelection(**original.model_dump(exclude={"bot_id", "owner_user_id", "chat_id", "link_id"}), mode="web")
+    web_approval = private_approval(paired.approval).model_copy(update={
+        "selection": selection, "encrypted_storage_reference": None, "local_storage_reference": "synthetic private runtime directory",
+    })
+    web_approval = PilotApproval.model_validate_json(web_approval.model_dump_json())
+    web = replace(paired, approval=web_approval, recovery=None, bot=None, bot_credential="")
+    web_credentials = replace(credentials, bot=None, bot_credential="", private_invite="https://t.me/+synthetic_invite")
+    calls = []
+
+    async def verify_reader(local, supplied, require):
+        assert local.approval.selection == selection and supplied == web_credentials
+        require()
+        calls.append("reader")
+
+    def model_response(request):
+        calls.append("model")
+        return openai_reply(request)
+
+    def reject_bot(*_):
+        pytest.fail("The Web-only approval contacted Bot API")
+
+    monkeypatch.setattr(pilot_probe, "verify_reader", verify_reader)
+    monkeypatch.setattr(pilot_probe, "verify_bot", reject_bot)
+    web = with_model_transport(web, model_response)
+    receipt = asyncio.run(probe_endpoints(web, web_credentials, factory, lambda: None))
+    assert calls == ["reader", "model"] and receipt.probe_tokens == 30 and receipt.archive_digest is None
+    assert web.proof_matches(receipt, web_credentials, now=receipt.completed_at)
+    assert not web.proof_matches(receipt, web_credentials, now=web_approval.expires_at)
+    assert not web.proof_matches(receipt, credentials, now=receipt.completed_at)
+    assert not paired.proof_matches(receipt, web_credentials, now=receipt.completed_at)
+    assert "local_storage_reference" not in paired.approval.model_dump_json()
+    assert "encrypted_storage_reference" not in web_approval.model_dump_json()
+    with pytest.raises(ValueError, match="requires an exact private topic"):
+        PilotApproval.model_validate({**paired.approval.model_dump(), "selection": selection})
 
 
 @pytest.mark.parametrize("stop_after", ["start", "mtproto", "bot_identity", "success"])

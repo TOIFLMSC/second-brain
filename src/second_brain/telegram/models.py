@@ -5,6 +5,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     String,
@@ -12,7 +13,8 @@ from sqlalchemy import (
     false,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -36,7 +38,7 @@ class TelegramBinding(Base):
     policy_ref: Mapped[UUID]
     peer_id: Mapped[int] = mapped_column(BigInteger)
     peer_kind: Mapped[str] = mapped_column(String(16))
-    username: Mapped[str] = mapped_column(String(32))
+    username: Mapped[str | None] = mapped_column(String(32))
     display_name: Mapped[str | None] = mapped_column(String(160))
     forum: Mapped[bool] = mapped_column(server_default=false())
     role: Mapped[str] = mapped_column(String(16))
@@ -53,6 +55,15 @@ Index(
     "uq_telegram_binding_scope", TelegramBinding.workspace_id, TelegramBinding.peer_id,
     func.coalesce(TelegramBinding.topic_id, 0), unique=True,
 )
+
+
+class CatalogRegistrationReceipt(Base):
+    __tablename__ = "telegram_catalog_registrations"
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    request_digest: Mapped[str] = mapped_column(String(64))
+    source_ids: Mapped[list[UUID]] = mapped_column(ARRAY(PG_UUID(as_uuid=True)))
 
 
 class TelegramAlbumPart(Base):
@@ -167,6 +178,32 @@ class TelegramPdfSnapshot(Base):
     pdf_pages: Mapped[list[dict[str, int]]] = mapped_column(JSONB)
     pdf_ocr_pages: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB(none_as_null=True))
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TelegramPilotMessage(Base):
+    __tablename__ = "telegram_pilot_messages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "capture_id"],
+            ["captures.workspace_id", "captures.source_id", "captures.id"], ondelete="CASCADE",
+        ),
+        CheckConstraint("message_id > 0 AND topic_id > 0", name="telegram_pilot_message_scope"),
+        CheckConstraint("intent IN ('publication', 'selection', 'comment')", name="telegram_pilot_message_intent"),
+        CheckConstraint(
+            "(reply_to_message_id IS NULL AND intent <> 'comment') OR "
+            "(reply_to_message_id IS NOT NULL AND reply_to_message_id BETWEEN 1 AND message_id - 1 "
+            "AND intent <> 'publication')", name="telegram_pilot_message_reply",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    capture_id: Mapped[UUID] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger)
+    topic_id: Mapped[int] = mapped_column(BigInteger)
+    intent: Mapped[str] = mapped_column(String(16))
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class TelegramObservation(Base):

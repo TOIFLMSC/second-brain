@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 
 test("registers, reconciles and replaces Telegram scopes under their own permissions", async ({ page }) => {
   await page.goto("/?view=sources");
@@ -7,6 +8,7 @@ test("registers, reconciles and replaces Telegram scopes under their own permiss
   await expect(page.getByRole("heading", { name: "Источники", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Добавить источник" }).click();
   await page.getByRole("link", { name: "Telegram", exact: true }).last().click();
+  await page.getByRole("button", { name: "Ввести адрес" }).click();
   const address = page.getByLabel("Публичный адрес Telegram");
   await address.fill("https://t.me/+example");
   await address.press("Enter");
@@ -87,4 +89,54 @@ test("registers, reconciles and replaces Telegram scopes under their own permiss
   await page.reload();
   await expect(card).toContainText("Допуск отозван");
   await expect(card.getByRole("button", { name: "Предпросмотр" })).toHaveCount(0);
+});
+
+test("closed topic shows its exact scope, asks for permission and confirms revocation", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 900 });
+  await page.goto("/?view=sources");
+  await page.getByLabel("Пароль").fill("synthetic browser fixture phrase");
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Источники", exact: true })).toBeVisible();
+  const { csrf_token } = await (await page.request.get("/session")).json();
+  const registration = await page.request.post("/sources/catalog/registrations", {
+    headers: { "X-CSRF-Token": csrf_token },
+    data: { request_id: randomUUID(), sources: [{ peer_id: "525", peer_kind: "supergroup", username: null, topic_id: "22" }] },
+  });
+  expect(registration.status(), await registration.text()).toBe(201);
+  await page.reload();
+  const link = page.getByRole("link", { name: /Учебный закрытый форум.*Тема ID 22/ });
+  await link.click();
+  const card = page.locator("article.source-card");
+  const status = card.getByRole("status");
+  await expect(status).toHaveText("Нужен допуск");
+  await expect(card.getByRole("button", { name: "Проверить охват" })).toHaveCount(0);
+  await expect(card).not.toContainText("@null");
+  await page.evaluate(() => { document.documentElement.style.fontSize = "32px"; });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  const management = card.getByText("Управление источником", { exact: true });
+  await management.click();
+  await expect(card.getByRole("button", { name: "Проверить доступ" })).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Изменить тему и авторов" })).toHaveCount(0);
+  const revoke = card.getByRole("button", { name: "Отозвать подключение", exact: true });
+  const cancel = card.getByRole("button", { name: "Отмена", exact: true });
+  const confirm = card.getByRole("button", { name: "Подтвердить отзыв" });
+  await revoke.press("Enter");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(revoke).toBeFocused();
+  await revoke.click();
+  await management.click();
+  await expect(confirm).toHaveCount(0);
+  await expect(management).toBeFocused();
+  await management.click();
+  await revoke.click();
+  await page.route("**/sources/*/revoke", (route) => route.abort(), { times: 1 });
+  await confirm.click();
+  await expect(card).toContainText("Не удалось отозвать подключение. Повторите попытку.");
+  await confirm.click();
+  await expect(status).toHaveText("Подключение отозвано");
+  await expect(status).toBeFocused();
+  await card.getByRole("link", { name: "К источникам" }).click();
+  await expect(link).toBeFocused();
 });

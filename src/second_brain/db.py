@@ -127,6 +127,14 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "telegram_bindings": (
             "SELECT, UPDATE (blocked_reason, paused, generation)"
         ),
+        "telegram_catalog_registrations": "SELECT, INSERT",
+        "telegram_pilot_messages": "SELECT, INSERT",
+        "telegram_batch_versions": "SELECT, INSERT",
+        "telegram_batch_members": "SELECT, INSERT",
+        "telegram_batch_operations": "SELECT, INSERT",
+        "telegram_batch_analysis_attempts": "SELECT, INSERT, UPDATE (attempt_id, approval_digest, state)",
+        "telegram_batch_analysis_results": "SELECT, INSERT",
+        "telegram_batch_analysis_inputs": "SELECT, INSERT",
         "telegram_observations": (
             "SELECT, INSERT, UPDATE (original_source_id, original_capture_id, "
             "original_peer_id, original_message_id, original_linked_at)"
@@ -135,10 +143,15 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "brief_event_links": "SELECT, INSERT",
         "brief_schedules": "SELECT, INSERT, UPDATE (version, local_time, state, bot_id, link_id, next_due_at, last_run_day)",
         "brief_schedule_actions": "SELECT, INSERT",
-        "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id)",
+        "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id, delivered_at)",
         "brief_restore_fences": "SELECT",
         "brief_feedback": "SELECT, INSERT",
         "brief_grouping_actions": "SELECT, INSERT",
+        "pilot_comparisons": "SELECT, INSERT",
+        "pilot_comparison_scopes": "SELECT, INSERT",
+        "pilot_ballots": "SELECT, INSERT",
+        "pilot_window_importance": "SELECT, INSERT, UPDATE (recorded_at, important)",
+        "pilot_observations": "SELECT, INSERT",
         "rss_subscriptions": (
             "SELECT, UPDATE (generation, paused, redirect_blocked, state, sequence, first_success, last_success, last_attempt, "
             "due_at, lease_id, lease_until, sample_keys, etag, last_modified)"
@@ -170,10 +183,10 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         f"GRANT EXECUTE ON FUNCTION {namespace}.purge_capture_source("
         f"uuid, uuid, uuid, uuid, bigint, timestamptz) TO {principal}"
     )
-    connection.exec_driver_sql(
-        f"GRANT EXECUTE ON FUNCTION {namespace}.register_telegram_source("
-        f"uuid, uuid, uuid, bigint, text, text, text, boolean, text, bigint, bigint, jsonb, timestamptz) TO {principal}"
-    )
+    register_source = (f"{namespace}.register_telegram_source("
+                       "uuid, uuid, uuid, bigint, text, text, text, boolean, text, bigint, bigint, jsonb, timestamptz)")
+    connection.exec_driver_sql(f"REVOKE ALL ON FUNCTION {register_source} FROM PUBLIC")
+    connection.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {register_source} TO {principal}")
     connection.exec_driver_sql(
         f"GRANT EXECUTE ON FUNCTION {namespace}.replace_telegram_scope("
         f"uuid, uuid, integer, uuid, bigint, jsonb, timestamptz) TO {principal}"

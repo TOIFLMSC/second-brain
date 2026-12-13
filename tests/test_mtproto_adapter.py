@@ -8,7 +8,7 @@ from telethon import errors, functions, types
 from second_brain.backup import create_key
 from second_brain.policy import AccessMode
 from second_brain.telegram.coverage import VerifiedRange
-from second_brain.telegram.directory import DirectoryError
+from second_brain.telegram.directory import Choice, DirectoryError
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.mtproto_events import decode_difference, decode_raw
 from second_brain.telegram.normalize import EventKind, MessageKey, Peer, PeerKind, Role, SourceRule
@@ -138,7 +138,7 @@ def test_nonmember_metadata_does_not_read_posts_and_flood_wait_throttles_all_cal
         return resolved(left=True)
 
     directory = MtprotoDirectory(rpc, 10)
-    found = asyncio.run(directory.resolve(PEER.username))
+    found = asyncio.run(directory.resolve(PEER.username, topic_id=1))
     assert found.start_after is None and not found.roles
     rule = SourceRule(PEER.id, PEER.username, Role.FEED, NOW)
     with pytest.raises(DirectoryError, match="scope_unavailable"):
@@ -154,6 +154,41 @@ def test_nonmember_metadata_does_not_read_posts_and_flood_wait_throttles_all_cal
         with pytest.raises(DirectoryError, match="rate_limited"):
             asyncio.run(directory.resolve(PEER.username))
     assert len(calls) == 3
+
+
+def test_forum_topic_lookup_is_exact_without_changing_discovery():
+    address = types.InputChannel(PEER.id, 31)
+
+    def topic(topic_id, *, hidden=False):
+        return types.ForumTopic(
+            topic_id, NOW, types.PeerChannel(PEER.id), f"Synthetic topic {topic_id}", 0, topic_id + 1,
+            0, 0, 0, 0, 0, 0, types.PeerUser(10), types.PeerNotifySettings(), hidden=hidden,
+        )
+
+    async def rpc(request):
+        assert request.peer.channel_id == PEER.id
+        if isinstance(request, functions.messages.GetForumTopicsRequest):
+            assert (request.offset_id, request.offset_topic, request.limit) == (0, 0, 100)
+            return types.messages.ForumTopics(200, [topic(41)], [], [], [], 42)
+        assert isinstance(request, functions.messages.GetForumTopicsByIDRequest)
+        match request.topics:
+            case [141]:
+                topics = [topic(141), topic(999)]
+            case [142]:
+                topics = [topic(142, hidden=True)]
+            case [143]:
+                topics = [types.ForumTopicDeleted(143)]
+            case [144]:
+                raise errors.TopicDeletedError(request)
+            case _:
+                pytest.fail("Exact lookup must request only the selected topic")
+        return types.messages.ForumTopics(len(topics), topics, [], [], [], 42)
+
+    directory = MtprotoDirectory(rpc, 10)
+    assert asyncio.run(directory.forum_topics(address, None)) == (Choice(41, "Synthetic topic 41"),)
+    assert asyncio.run(directory.forum_topics(address, 141)) == (Choice(141, "Synthetic topic 141"),)
+    for unavailable in (142, 143, 144, 2**31):
+        assert asyncio.run(directory.forum_topics(address, unavailable)) == ()
 
 
 def test_observed_deletions_survive_a_later_rpc_failure():

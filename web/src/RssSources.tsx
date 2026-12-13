@@ -74,7 +74,7 @@ export function SourceKind() {
       <h2>Тип источника</h2>
       <div className="actions rss-actions">
         <Link id="choose-rss" className="link-button primary" href={formRoute}>RSS-лента</Link>
-        <Link id="choose-telegram" className="link-button secondary" href={locationFor("source-add")}>Telegram</Link>
+        <Link id="choose-telegram" className="link-button secondary" href={locationFor("source-catalog")}>Telegram</Link>
       </div>
       <Link href={sourcesRoute} className="source-link">К источникам</Link>
     </div>

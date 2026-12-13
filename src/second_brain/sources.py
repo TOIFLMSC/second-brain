@@ -32,6 +32,7 @@ from second_brain.source_access import (
 from second_brain.telegram.album_store import probe_key, saturated_albums
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.directory import (
+    MAX_TOPIC_ID,
     AlbumDirectory,
     DirectoryError,
     RegisteredDirectory,
@@ -61,6 +62,15 @@ def canonical_id(value: str) -> str:
 TelegramId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$"), AfterValidator(canonical_id)]
 
 
+def canonical_topic_id(value: str) -> str:
+    if int(value) > MAX_TOPIC_ID:
+        raise ValueError("Invalid Telegram topic identifier")
+    return value
+
+
+TelegramTopicId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$"), AfterValidator(canonical_topic_id)]
+
+
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid")
     generation: int = Field(ge=1, le=2**31 - 1, strict=True)
@@ -72,7 +82,7 @@ class PauseAction(Action):
 
 class ScopeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    topic_id: TelegramId | None
+    topic_id: TelegramTopicId | None
     allowed_author_ids: list[TelegramId] = Field(max_length=50)
 
 
@@ -118,7 +128,8 @@ class CoverageView(BaseModel):
 class SourceView(BaseModel):
     id: UUID
     name: str
-    username: str
+    username: str | None
+    public: bool
     peer_id: str
     peer_kind: PeerKind
     forum: bool
@@ -165,10 +176,11 @@ def username_for(address: str) -> str:
         raise HTTPException(422, "A public Telegram username is required") from exc
 
 
-def resolve_public(request: Request, address: str) -> ResolvedSource:
+def resolve_public(request: Request, address: str, *, topic_id: int | None = None) -> ResolvedSource:
     username = username_for(address)
+    adapter = directory(request)
     try:
-        found = directory(request).resolve(username)
+        found = adapter.resolve(username) if topic_id is None else adapter.resolve(username, topic_id=topic_id)
     except DirectoryError as exc:
         if exc.reason == "not_public":
             raise HTTPException(422, "Source is not public") from exc
@@ -218,6 +230,7 @@ def permitted_mode(scope: CaptureScope, grant: SourceGrant | None, now: datetime
 
 def source_views(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, source_id: UUID | None = None,
+    *, source_ids: list[UUID] | None = None,
 ) -> list[SourceView]:
     binding = TelegramBinding
     latest = select(func.max(Capture.observed_at)).where(
@@ -234,6 +247,8 @@ def source_views(
         Cursor.workspace_id == binding.workspace_id, Cursor.source_id == binding.source_id,
         Cursor.generation == binding.generation,
     )).where(binding.workspace_id == workspace_id).order_by(binding.since.desc(), binding.source_id)
+    if source_ids is not None:
+        stmt = stmt.where(binding.source_id.in_(source_ids))
     if source_id is not None:
         stmt = stmt.where(binding.source_id == source_id)
     revoked = {entry.source_id for entry in snapshot.entries} | snapshot.scope_denials
@@ -247,7 +262,8 @@ def source_views(
             grant.starts_at, grant.expires_at, grant.revoked_at,
         ), now) if active else AccessMode.DENY
         views.append(SourceView(
-            id=row.source_id, name=row.display_name or row.username, username=row.username,
+            id=row.source_id, name=row.display_name or row.username or "Закрытый форум", username=row.username,
+            public=source.is_public,
             peer_id=str(row.peer_id), peer_kind=PeerKind(row.peer_kind), forum=row.forum, role=Role(row.role),
             topic_id=str(row.topic_id) if row.topic_id is not None else None,
             allowed_author_ids=list(map(str, row.allowed_authors)), since=row.since.astimezone(UTC), paused=row.paused,
@@ -285,7 +301,7 @@ def editable(
 
 def current_rule(binding: TelegramBinding) -> SourceRule:
     return SourceRule(
-        binding.peer_id, binding.username, Role(binding.role), binding.since,
+        binding.peer_id, binding.username or "", Role(binding.role), binding.since,
         binding.topic_id, binding.owner_id, frozenset(binding.allowed_authors), binding.paused,
     )
 
@@ -298,15 +314,58 @@ def revise_binding(db: Session, binding: TelegramBinding) -> None:
     cursor.generation = binding.generation
 
 
-def scope_revoked(snapshot: JournalSnapshot, scope_id: UUID) -> bool:
-    return any(scope_id in (entry.source_id, entry.source_scope_id) for entry in snapshot.entries)
+def telegram_scope_revoked(
+    snapshot: JournalSnapshot, workspace_id: UUID, kind: str, peer_id: int, topic_id: int | None,
+) -> bool:
+    scopes = {telegram_scope_id(workspace_id, kind, peer_id, None)}
+    if topic_id is not None:
+        scopes.add(telegram_scope_id(workspace_id, kind, peer_id, topic_id))
+    return any(entry.source_id in scopes or entry.source_scope_id in scopes for entry in snapshot.entries)
+
+
+def scope_overlaps(
+    db: Session, workspace_id: UUID, peer_id: int, topic_id: int | None, *, exclude_source_id: UUID | None = None,
+) -> bool:
+    binding = TelegramBinding
+    query = select(binding.source_id).where(binding.workspace_id == workspace_id, binding.peer_id == peer_id)
+    if topic_id is not None:
+        query = query.where(binding.topic_id.is_(None) | (binding.topic_id == topic_id))
+    if exclude_source_id is not None:
+        query = query.where(binding.source_id != exclude_source_id)
+    return db.scalar(query.limit(1)) is not None
+
+
+def insert_source(
+    db: Session, workspace_id: UUID, found: ResolvedSource, role: Role, topic: int | None, authors: list[int],
+) -> UUID:
+    source_id, policy_ref = uuid4(), uuid4()
+    username = found.peer.username.lower() if found.peer.public else None
+    with unique_scope(db):
+        db.execute(text("""
+            SELECT register_telegram_source(
+                :workspace, :source, :policy, CAST(:peer AS bigint), :kind, :username, :title,
+                :forum, :role, CAST(:topic AS bigint), CAST(:owner AS bigint), CAST(:authors AS jsonb), :since
+            )
+        """), {
+            "workspace": workspace_id, "source": source_id, "policy": policy_ref, "peer": found.peer.id,
+            "kind": found.peer.kind.value, "username": username,
+            "title": found.name.replace("\0", "").strip()[:160] or username or "Закрытый форум",
+            "forum": found.peer.forum, "role": role.value, "topic": topic,
+            "owner": found.owner_id, "authors": json.dumps(authors),
+            "since": datetime.now(UTC).replace(microsecond=0) if found.start_after is not None else datetime.now(UTC),
+        }).close()
+        cursor = db.get(Cursor, (workspace_id, source_id))
+        if cursor is not None:
+            cursor.initial_after = found.start_after
+    return source_id
 
 
 def explicit_check(
-    adapter: SourceDirectory | RegisteredDirectory, username: str,
+    adapter: SourceDirectory | RegisteredDirectory, username: str, *, topic_id: int | None = None,
 ) -> tuple[ResolvedSource | None, str | None]:
     try:
-        return adapter.resolve(username), None
+        found = adapter.resolve(username) if topic_id is None else adapter.resolve(username, topic_id=topic_id)
+        return found, None
     except DirectoryError as exc:
         return None, exc.reason
 
@@ -381,7 +440,7 @@ def check_source(body: AddressInput, _: MutationIdentity, request: Request, resp
 def register_source(
     body: Registration, db: Db, identity: MutationIdentity, request: Request, response: Response,
 ) -> SourceView:
-    found = resolve_public(request, body.address)
+    found = resolve_public(request, body.address, topic_id=int(body.topic_id) if body.topic_id else None)
     if str(found.peer.id) != body.expected_peer_id or found.peer.kind is not body.expected_peer_kind:
         raise HTTPException(409, "Public address now identifies a different source")
     topic, authors = scope_values(found, body.role, body)
@@ -390,26 +449,11 @@ def register_source(
     lock_telegram_peer(db, workspace_id, found.peer.kind, found.peer.id)
     lock_source(db, workspace_id, scope_id)
     _, snapshot = checked_journal(db, config(request).revocations, workspace_id)
-    if scope_revoked(snapshot, scope_id):
+    if telegram_scope_revoked(snapshot, workspace_id, found.peer.kind, found.peer.id, topic):
         raise HTTPException(409, "This source scope was revoked")
-    source_id, policy_ref = uuid4(), uuid4()
-    with unique_scope(db):
-        db.execute(text("""
-            SELECT register_telegram_source(
-                :workspace, :source, :policy, CAST(:peer AS bigint), :kind, :username, :title,
-                :forum, :role, CAST(:topic AS bigint), CAST(:owner AS bigint), CAST(:authors AS jsonb), :since
-            )
-        """), {
-            "workspace": workspace_id, "source": source_id, "policy": policy_ref, "peer": found.peer.id,
-            "kind": found.peer.kind.value, "username": found.peer.username.lower(),
-            "title": found.name.replace("\0", "").strip()[:160] or found.peer.username,
-            "forum": found.peer.forum, "role": body.role.value, "topic": topic,
-            "owner": found.owner_id, "authors": json.dumps(authors),
-            "since": datetime.now(UTC).replace(microsecond=0) if found.start_after is not None else datetime.now(UTC),
-        }).close()
-        cursor = db.get(Cursor, (workspace_id, source_id))
-        if cursor is not None:
-            cursor.initial_after = found.start_after
+    if scope_overlaps(db, workspace_id, found.peer.id, topic):
+        raise HTTPException(409, "This source scope is already registered")
+    source_id = insert_source(db, workspace_id, found, body.role, topic, authors)
     result = source_view(db, workspace_id, snapshot, source_id)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
@@ -424,9 +468,11 @@ def edit_source(
     settings = config(request)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     initial = editable(db, workspace_id, source_id, body.generation, snapshot)
+    if initial.username is None:
+        raise HTTPException(409, "Register another private topic as a separate source")
     rule, kind, previous = current_rule(initial), initial.peer_kind, initial.blocked_reason
     db.rollback()
-    found, reason = explicit_check(directory(request), rule.username)
+    found, reason = explicit_check(directory(request), rule.username, topic_id=int(body.topic_id) if body.topic_id else None)
     if found is not None:
         reason = peer_stop_reason(SourceRule(rule.peer_id, rule.username, rule.role, rule.since), found.peer)
         if reason is None and found.peer.kind != kind:
@@ -443,8 +489,11 @@ def edit_source(
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     binding = editable(db, workspace_id, source_id, body.generation, snapshot)
-    if scope_revoked(snapshot, scope_id) or binding.blocked_reason not in (None, "topic_unavailable", "scope_unavailable"):
+    if (telegram_scope_revoked(snapshot, workspace_id, kind, rule.peer_id, topic)
+            or binding.blocked_reason not in (None, "topic_unavailable", "scope_unavailable")):
         raise HTTPException(409, "Check public access before changing this source")
+    if binding.topic_id != topic and scope_overlaps(db, workspace_id, binding.peer_id, topic, exclude_source_id=source_id):
+        raise HTTPException(409, "This source scope is already registered")
     with unique_scope(db):
         if (binding.topic_id, binding.allowed_authors) != (topic, authors) or binding.blocked_reason:
             changed = db.scalar(text("""
@@ -497,9 +546,11 @@ def recheck_source(
     workspace_id = identity.workspace_id
     _, snapshot = checked_journal(db, config(request).revocations, workspace_id)
     initial = editable(db, workspace_id, source_id, body.generation, snapshot)
+    if initial.username is None:
+        raise HTTPException(409, "Private topics use a separate access check")
     rule, kind, previous = current_rule(initial), initial.peer_kind, initial.blocked_reason
     db.rollback()
-    found, reason = explicit_check(directory(request), rule.username)
+    found, reason = explicit_check(directory(request), rule.username, topic_id=rule.topic_id)
     if found is not None:
         reason = access_reason(rule, kind, found)
     return apply_access_check(
@@ -533,7 +584,7 @@ def reconcile_binding(
     ) is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     db.rollback()
-    found, reason = explicit_check(adapter, rule.username)
+    found, reason = explicit_check(adapter, rule.username, topic_id=rule.topic_id)
     if reason in ("rate_limited", "unavailable"):
         raise HTTPException(503, "Telegram could not verify coverage")
     if found is not None:

@@ -17,7 +17,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.ocr import PreparedImage, Recognition, TesseractEngine
-from second_brain.brief_delivery import RunUnavailable, SendBrief, dispatch_brief
+from second_brain.brief_delivery import (
+    RunUnavailable,
+    SendBrief,
+    dispatch_brief,
+    resolve_comparison_origin,
+)
 from second_brain.brief_windows import POLL_CONTINUITY, PollWindow
 from second_brain.db import Owner
 from second_brain.revocation_journal import JournalConfig
@@ -165,6 +170,7 @@ class PersonalBotPoller:
         download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None,
         pilot: PilotPollMode | None = None, send_brief: SendBrief | None = None,
         require_worker: Callable[[], None] | None = None, clock: Callable[[], datetime] | None = None,
+        comparison_origin: str | None = None, local_comparison: bool = False,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
@@ -177,6 +183,8 @@ class PersonalBotPoller:
         self.pilot = pilot
         self.send_brief = send_brief
         self.require_worker = require_worker
+        self.comparison_origin = comparison_origin
+        self.local_comparison = local_comparison
         self.clock = clock or (lambda: datetime.now(UTC))
         self.brief_poll: tuple[datetime, float] | None = None
         self.offset: int | None = None
@@ -252,6 +260,7 @@ class PersonalBotPoller:
             dispatch_brief(
                 self.factory, self.journal, self.workspace_id, self.config, PollWindow(checked_at, prior),
                 self.send_brief, require_worker=self.require_worker, clock=self.clock, check_window=check_window,
+                comparison_origin=self.comparison_origin, local_comparison=self.local_comparison,
             )
             self.brief_poll = checked_at, checked_monotonic
 
@@ -279,6 +288,16 @@ def locked_personal_poller(control: Connection, workspace_id: UUID, bot_id: int)
 
 def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    comparison_local_flag = os.environ.get("SECOND_BRAIN_COMPARISON_LOCAL", "")
+    if comparison_local_flag not in ("", "0", "1"):
+        raise SystemExit("The local comparison flag must be 0 or 1")
+    local_comparison = comparison_local_flag == "1"
+    try:
+        comparison_origin = resolve_comparison_origin(
+            os.environ.get("SECOND_BRAIN_COMPARISON_WEB_ORIGIN") or None, local_comparison,
+        )
+    except ValueError:
+        raise SystemExit("Select one comparison delivery mode and use an HTTPS origin without a path for link delivery") from None
     settings = Settings.from_env()
     config = BotConfig.from_env()
     bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
@@ -319,6 +338,7 @@ def main() -> None:
                         sessionmaker(engine), workspace_id, config, transport,
                         journal=settings.revocations, send_card=send_card,
                         send_brief=send_brief, require_worker=verify,
+                        comparison_origin=comparison_origin, local_comparison=local_comparison,
                         download=download if ocr is not None else None,
                         recognize=recognize if ocr is not None else None,
                     )

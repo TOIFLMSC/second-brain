@@ -15,6 +15,7 @@ from test_pilot_analysis import NOTE, configured, response_content
 from test_pilot_analysis import directory_fixture as shared_directory
 from test_pilot_analysis import pilot_setup as shared_pilot
 from test_pilot_analysis import scoped_analysis as shared_analysis
+from test_pilot_analysis import scoped_pilot as shared_scoped_pilot
 from test_pilot_grant import point_observations
 
 from second_brain import pilot_delivery
@@ -31,6 +32,7 @@ from second_brain.telegram.pilot_intake import store_approved_posts
 directory_fixture = shared_directory
 pilot_setup = shared_pilot
 scoped_analysis = shared_analysis
+scoped_pilot = shared_scoped_pilot
 
 
 @pytest.fixture
