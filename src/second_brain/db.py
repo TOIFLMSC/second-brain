@@ -128,6 +128,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "SELECT, UPDATE (blocked_reason, paused, generation)"
         ),
         "telegram_catalog_registrations": "SELECT, INSERT",
+        "telegram_pilot_messages": "SELECT, INSERT",
         "telegram_observations": (
             "SELECT, INSERT, UPDATE (original_source_id, original_capture_id, "
             "original_peer_id, original_message_id, original_linked_at)"

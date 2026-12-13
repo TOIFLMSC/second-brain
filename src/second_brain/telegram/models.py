@@ -180,6 +180,32 @@ class TelegramPdfSnapshot(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class TelegramPilotMessage(Base):
+    __tablename__ = "telegram_pilot_messages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "capture_id"],
+            ["captures.workspace_id", "captures.source_id", "captures.id"], ondelete="CASCADE",
+        ),
+        CheckConstraint("message_id > 0 AND topic_id > 0", name="telegram_pilot_message_scope"),
+        CheckConstraint("intent IN ('publication', 'selection', 'comment')", name="telegram_pilot_message_intent"),
+        CheckConstraint(
+            "(reply_to_message_id IS NULL AND intent <> 'comment') OR "
+            "(reply_to_message_id IS NOT NULL AND reply_to_message_id BETWEEN 1 AND message_id - 1 "
+            "AND intent <> 'publication')", name="telegram_pilot_message_reply",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    capture_id: Mapped[UUID] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger)
+    topic_id: Mapped[int] = mapped_column(BigInteger)
+    intent: Mapped[str] = mapped_column(String(16))
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    grouped_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
 class TelegramObservation(Base):
     __tablename__ = "telegram_observations"
     __table_args__ = (

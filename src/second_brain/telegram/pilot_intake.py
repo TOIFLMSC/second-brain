@@ -4,6 +4,7 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,6 +23,7 @@ from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
 from second_brain.source_access import PilotIntake, lock_source, lock_telegram_peer
 from second_brain.telegram.bot import lock_bot
+from second_brain.telegram.models import TelegramPilotMessage
 from second_brain.telegram.mtproto_directory import MtprotoDirectory, public_usernames
 from second_brain.telegram.mtproto_events import decode_message, forum_reply
 from second_brain.telegram.normalize import (
@@ -280,14 +282,33 @@ def store_approved_posts(
             )
             if result[0].status == "denied":
                 raise PilotIntakeUnavailable("pilot_approval_changed")
-            if private and result[0].capture_id is not None and item.intent in (Intent.SELECTION, Intent.COMMENT):
+            if isinstance(source, PrivatePilotSourceScope) and (capture_id := result[0].capture_id) is not None:
                 db.flush()
                 scope = CaptureScope(selection.workspace_id, selection.source_id, selection.policy_ref)
-                remember_observation(db, item, scope, result[0].capture_id, None, None,
-                                     duplicate=result[1], provenance=provenance, now=datetime.now(UTC))
+                remember_private_message(db, scope, capture_id, source.topic_id, item)
+                if item.intent in (Intent.SELECTION, Intent.COMMENT):
+                    remember_observation(db, item, scope, capture_id, None, None,
+                                         duplicate=result[1], provenance=provenance, now=datetime.now(UTC))
             receipts.append(result)
         db.flush()
         guard.enter_context(journal.guard_epoch(snapshot.epoch))
         if before_commit is not None:
             before_commit()
     return tuple(receipts)
+
+
+def remember_private_message(
+    db: Session, scope: CaptureScope, capture_id: UUID, topic_id: int, item: Observation,
+) -> None:
+    key = scope.workspace_id, scope.source_id, capture_id
+    parent = item.reply_to.message_id if item.reply_to else None
+    row = db.get(TelegramPilotMessage, key)
+    expected = item.place.message_id, topic_id, item.intent, parent, item.grouped_id
+    if row is None:
+        db.add(TelegramPilotMessage(
+            workspace_id=scope.workspace_id, source_id=scope.source_id, capture_id=capture_id,
+            message_id=item.place.message_id, topic_id=topic_id, intent=item.intent,
+            reply_to_message_id=parent, grouped_id=item.grouped_id,
+        ))
+    elif (row.message_id, row.topic_id, row.intent, row.reply_to_message_id, row.grouped_id) != expected:
+        raise PilotIntakeUnavailable("pilot_message_changed")

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 from telethon import types
@@ -32,7 +32,7 @@ from second_brain.revocation_journal import Journal, JournalUnavailable
 from second_brain.source_access import PilotIntake, load_grant
 from second_brain.sources import insert_source
 from second_brain.telegram.directory import ResolvedSource
-from second_brain.telegram.models import TelegramBinding, TelegramObservation
+from second_brain.telegram.models import TelegramBinding, TelegramObservation, TelegramPilotMessage
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.normalize import Peer, PeerKind, Role
 from second_brain.telegram.passive import admitted_targets
@@ -108,7 +108,7 @@ def test_pilot_grant_is_maintenance_only_and_retries_the_same_approval(capture_c
 
 
 def test_private_pilot_imports_one_topic_and_keeps_reply_links_local(capture_context, pilot_setup):
-    client, _, engine, _ = capture_context
+    client, headers, engine, _ = capture_context
     previous, template, config = pilot_setup
     workspace = previous.workspace_id
     peer = Peer(97007, "", PeerKind.SUPERGROUP, public=False, forum=True)
@@ -119,35 +119,68 @@ def test_private_pilot_imports_one_topic_and_keeps_reply_links_local(capture_con
         selection = previous.model_copy(update={"source_id": source_id, "policy_ref": binding.policy_ref,
                                                 "peer_id": binding.peer_id, "generation": binding.generation})
         registered_at = binding.since
-    approval = private_approval(template).model_copy(update={"selection": selection})
+    approval = private_approval(template).model_copy(update={"selection": selection, "message_ids": (101, 105, 107)})
     assert activate(capture_context, (selection, approval, config))
     assert not activate(capture_context, (selection, approval, config))
     at = registered_at.replace(microsecond=0) - timedelta(days=1)
-    one = types.Message(101, types.PeerChannel(peer.id), at, "Synthetic forward", fwd_from=types.MessageFwdHeader(at),
+    one = types.Message(101, types.PeerChannel(peer.id), at, "Synthetic forward", fwd_from=types.MessageFwdHeader(at), grouped_id=701,
                         reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=TOPIC))
-    two = types.Message(105, types.PeerChannel(peer.id), at, "Synthetic reply", from_id=types.PeerUser(917),
+    two = types.Message(105, types.PeerChannel(peer.id), at + timedelta(minutes=5), "Synthetic reply", from_id=types.PeerUser(917),
                         reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=101, reply_to_top_id=TOPIC))
-    transport = PrivatePointRpc(approval, [one, two])
+    three = types.Message(107, types.PeerChannel(peer.id), at + timedelta(minutes=6), "Synthetic regular post",
+                          reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=TOPIC))
+    transport = PrivatePointRpc(approval, [one, two, three])
     points = asyncio.run(read_approved_posts(MtprotoDirectory(transport, approval.reader_user_id), approval,
                                              permitted, PRIVATE_INVITE))
     factory = sessionmaker(engine)
+
+    def interrupt():
+        raise RuntimeError("Synthetic failure before commit")
+
+    with pytest.raises(RuntimeError, match="Synthetic failure before commit"):
+        store_approved_posts(factory, config, approval, points, before_commit=interrupt)
+    with factory() as db:
+        assert db.scalars(select(TelegramPilotMessage)).all() == []
+
     first = store_approved_posts(factory, config, approval, points)
+    admin = fixture_admin(capture_context)
+    try:
+        # A capture imported before migration 039 has no grouping row.
+        with Session(admin) as db, db.begin():
+            db.execute(delete(TelegramPilotMessage).where(
+                TelegramPilotMessage.workspace_id == workspace, TelegramPilotMessage.source_id == source_id,
+                TelegramPilotMessage.capture_id == first[0][0].capture_id,
+            ))
+    finally:
+        admin.dispose()
     second = store_approved_posts(factory, config, approval, points)
+    repeated = store_approved_posts(factory, config, approval, points)
     assert all(receipt.status == "accepted" and not duplicate for receipt, duplicate in first)
     assert second == tuple((receipt, True) for receipt, _ in first)
-    assert transport.read_ids == [101, 105]
+    assert repeated == second
+    assert transport.read_ids == [101, 105, 107]
     with factory() as db:
         scope = CaptureScope(workspace, source_id, selection.policy_ref)
         assert load_grant(db, scope, source_kind="telegram") is None
         assert bound_source_scope(db, selection) == approval.source_scope
         assert admitted_targets(db, client.app.state.settings) == set()
         revisions = db.scalars(select(Revision).where(Revision.source_id == source_id)).all()
-        assert len(revisions) == 2 and all(row.local_only and row.telegram_topic_id == TOPIC for row in revisions)
+        assert len(revisions) == 3 and all(row.local_only and row.telegram_topic_id == TOPIC for row in revisions)
         assert db.scalars(select(Job.id).where(Job.source_id == source_id)).all() == []
         observations = db.scalars(select(TelegramObservation).where(
             TelegramObservation.source_id == source_id,
         ).order_by(TelegramObservation.message_id)).all()
         assert [(row.intent, row.reply_to_message_id) for row in observations] == [("selection", None), ("comment", 101)]
+        members = db.scalars(select(TelegramPilotMessage).where(
+            TelegramPilotMessage.source_id == source_id,
+        ).order_by(TelegramPilotMessage.message_id)).all()
+        assert [(row.message_id, row.topic_id, row.intent, row.reply_to_message_id, row.grouped_id) for row in members] == [
+            (101, TOPIC, "selection", None, 701), (105, TOPIC, "comment", 101, None), (107, TOPIC, "publication", None, None),
+        ]
+        assert [row.capture_id for row in members] == [receipt.capture_id for receipt, _ in first]
+    assert client.post(f"/sources/{source_id}/revoke", headers=headers).status_code == 200
+    with factory() as db:
+        assert db.scalars(select(TelegramPilotMessage).where(TelegramPilotMessage.source_id == source_id)).all() == []
 
 
 @pytest.mark.parametrize("drift", [

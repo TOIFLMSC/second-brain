@@ -72,7 +72,7 @@ Register the topic from the Telegram catalog with a dedicated reader session tha
 
 Set `SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE` to the absolute path of a protected local file containing the forum's invite link. The probe checks the identity of the private forum through the reader's existing membership. Keep the invite file outside the public checkout. The importer asks for each approved message by ID and rechecks the membership. An original text post, a forwarded text and a reply can each be captured in the selected topic. Replies retain the parent message ID. The importer does not fetch the parent or the forwarded source. Existing retention and recovery checks apply.
 
-The private import keeps its edits local. The public pilot's analysis, personal bot delivery and follow-up steps require a public source, so rehearse the private import with synthetic text first. The ordinary reader still excludes the private binding.
+The private import keeps its edits local. The message type, topic, reply parent and any Telegram grouping ID are kept with the exact capture and deleted with it. The message body remains on the existing revision. After upgrading a database and reapplying the runtime database grants, a fresh point read of an existing approved message can attach its verified grouping metadata to the same capture. The public pilot's analysis, personal bot delivery and follow-up steps require a public source, so rehearse the private import with synthetic text first. The ordinary reader still excludes the private binding.
 
 ## Record retention approval
 
