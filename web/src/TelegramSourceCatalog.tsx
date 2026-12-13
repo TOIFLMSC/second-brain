@@ -4,6 +4,7 @@ import { ApiError } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { ManualTelegramSource } from "./Sources";
 import { Page, useClient, useMutation } from "./state";
+import { TelegramQrLogin } from "./TelegramQrLogin";
 import { retryDeadline, retryTime, useCatalogPages, useRetryGate } from "./telegramCatalogPages";
 
 type Peer = {
@@ -16,13 +17,14 @@ type TopicPage = { topics: Topic[]; next_cursor: string | null };
 type Selection = { peer: Peer; topic: Topic | null };
 type Receipt = { source_ids: string[]; sources: { id: string }[] };
 export type CatalogSubmission = { requestId: string; rows: Selection[] };
-type Screen = { kind: "catalog" } | { kind: "topics"; peer: Peer }
+type Screen = { kind: "catalog" } | { kind: "qr" } | { kind: "topics"; peer: Peer }
   | { kind: "review"; rows: Selection[] } | { kind: "saved"; count: number };
 type Issue = { peerId: string | null; topicId: string | null; text: string; openTopics: boolean };
 type SavePhase = "ready" | "saving" | "unknown" | "checking" | "missing" | "conflict";
 
 const api = "/sources/catalog";
 const registrations = `${api}/registrations`;
+const qrTrigger = "connect-telegram-qr";
 const maxSelection = 12;
 const pendingStorage = "second-brain:telegram-registration";
 const catalogSlice = (result: CatalogPage) => ({ rows: result.items, next: result.next_cursor });
@@ -94,7 +96,10 @@ function usePageFocusAfterAppend(
 function pageError(error: Error | null, deadline: number, topics: boolean) {
   if (deadline) return `Telegram ограничил запросы. Повтор доступен после ${retryTime(deadline)}.`;
   const code = error instanceof ApiError ? error.code : null;
-  if (code === "telegram_session_unavailable") return "Сессия Telegram не подключена.";
+  if (code === "telegram_session_missing" || code === "telegram_session_unavailable") return "Сессия Telegram не подключена.";
+  if (code === "telegram_session_invalid") return "Сохранённая сессия Telegram недоступна.";
+  if (code === "telegram_reader_connecting") return "Подключаем считыватель Telegram…";
+  if (code === "telegram_reader_unavailable") return "Считыватель Telegram недоступен.";
   if (code === "stale_catalog_cursor") return "Список изменился. Обновите его.";
   if (code === "telegram_catalog_source_unavailable") return "Форум недоступен. Вернитесь к списку источников и обновите его.";
   return topics ? "Не удалось загрузить список тем Telegram." : "Не удалось загрузить список Telegram.";
@@ -318,6 +323,7 @@ export function TelegramSourceCatalog({ pending }: { pending: RefObject<CatalogS
 
   const pendingPhase = phase === "saving" || phase === "checking" || phase === "unknown" || phase === "missing";
   const saving = phase === "saving" || phase === "checking";
+  const canConnect = page.error instanceof ApiError && page.error.code === "telegram_session_missing";
   const blocked = Boolean(issue) || manualSaving;
   const selectedPeers = new Set(chosen.map(({ peer }) => peerKey(peer)));
   return <div className="telegram-catalog-page">
@@ -345,7 +351,9 @@ export function TelegramSourceCatalog({ pending }: { pending: RefObject<CatalogS
         {page.pending && !page.deadline && <p role="status">Загружаем источники…</p>}
         {(page.error || page.deadline > 0) && <p className="notice" role="status">{pageError(page.error, page.deadline, false)}</p>}
         {page.loaded && !page.pending && !page.error && !page.next && !page.rows.length && <p>Совпадений нет.</p>}
-        {(page.stale || issue || (page.error && !page.next)) && <button className="button secondary" type="button"
+        {canConnect && <button id={qrTrigger} className="button primary" type="button" disabled={manualSaving}
+          onClick={() => setScreen({ kind: "qr" })}>Подключить Telegram по QR</button>}
+        {(page.stale || issue || (page.error && !page.next && !canConnect)) && <button className="button secondary" type="button"
           disabled={page.pending || Boolean(page.deadline)} onClick={page.first}>{page.stale || issue ? "Обновить список" : "Повторить"}</button>}
         {page.next && !page.stale && <button className="button secondary" type="button" disabled={page.pending || Boolean(page.deadline)}
           onClick={(event) => { focusAfterAppend(event.currentTarget); page.more(); }}>{page.error ? "Повторить загрузку" : "Загрузить ещё"}</button>}
@@ -366,6 +374,11 @@ export function TelegramSourceCatalog({ pending }: { pending: RefObject<CatalogS
             disabled={manualSaving} onClick={() => setManual(manual === "visible" ? "hidden" : "visible")}>Ввести адрес</button>
         </div>
       </div>
+      {screen.kind === "qr" && <TelegramQrLogin onBack={(saved) => {
+        focusOnCatalog.current = saved ? "telegram-source-search" : qrTrigger;
+        setScreen({ kind: "catalog" });
+        if (saved) page.first();
+      }} />}
       {screen.kind === "topics" && <ForumTopics key={peerKey(screen.peer)} peer={screen.peer}
         chosen={chosen.filter((row) => peerKey(row.peer) === peerKey(screen.peer))}
         remaining={maxSelection - chosen.filter((row) => peerKey(row.peer) !== peerKey(screen.peer)).length}

@@ -4,10 +4,13 @@ import argparse
 import asyncio
 import os
 import sys
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from getpass import getpass
 from pathlib import Path
+from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -52,13 +55,24 @@ class SessionFile:
         except (InvalidTag, UnicodeDecodeError):
             raise ValueError("Invalid encrypted Telegram session file or key") from None
 
-    def write(self, session: str) -> None:
+    def write(self, session: str, *, publish: Callable[[Callable[[], None]], None] | None = None) -> None:
         nonce = os.urandom(12)
         data = HEADER + nonce + AESGCM(read_key(self.key_path)).encrypt(nonce, session.encode("ascii"), HEADER)
-        with os.fdopen(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        temporary = self.path.with_name(f".{self.path.name}.{uuid4().hex}.new")
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish the complete file without replacing a concurrent login.
+            if publish is None:
+                os.link(temporary, self.path)
+            else:
+                publish(lambda: os.link(temporary, self.path))
+        finally:
+            with suppress(OSError):
+                temporary.unlink()
 
 
 async def login() -> None:

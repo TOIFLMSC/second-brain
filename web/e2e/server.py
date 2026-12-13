@@ -50,6 +50,8 @@ from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSour
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
 from second_brain.telegram.personal_photo_transport import PhotoSize, download_photo
+from second_brain.telegram.qr_login import qr_png
+from second_brain.telegram.qr_types import QrError, QrStatus
 from second_brain.telegram.reader import ReadBatch
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
@@ -118,6 +120,9 @@ class BrowserRss:
 class BrowserSourceDirectory:
     reassigned = False
     stale_topic = False
+    qr: QrStatus | None = None
+    qr_session: str | None = None
+    qr_mode = "ready"
     next_page = "fixture-catalog-next-page-key-01"
     catalog_entries = (
         CatalogItem(peer_id="526", peer_kind="channel", username="fixture_catalog_news", title="Учебные новости ИИ",
@@ -155,6 +160,10 @@ class BrowserSourceDirectory:
         return replace(found, topics=tuple(topic for topic in found.topics if topic.id == topic_id))
 
     def catalog_page(self, body):
+        if self.qr_mode == "missing":
+            raise CatalogError(503, "telegram_session_missing")
+        if self.qr_mode == "connecting":
+            raise CatalogError(503, "telegram_reader_connecting")
         query = body.query.casefold()
         entries = self.catalog_entries[3:] if body.cursor else self.catalog_entries[:3]
         return CatalogPage(items=[entry for entry in entries if query in entry.title.casefold() or query in (entry.username or "")],
@@ -201,6 +210,48 @@ class BrowserSourceDirectory:
             else:
                 raise CatalogError(409, "registration_scope_unavailable", scope=scope)
         return VerifiedCatalog(sources=sources)
+
+    def qr_request(self, action, payload):
+        if action == "start":
+            if self.qr_mode != "missing":
+                raise QrError(409, "telegram_qr_session_exists")
+            self.qr_session = payload["session_digest"]
+            self.qr = QrStatus(attempt_id=uuid4(), state="scanning", reader="missing",
+                               qr_png=qr_png(b"synthetic initial image"), expires_at=datetime.now(UTC) + timedelta(seconds=30))
+            return self.qr
+        active = self.qr
+        if active is None or str(active.attempt_id) != payload.get("attempt_id") or self.qr_session != payload.get("session_digest"):
+            raise QrError(404, "telegram_qr_attempt_unavailable")
+        if action == "cancel":
+            self.qr = QrStatus(attempt_id=active.attempt_id, state="cancelled", reader="missing")
+        elif action == "password":
+            if payload.get("password") == "fixture two-step code":
+                self.qr_mode = "connecting"
+                self.qr = QrStatus(attempt_id=active.attempt_id, state="saved", reader="connecting")
+            else:
+                self.qr = QrStatus(attempt_id=active.attempt_id, state="password", reader="missing",
+                                   error="telegram_qr_password_invalid")
+        return self.qr
+
+    def qr_fixture(self, state):
+        if state == "missing":
+            self.qr_mode = "missing"
+            self.qr = None
+            return
+        if self.qr is None:
+            raise HTTPException(409, "No synthetic QR attempt")
+        if state == "refresh":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="starting", reader="missing")
+        elif state == "refresh_ready":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="scanning", reader="missing",
+                               qr_png=qr_png(b"synthetic updated image"), expires_at=datetime.now(UTC) + timedelta(seconds=30))
+        elif state == "scan":
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="password", reader="missing")
+        elif state == "ready":
+            self.qr_mode = "ready"
+            self.qr = QrStatus(attempt_id=self.qr.attempt_id, state="saved", reader="ready")
+        else:
+            raise HTTPException(422, "Unknown Telegram fixture state")
 
     def reconcile(self, rule, peer, generation, after, *, mode):
         event = Update(
@@ -296,6 +347,11 @@ def main() -> None:
                 resolver=rss.resolve, transport=httpx.MockTransport(rss.read),
             ))
             seed_browser_sources(app, engine, directory)
+
+            @app.post("/testing/telegram-qr", include_in_schema=False)
+            def telegram_qr_state(body: dict, _: MutationIdentity) -> dict[str, str]:
+                directory.qr_fixture(body.get("state"))
+                return {"state": directory.qr.state if directory.qr else directory.qr_mode}
 
             @app.post("/testing/rss-response", include_in_schema=False)
             def rss_response(body: dict, _: MutationIdentity) -> dict[str, str]:

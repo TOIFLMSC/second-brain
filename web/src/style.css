@@ -289,6 +289,10 @@ h3 { font-size: 1rem; }
 .telegram-actions { margin-top: 1rem; }
 .telegram-review-list { padding-inline-start: 1.25em; }
 .telegram-review-list li + li { margin-top: .4rem; }
+.telegram-qr-image { display: block; width: min(13.5rem, 100%); height: auto; margin-block: 1rem; }
+.telegram-qr > p { margin-block: .45rem; }
+.telegram-qr-password { max-width: 24rem; }
+.telegram-qr-password input { min-width: 0; width: 100%; }
 @media (max-width: 620px) {
   .telegram-catalog { padding: .8rem; }
   .telegram-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 5.5rem), 1fr)); gap: .35rem; }
