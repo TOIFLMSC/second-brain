@@ -43,7 +43,7 @@ QUOTE = "Synthetic second post contains"
 
 
 @pytest.fixture
-def scoped_analysis(capture_context, pilot_setup):
+def scoped_pilot(capture_context, pilot_setup):
     client, _, engine, _ = capture_context
     selection, approval, config = pilot_setup
     assert activate(capture_context, pilot_setup)
@@ -55,7 +55,6 @@ def scoped_analysis(capture_context, pilot_setup):
             workspace_id=selection.workspace_id, bot_id=selection.bot_id, link_id=selection.link_id,
             expected_user_id=BOT.owner_user_id, user_id=BOT.owner_user_id, chat_id=CHAT,
         ))
-    store_approved_posts(factory, config, approval, point_observations(approval, second_body=NOTE))
     journal = config.open(selection.workspace_id)
     identity = DatabaseIdentity(selection.workspace_id, "synthetic", journal.journal_id, journal.snapshot().epoch, "027_pilot_analysis")
     runtime = AnalysisRuntime(OpenAIProvider("synthetic-value", "fixture-openai"), 30000, frozenset({selection.source_id}))
@@ -64,6 +63,13 @@ def scoped_analysis(capture_context, pilot_setup):
         BOT, f"{BOT.bot_id}:" + "0" * 22, b"fixture-key".ljust(32, b"z"),
     )
     return local, factory, config
+
+
+@pytest.fixture
+def scoped_analysis(scoped_pilot):
+    local, factory, config = scoped_pilot
+    store_approved_posts(factory, config, local.approval, point_observations(local.approval, second_body=NOTE))
+    return scoped_pilot
 
 
 def configured(local, handler):

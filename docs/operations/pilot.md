@@ -2,6 +2,18 @@
 
 The local preflight reads the proposed pilot selection, the runtime database, the revocation journal and authenticated recovery artifacts. It emits a JSON report with check names and states. The checks run locally. Telegram and OpenAI calls belong to the separately approved live check.
 
+## Rehearse the full sequence locally
+
+Set up the disposable PostgreSQL test database as described in the [README](../../README.md#run-the-local-api) and run the rehearsal.
+
+```shell
+uv run --frozen pytest -q tests/test_pilot_rehearsal.py
+```
+
+The test uses synthetic credentials, an encrypted sample archive and restore receipt, and emulated Telegram and OpenAI transports. The test database supplies the source grant, recipient pairing and retention sweep. The test substitutes checks for the production database role and credential storage. Use the recovery steps below to verify a real database restore before the live pilot.
+
+The rehearsal verifies the endpoint proof, imports the two approved posts, analyzes one, and records a refusal through the bot. It advances the clock seven days and checks that the old proof stops the next import before Telegram is contacted. It then verifies a new proof and imports the edited edition. The new proposal references the first refusal, and the original card code still opens that refusal.
+
 ## Select the source and recipient
 
 Keep the selection file under `.local`. Populate it from the actual workspace, the registered Telegram binding, its grant and the confirmed personal bot pairing. Below is a synthetic example. Use an exact decimal integer for `peer_id`.

@@ -209,13 +209,17 @@ def test_exact_pilot_intake_denies_context_drift_and_preserves_receipt(capture_c
                        pilot=PilotIntake(105, approval.digest))[0].status == "denied"
 
 
-def point_observations(approval, *, edit_at=None, second_body="Synthetic second post", through=80):
-    posts = [types.Message(
+def point_messages(approval, *, edit_at=None, second_body="Synthetic second post"):
+    return [types.Message(
         message_id, types.PeerChannel(approval.selection.peer_id), date=approval.approved_at,
         message=second_body if message_id == 105 else "Synthetic first post", from_id=types.PeerUser(17),
         reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=41),
         edit_date=edit_at if message_id == 105 else None,
     ) for message_id in approval.message_ids]
+
+
+def point_observations(approval, *, edit_at=None, second_body="Synthetic second post", through=80):
+    posts = point_messages(approval, edit_at=edit_at, second_body=second_body)
     transport = AlbumRpc(channel_messages(posts, through=through), ids=approval.message_ids)
 
     async def allowed():

@@ -15,6 +15,7 @@ from test_pilot_delivery import directory_fixture as shared_directory
 from test_pilot_delivery import pilot_setup as shared_pilot
 from test_pilot_delivery import published_card as shared_card
 from test_pilot_delivery import scoped_analysis as shared_analysis
+from test_pilot_delivery import scoped_pilot as shared_scoped_pilot
 from test_pilot_grant import point_observations
 from test_retention import rules
 
@@ -45,6 +46,7 @@ from second_brain.telegram.pilot_intake import store_approved_posts
 directory_fixture = shared_directory
 pilot_setup = shared_pilot
 scoped_analysis = shared_analysis
+scoped_pilot = shared_scoped_pilot
 published_card = shared_card
 
 REASON = "The synthetic export loses dates."
@@ -52,7 +54,7 @@ CONDITION = "The export preserves recurring dates."
 
 
 class PilotBotFixture:
-    def __init__(self, published_card, client):
+    def __init__(self, published_card, client, *, readiness=None):
         self.local, self.factory, self.config, self.proposal_id = published_card
         self.bot = self.local.bot
         self.selection = self.local.approval.selection
@@ -65,8 +67,8 @@ class PilotBotFixture:
         self.offsets = []
         self.next_update = 0
         self.lose = None
-        self.gate = lambda: None
-        transport = TelegramBotAPI(client)
+        self.gate = readiness or (lambda: None)
+        transport = TelegramBotAPI(client, before_body=readiness)
         self.send = partial(bot_fixture, httpx.MockTransport(self.outbound))
         self.actions = PilotActions(self.local, self.factory, lambda: self.gate(), self.send, transport.answer_callback)
         self.poller = PersonalBotPoller(
