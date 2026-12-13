@@ -49,8 +49,11 @@ type Coverage = {
   source_id: string;
   name: string;
   status: keyof typeof coverageLabel;
+  source_kind: "telegram" | "rss";
+  reason: string | null;
   covered_from: string | null;
   covered_until: string | null;
+  intervals: { covered_from: string; covered_until: string }[];
 };
 
 type Brief = {
@@ -80,14 +83,28 @@ function CoverageStatus({ brief }: { brief: Brief }) {
     </span>}</summary>
     {brief.coverage.length ? <ul>
       {brief.coverage.map((source) => <li key={source.source_id}>
-        <strong>{source.name}</strong> · {coverageLabel[source.status]}
-        {source.covered_from && source.covered_until && <span className="meta">
+        <strong>{source.name}</strong> · {source.source_kind === "rss" ? "RSS · " : ""}{coverageLabel[source.status]}
+        {source.source_kind === "rss" ? <>
+          {source.reason && <span className="meta">{rssCoverageReason[source.reason] ?? "Чтение за выбранный период не подтверждено."}</span>}
+          {source.intervals.length > 0 && <ul aria-label="Подтверждённые интервалы чтения RSS">
+            {source.intervals.map((window) => <li className="meta" key={window.covered_from}>
+              {localMoment.format(new Date(window.covered_from))} — {localMoment.format(new Date(window.covered_until))}
+            </li>)}
+          </ul>}
+        </> : source.covered_from && source.covered_until && <span className="meta">
           {localMoment.format(new Date(source.covered_from))} — {localMoment.format(new Date(source.covered_until))}
         </span>}
       </li>)}
-    </ul> : <p>Пока нет подтверждённых интервалов чтения Telegram.</p>}
+    </ul> : <p>Пока нет подтверждённых интервалов чтения.</p>}
   </details>;
 }
+
+const rssCoverageReason: Record<string, string> = {
+  rss_pending: "Ожидаем первую успешную проверку.", rss_first: "Первое чтение подтверждено.",
+  rss_failed: "Последняя попытка завершилась сбоем.", rss_invalid: "Последний ответ ленты не удалось прочитать.",
+  rss_redirect: "Адрес ленты перенаправляет на другой URL.", coverage_gap: "Есть период без подтверждённого чтения.",
+  paused: "Проверки приостановлены.", no_grant: "Допуск не подтверждён.",
+};
 
 export function Today({ query }: { query: URLSearchParams }) {
   const { go, back, restoring } = useNavigation();

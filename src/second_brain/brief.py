@@ -39,10 +39,16 @@ from second_brain.ideas import settings_for
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.projects import lock_project
 from second_brain.proposal_store import material_change_after
-from second_brain.retention_access import operational_expired, retention_observed
+from second_brain.retention_access import (
+    operational_expired,
+    operational_visible,
+    retention_observed,
+)
 from second_brain.retention_policy import MaterialKind, RetentionUse, deadline
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, evidence_available, proposal_available
+from second_brain.rss_models import RssCheck, RssSubscription
+from second_brain.rss_reader import bound_mode
 from second_brain.source_access import lock_source
 from second_brain.sources import source_views
 from second_brain.telegram.models import TelegramBinding, TelegramObservation
@@ -53,6 +59,11 @@ MAX_PER_PROJECT = 2
 type CoverageStatus = Literal["complete", "partial", "unknown", "paused", "unavailable"]
 
 
+class CoverageInterval(BaseModel):
+    covered_from: datetime
+    covered_until: datetime
+
+
 class Coverage(BaseModel):
     source_id: UUID
     name: str
@@ -61,6 +72,8 @@ class Coverage(BaseModel):
     reason: str | None = None
     covered_from: datetime | None = None
     covered_until: datetime | None = None
+    source_kind: Literal["telegram", "rss"] = "telegram"
+    intervals: list[CoverageInterval] = []
 
 
 class BriefCard(BaseModel):
@@ -149,6 +162,60 @@ def day_bounds(day: date, tz: str) -> tuple[datetime, datetime]:
     return start, end
 
 
+def rss_coverage(
+    db: Session, workspace: UUID, snapshot: JournalSnapshot, scope: set[UUID], start: datetime, end: datetime, now: datetime,
+) -> list[Coverage]:
+    windows: dict[UUID, list[CoverageInterval]] = defaultdict(list)
+    outcomes = {source: outcome for source, outcome in db.execute(select(RssCheck.source_id, RssCheck.outcome).where(
+        RssCheck.workspace_id == workspace, RssCheck.source_id.in_(scope), RssCheck.checked_at >= start,
+        RssCheck.checked_at < end, RssCheck.checked_at <= now,
+        operational_visible(snapshot, RssCheck.checked_at, now=now),
+    ).distinct(RssCheck.source_id).order_by(RssCheck.source_id, RssCheck.checked_at.desc(), RssCheck.sequence.desc()))}
+    for source, lower, upper in db.execute(select(RssCheck.source_id, RssCheck.covered_from, RssCheck.checked_at).where(
+        RssCheck.workspace_id == workspace, RssCheck.source_id.in_(scope), RssCheck.covered_from < end,
+        RssCheck.checked_at > start, RssCheck.checked_at <= now,
+    ).order_by(RssCheck.covered_from, RssCheck.checked_at)):
+        if lower is None or operational_expired(snapshot, lower, now=now):
+            continue
+        left, right = max(start, lower), min(end, upper)
+        intervals = windows[source]
+        if intervals and intervals[-1].covered_until >= left:
+            intervals[-1].covered_until = max(intervals[-1].covered_until, right)
+        else:
+            intervals.append(CoverageInterval(covered_from=left, covered_until=right))
+    entries = []
+    for row in db.scalars(select(RssSubscription).join(Grant, and_(
+        Grant.workspace_id == RssSubscription.workspace_id, Grant.source_id == RssSubscription.source_id,
+        Grant.id == RssSubscription.policy_ref,
+    )).where(RssSubscription.workspace_id == workspace, RssSubscription.source_id.in_(scope),
+             RssSubscription.address.is_not(None), Grant.starts_at < end)):
+        mode = bound_mode(db, snapshot, row, now)
+        entry = Coverage(source_id=row.source_id, name=row.name or "RSS-лента", source_kind="rss", mode=mode, status="unknown")
+        entries.append(entry)
+        if mode == AccessMode.DENY:
+            entry.name = "RSS-лента"
+            entry.status, entry.reason = "unavailable", "no_grant"
+        elif retained := windows.get(row.source_id):
+            entry.intervals = retained
+            if len(retained) == 1:
+                entry.covered_from, entry.covered_until = retained[0].covered_from, retained[0].covered_until
+            if entry.covered_from == start and entry.covered_until == end:
+                entry.status = "complete"
+            else:
+                entry.status, entry.reason = "partial", "coverage_gap"
+        elif row.paused and start <= now < end:
+            entry.status, entry.reason = "paused", "paused"
+        elif (outcome := outcomes.get(row.source_id)) in ("invalid", "redirect", "failed"):
+            entry.reason = f"rss_{outcome}"
+        elif outcome is None and row.first_success is None and start <= now < end:
+            entry.reason = "rss_pending"
+        elif outcome == "first":
+            entry.reason = "rss_first"
+        else:
+            entry.reason = "coverage_gap"
+    return entries
+
+
 def brief_coverage(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope_ids: set[UUID],
     start: datetime, end: datetime, now: datetime,
@@ -189,6 +256,7 @@ def brief_coverage(
             entry.status = "complete" if complete else "partial"
             if not complete:
                 entry.reason = entry.reason or "unverified_period"
+    entries.extend(rss_coverage(db, workspace_id, snapshot, scope_ids, start, end, now))
     return sorted(entries, key=lambda row: (row.name.casefold(), row.source_id))
 
 
@@ -216,6 +284,12 @@ def next_access_expiry(
             TelegramVerifiedWindow.workspace_id == workspace, TelegramVerifiedWindow.source_id.in_(scope),
         )):
             until = deadline(snapshot.retention, checked, "manual", "operations")
+            if until is not None and until > now:
+                expiries.append(until)
+        for covered in db.scalars(select(func.coalesce(RssCheck.covered_from, RssCheck.checked_at)).where(
+            RssCheck.workspace_id == workspace, RssCheck.source_id.in_(scope),
+        )):
+            until = deadline(snapshot.retention, covered, "manual", "operations")
             if until is not None and until > now:
                 expiries.append(until)
     return min(expiries, default=None)

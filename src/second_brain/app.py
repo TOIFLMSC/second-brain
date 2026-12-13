@@ -23,12 +23,14 @@ from second_brain import (
     ocr_capture,
     projects,
     revoke,
+    rss_sources,
     sources,
 )
 from second_brain.analysis.fetch import DocumentFetcher
 from second_brain.analysis.ocr import OCREngine, TesseractEngine
 from second_brain.db import Db, Owner
 from second_brain.revocation_journal import JournalUnavailable
+from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings
 from second_brain.telegram import bot, delivery
 from second_brain.telegram.bot_config import BotConfig
@@ -38,7 +40,7 @@ from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
 def create_app(
     settings: Settings, *, source_directory: SourceDirectory | RegisteredDirectory | None = None,
-    ocr_engine: OCREngine | None = None,
+    ocr_engine: OCREngine | None = None, rss_fetcher: RssFetcher | None = None,
 ) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
@@ -60,6 +62,7 @@ def create_app(
     )
     app.state.ocr_lock = Lock()
     app.state.document_fetcher = DocumentFetcher.from_env()
+    app.state.rss_fetcher = rss_fetcher if rss_fetcher is not None else RssFetcher()
     app.state.document_recheck_lock = Lock()
     app.state.session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
@@ -77,6 +80,7 @@ def create_app(
     app.include_router(brief_feedback.router)
     app.include_router(brief_schedule.router)
     app.include_router(sources.router)
+    app.include_router(rss_sources.router)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:

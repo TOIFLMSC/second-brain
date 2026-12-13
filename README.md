@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API and Web interface support sign-in, project passports, source capture, decision history and a Telegram source registry. The browser acceptance suite exercises the registry through a synthetic directory. A live Telegram adapter is in development.
+The local API and Web interface support sign-in, project passports, source capture, decision history, and a registry for Telegram and public RSS. The browser acceptance suite uses fictional sources. A live Telegram adapter is in development.
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,7 @@ flowchart LR
 
 In a synthetic example, a reminder tool gets a new export option. A project lacks a way to restore its reminders. Second Brain can propose testing the export with sample reminders and record why the owner postponed it. A later source revision can reopen that decision if it addresses the original reason.
 
-Source adapters are planned for selected public sources where processing is permitted. Personal data, session files and actual integration credentials belong in the operator's local environment.
+Source adapters read selected public sources under the owner's confirmed processing scope. Personal data, session files and actual integration credentials belong in the operator's local environment.
 
 ## Check a clone
 
@@ -83,6 +83,8 @@ Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner
 - **Сегодня** opens the daily brief. Follow the [daily brief guide](docs/operations/brief.md) for filters, evidence relationships and coverage states.
 
 The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. The browser suite injects a directory with fictional sources. Follow the [local Telegram reader setup](docs/operations/telegram.md) for a dedicated MTProto session.
+
+Public RSS uses the same Sources section and appears in the daily coverage. Follow [RSS setup and coverage](docs/operations/rss.md) for the polling command and supported addresses.
 
 For browser acceptance, configure the disposable PostgreSQL test database as above. Use Playwright's installed Chromium, or set `SECOND_BRAIN_CHROME_PATH` to a local Chrome executable.
 

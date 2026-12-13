@@ -3,7 +3,7 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, select, update
 from sqlalchemy.orm import Session
 
 from second_brain.backup import backup_url, create_key, read_key, restore_backup, write_backup
@@ -19,6 +19,7 @@ from second_brain.revoke import (
     record_retention_receipts,
     trusted_snapshot,
 )
+from second_brain.rss_models import RssSubscription
 from second_brain.settings import configured_journal
 from second_brain.telegram.bot_models import PersonalBotDraft, PersonalBotLink
 
@@ -66,6 +67,10 @@ def replay(
                 schedule.last_run_day = fence
             schedule.state, schedule.next_due_at = "paused", None
             schedule.version += 1
+        db.execute(update(RssSubscription).where(
+            RssSubscription.workspace_id == workspace_id, RssSubscription.address.is_not(None),
+        ).values(paused=True, state="paused", generation=RssSubscription.generation + 1,
+                 lease_id=None, lease_until=None, etag=None, last_modified=None, sample_keys=None)).close()
         db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.workspace_id == workspace_id))
         db.execute(delete(PersonalBotLink).where(PersonalBotLink.workspace_id == workspace_id))
         db.execute(delete(OwnerSession).where(OwnerSession.workspace_id == workspace_id))

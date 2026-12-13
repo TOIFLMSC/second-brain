@@ -4,7 +4,8 @@ import asyncio
 import os
 import re
 import socket
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -310,6 +311,39 @@ class FetchStopped(Exception):
     """The capture may no longer be sent for analysis."""
 
 
+@asynccontextmanager
+async def pinned_get(
+    endpoint: httpx.URL, resolver: Callable[[str], Awaitable[tuple[str, ...]]],
+    transport: httpx.AsyncBaseTransport | None, allowed: Callable[[], bool], deadline: float,
+    headers: dict[str, str] | None = None,
+) -> AsyncIterator[httpx.Response | None]:
+    loop = asyncio.get_running_loop()
+    if not allowed():
+        raise FetchStopped
+    if loop.time() >= deadline:
+        raise TimeoutError
+    hostname = endpoint.raw_host.decode("ascii")
+    address = public_address(await resolver(hostname))
+    if address is None:
+        yield None
+        return
+    # Each request uses a direct, empty pool with no proxy, cookie jar or automatic redirects.
+    async with transport or httpx.AsyncHTTPTransport(trust_env=False) as connection:
+        if not allowed():
+            raise FetchStopped
+        if loop.time() >= deadline:
+            raise TimeoutError
+        response = await connection.handle_async_request(httpx.Request(
+            "GET", endpoint.copy_with(host=address),
+            headers={**(headers or {}), "Host": hostname, "Accept-Encoding": "identity"},
+            extensions={"sni_hostname": hostname, "timeout": httpx.Timeout(3).as_dict()},
+        ))
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+
 @dataclass
 class NetworkBudget:
     remaining: float
@@ -432,47 +466,24 @@ class DocumentFetcher:
         pdf_allowed: Callable[[], bool] | None,
     ) -> tuple[str, str, bytearray] | None:
         url = requested
-        loop = asyncio.get_running_loop()
         for hop in range(MAX_REDIRECTS + 1):
-            if loop.time() >= deadline:
-                raise TimeoutError
-            if not allowed():
-                raise FetchStopped
-            if loop.time() >= deadline:
-                raise TimeoutError
             endpoint = httpx.URL(url)
-            hostname = endpoint.raw_host.decode("ascii")
-            address = public_address(await self.resolver(hostname))
-            if address is None:
-                return None
-            # Use a direct, empty pool for each hop. The HTTPX client logs URLs
-            # at INFO, and its cookie jar and redirect policies are irrelevant here.
-            async with self.transport or httpx.AsyncHTTPTransport(trust_env=False) as transport:
-                if not allowed():
-                    raise FetchStopped
-                if loop.time() >= deadline:
-                    raise TimeoutError
-                response = await transport.handle_async_request(httpx.Request(
-                    "GET", endpoint.copy_with(host=address),
-                    headers={"Host": hostname, "Accept-Encoding": "identity"},
-                    extensions={"sni_hostname": hostname, "timeout": httpx.Timeout(3).as_dict()},
-                ))
-                try:
-                    if response.status_code in REDIRECTS and hop < MAX_REDIRECTS:
-                        target = response.headers.get("location")
-                        if not target or any(char.isspace() or ord(char) < 32 for char in target):
-                            return None
-                        validated = canonical_url(urljoin(url, target), self.hosts)
-                        if validated is None or validated == url:
-                            return None
-                        url = validated
-                        continue
-                    if response.status_code != 200:
+            async with pinned_get(endpoint, self.resolver, self.transport, allowed, deadline) as response:
+                if response is None:
+                    return None
+                if response.status_code in REDIRECTS and hop < MAX_REDIRECTS:
+                    target = response.headers.get("location")
+                    if not target or any(char.isspace() or ord(char) < 32 for char in target):
                         return None
-                    body = await read_response_body(
-                        response, allow_pdf=self.allow_pdf, allowed=allowed, pdf_allowed=pdf_allowed,
-                    )
-                    return (str(endpoint), *body) if body is not None else None
-                finally:
-                    await response.aclose()
+                    validated = canonical_url(urljoin(url, target), self.hosts)
+                    if validated is None or validated == url:
+                        return None
+                    url = validated
+                    continue
+                if response.status_code != 200:
+                    return None
+                body = await read_response_body(
+                    response, allow_pdf=self.allow_pdf, allowed=allowed, pdf_allowed=pdf_allowed,
+                )
+                return (str(endpoint), *body) if body is not None else None
         return None
