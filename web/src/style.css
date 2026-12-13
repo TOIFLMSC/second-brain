@@ -96,6 +96,9 @@ h3 { font-size: 1rem; }
 .source-link, .record-link { display: inline-flex; min-height: 32px; align-items: center; overflow-wrap: anywhere; }
 .origin { overflow-wrap: anywhere; }
 .preserve-lines { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ocr-lines { margin: 8px 0 0; padding-left: 1.4rem; overflow-wrap: anywhere; }
+.ocr-lines li + li { margin-top: 8px; }
+.ocr-review { display: block; color: var(--alert); font-size: .875rem; margin-top: 3px; }
 .case-actions { border-top: 1px solid var(--rule); margin-top: 23px; padding-top: 16px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .telegram-connection { max-width: 43rem; background: var(--surface); border-top: 1px solid var(--rule); padding: 18px 16px; }

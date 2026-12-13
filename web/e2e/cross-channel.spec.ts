@@ -75,6 +75,41 @@ test("shares Telegram captures and exact decision receipts with Web", async ({ p
   await expect(page.getByText("Ожидает обработки", { exact: true }).last()).toBeVisible();
   expect(received.text).toContain(new URL(page.url()).searchParams.get("id"));
 
+  const caption = "Сверить расхождения после импорта.";
+  const photo = {
+    update_id: ++updateId, message: {
+      message_id: 50150, from: user, chat, reply_to_message: intake, caption,
+      photo: [{ file_id: "synthetic-browser-image", file_unique_id: "synthetic-browser-image-id", width: 240, height: 160 }],
+    },
+  };
+  const scanned = await run(photo);
+  expect(scanned.file_requests).toEqual(["/synthetic/getFile", "/synthetic/photos/browser-fixture.png"]);
+  expect(scanned.messages[0].text).toContain("Распознаём текст");
+  const receipt = scanned.messages[1].text;
+  expect(receipt).toContain("Снимок принят");
+  expect(receipt).toContain("Текст распознан");
+  expect(receipt).not.toContain(caption);
+  const replayed = await run({ ...photo, update_id: ++updateId });
+  expect(replayed.file_requests).toEqual([]);
+  expect(replayed.messages.map((message: TelegramMessage) => message.text)).toEqual([receipt]);
+  await page.goto(`/?view=inbox&project=${project.id}`);
+  const photoLink = page.getByRole("link", { name: /Снимок из Telegram/ });
+  await expect(photoLink).toHaveCount(1);
+  await photoLink.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("article", { name: "Снимок из Telegram" })).toBeFocused();
+  const photoId = new URL(page.url()).searchParams.get("id");
+  expect(receipt).toContain(photoId);
+  const [lines] = await (await page.request.get(`/captures/${photoId}/ocr`)).json();
+  expect(lines.lines[1].state).toBe("needs_review");
+  await expect(page.getByText(caption, { exact: true })).toBeVisible();
+  await expect(page.getByText(lines.lines[1].text, { exact: true })).toBeVisible();
+  await expect(page.getByText("Нужно проверить", { exact: true })).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "К входящим", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(photoLink).toBeFocused();
+
   const started = await run(callback(card, "Отклонить"));
   const causePrompt = started.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
   expect(causePrompt.text).toBe("Почему отклоняете предложение?");

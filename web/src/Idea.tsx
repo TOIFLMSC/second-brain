@@ -9,7 +9,9 @@ function casePath(id: string, version?: number | string | null) {
   return withQuery(`/ideas/${encodeURIComponent(id)}`, { version });
 }
 
-function Article({ children, query, ready }: PropsWithChildren<{ query: URLSearchParams; ready: boolean }>) {
+function Article({ children, query, ready, focusStart = false, label = "Карточка находки" }: PropsWithChildren<{
+  query: URLSearchParams; ready: boolean; focusStart?: boolean; label?: string;
+}>) {
   const { back, location } = useNavigation();
   const card = useRef<HTMLElement>(null);
   const origin = query.get("from");
@@ -23,18 +25,19 @@ function Article({ children, query, ready }: PropsWithChildren<{ query: URLSearc
   useLayoutEffect(() => {
     const view = new URLSearchParams(location).get("view");
     if (ready && (view === "idea" || view === "capture-detail")) {
-      (card.current?.querySelector<HTMLElement>("#detail-title") ?? card.current)
-        ?.focus({ preventScroll: true });
+      const target = focusStart ? card.current : card.current?.querySelector<HTMLElement>("#detail-title") ?? card.current;
+      target?.focus({ preventScroll: true });
     }
-  }, [ready, location]);
-  return <article ref={card} tabIndex={-1} className="case" aria-label="Карточка находки" onKeyDown={(event) => {
+  }, [ready, location, focusStart]);
+  return <article ref={card} tabIndex={-1} className="case" aria-label={label}
+    onKeyDown={(event) => {
     if (event.key === "Escape" && !(event.target instanceof HTMLTextAreaElement)) {
       event.preventDefault();
       exit();
     }
   }}>
     <div className="case-inner">
-      <Link className={from === "journal" || from === "telegram" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
+      <Link className={focusStart || from === "journal" || from === "telegram" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
         event.preventDefault(); exit();
       }}>{{ entry: "К записи решения", journal: "К результатам поиска", telegram: "К настройкам Telegram", inbox: "К входящим" }[from]}</Link>
       {children}
@@ -55,6 +58,7 @@ function Captured({ id, query }: { id: string; query: URLSearchParams }) {
   const { refreshCoverage } = useClient();
   const [reset, setReset] = useState(false);
   const [failure, setFailure] = useState<unknown>(null);
+  const photo = result.state === "ready" ? result.data.photo_ocr ?? null : null;
   const retry = async () => {
     if (reset) return;
     setReset(true);
@@ -66,22 +70,37 @@ function Captured({ id, query }: { id: string; query: URLSearchParams }) {
     }
     finally { setReset(false); }
   };
-  return <Article query={query} ready={result.state !== "loading"}>
+  return <Article query={query} ready={result.state !== "loading"}
+    focusStart={photo !== null || result.state === "error"}
+    label={photo !== null && result.state === "ready" ? result.data.title ?? undefined : undefined}>
     {result.state === "loading" && <Notice>Загружаем находку…</Notice>}
     {result.state === "error" && <RequestFailure subject="Карточка не загрузилась" error={result.error} retry={result.retry} />}
     {result.state === "ready" && <div data-page-ready>
       <h2 className="case-title" id="detail-title" tabIndex={-1}>{result.data.title ?? "Находка"}</h2>
-      <Notice action={result.data.status === "failed" && <button className="button secondary"
+      {photo !== null && result.data.photo_project_name && <p className="meta">{result.data.photo_project_name}</p>}
+      {(photo === null || result.data.status === "failed") && <Notice action={result.data.status === "failed" && <button className="button secondary"
         disabled={reset} onClick={() => void retry()}>Повторить обработку</button>}>
         {statusLabel[result.data.status]}
-      </Notice>
+      </Notice>}
       {failure != null && <Notice>Подготовку не удалось повторить. Обновите карточку.</Notice>}
-      <section className="case-block">
+      {photo?.length === 0 && <p className="notice neutral">Снимок принят. Текст на снимке не найден.</p>}
+      {photo === null ? <section className="case-block">
         <h3>{result.data.note ? "Ваша заметка" : "Источник"}</h3>
         {result.data.note && <p className="preserve-lines">{result.data.note}</p>}
         {result.data.origin && <a className="source-link origin" href={result.data.origin}
           target="_blank" rel="noreferrer">Открыть источник</a>}
-      </section>
+      </section> : <>
+        {result.data.note && <section className="case-block"><h3>Подпись к снимку</h3>
+          <p className="preserve-lines">{result.data.note}</p>
+        </section>}
+        {photo.length > 0 && <section className="case-block"><h3>Распознанный текст</h3>
+          <ol className="ocr-lines">
+            {photo.map((line, index) => <li key={index}><span className="preserve-lines">{line.text}</span>
+              {line.needs_review && <> <span className="ocr-review">Нужно проверить</span></>}
+            </li>)}
+          </ol>
+        </section>}
+      </>}
     </div>}
   </Article>;
 }

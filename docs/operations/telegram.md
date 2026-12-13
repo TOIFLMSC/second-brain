@@ -39,7 +39,7 @@ To turn off the pilot, stop the reader and restart the owner API without the two
 
 ## Personal bot pairing
 
-Personal pairing, proposal delivery, decisions and text intake use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic.
+Personal pairing, proposal delivery, decisions and capture use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic.
 
 1. Apply the latest migration and rerun `python tools/grant_db_runtime.py`.
 2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
@@ -77,9 +77,17 @@ For an existing installation, stop the API, bot and workers before applying migr
 
 Open **Ещё** on a delivered card and select **Ответить боту**. Reply with your own text to the invitation from the linked bot. The invitation expires after 30 minutes at most. A new confirmed invitation replaces the previous one for that card. If the prompt expires or its delivery could not be confirmed, open **Ещё** again and use a fresh invitation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
 
-The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis. Screenshot intake is still pending.
+The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis.
 
 Run `uv run --frozen pytest tests/test_personal_input.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify text capture, replay, and the matching entry in Web.
+
+## Capture a personal screenshot
+
+Set `SECOND_BRAIN_OCR_EXECUTABLE` for the bot worker to the absolute path of the local Tesseract executable with the English and Russian models installed. From **Ответить боту**, reply to the current invitation with one Telegram photo and an optional caption. The bot selects a rendition of at most 5 MiB. It posts the receipt after local recognition and the database commit. [Telegram getFile](https://core.telegram.org/bots/api#getfile)
+
+Open **Снимок из Telegram** under the same project in **Входящие**. Web shows the caption separately, marks lines that need review, and reports when the recognizer found no text. The database retains the image digest, dimensions and OCR result. The image bytes only pass through memory. The photo and its text use local preparation under the active manual grant. A replay within the update window can return the same capture without downloading it again.
+
+Run `uv run --frozen pytest tests/test_personal_photo.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` for the emulated transport and local OCR contract. These use a synthetic recognizer. Use the existing native OCR smoke tests with `SECOND_BRAIN_TEST_TESSERACT` set to the local executable to verify the installed engine.
 
 ## Find an earlier decision in Telegram
 

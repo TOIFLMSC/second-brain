@@ -168,10 +168,10 @@ def capture(
         raise HTTPException(422, "Capture origin must use HTTPS without credentials")
     body = None
     if admission.mode is AccessMode.ANALYZE:
-        body = envelope.note.get_secret_value() if envelope.note else None
+        body = envelope.note.get_secret_value() if envelope.note is not None else None
         if body is None and (photos or pdfs):
             body = ""
-        if body is None or (not body and not photos and not pdfs) or "\0" in body:
+        if body is None or (not body and not local_only and not photos and not pdfs) or "\0" in body:
             raise HTTPException(422, "Analysis requires a valid note")
 
     origin = str(envelope.origin)

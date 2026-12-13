@@ -8,12 +8,14 @@ from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
 from pydantic import HttpUrl, SecretStr, TypeAdapter, ValidationError
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.ocr_store import snapshots
 from second_brain.capture_models import Capture, ManualCaptureBinding, Revision
 from second_brain.captures import PERSONAL_INPUT_HOST
-from second_brain.db import ProjectSnapshot
+from second_brain.db import Project, ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.decisions import (
     DeclineRequest,
@@ -30,7 +32,7 @@ from second_brain.inbox import (
     manual_scope,
     save_manual_capture,
 )
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project
 from second_brain.proposal_store import current_evidence
 from second_brain.revocation_journal import Journal, JournalConfig, JournalUnavailable
@@ -388,16 +390,15 @@ def lock_delivery_sources(db: Session, delivery: PersonalBotDelivery, *source_id
     return True
 
 
-def receive_prompt_reply(
-    db: Session, stack: ExitStack, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
-    message: BotMessage, now: datetime, *, fresh_update: bool,
-) -> Interaction:
+def prompt_reply(
+    db: Session, workspace_id: UUID, bot: BotConfig, message: BotMessage,
+) -> tuple[PersonalBotAction, PersonalBotDelivery] | None:
     reference = message.reply_to_message
     if reference is None or message.message_id is None:
-        return Interaction()
+        return None
     link_id = reply_link(db, workspace_id, bot, message)
     if link_id is None:
-        return Interaction()
+        return None
     pair = db.execute(select(PersonalBotAction, PersonalBotDelivery).join(
         PersonalBotDelivery, PersonalBotDelivery.id == PersonalBotAction.delivery_id,
     ).where(
@@ -405,6 +406,24 @@ def receive_prompt_reply(
         PersonalBotDelivery.link_id == link_id, PersonalBotAction.kind.in_(PROMPT_EFFECTS.values()),
         PersonalBotAction.prompt_message_id == reference.message_id,
     )).one_or_none()
+    return (pair[0], pair[1]) if pair is not None else None
+
+
+def input_request_id(delivery: PersonalBotDelivery, message: BotMessage) -> UUID:
+    return uuid5(
+        delivery.workspace_id, f"telegram-input:{delivery.bot_id}:{delivery.link_id}:{message.chat.id}:{message.message_id}",
+    )
+
+
+def input_origin(request_id: UUID, action_id: UUID) -> HttpUrl:
+    return HttpUrl(f"https://{PERSONAL_INPUT_HOST}/{request_id}/{action_id}")
+
+
+def receive_prompt_reply(
+    db: Session, stack: ExitStack, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
+    message: BotMessage, now: datetime, *, fresh_update: bool,
+) -> Interaction:
+    pair = prompt_reply(db, workspace_id, bot, message)
     if pair is None:
         return Interaction()
     action, delivery = pair
@@ -418,7 +437,7 @@ def receive_prompt_reply(
         return Interaction(Effect(
             delivery.id, action.version, "history_result", prompt_action=action.id, project_query=name,
         ))
-    request_id = uuid5(workspace_id, f"telegram-input:{bot.bot_id}:{link_id}:{message.chat.id}:{message.message_id}")
+    request_id = input_request_id(delivery, message)
     lock_manual_request(db, workspace_id, request_id)
     binding = db.get(ManualCaptureBinding, (workspace_id, request_id))
     if binding is not None:
@@ -444,7 +463,7 @@ def receive_prompt_reply(
     body = ManualCapture(
         request_id=request_id,
         title="Вопрос из Telegram" if note.endswith("?") else "Заметка из Telegram",
-        origin=HttpUrl(f"https://{PERSONAL_INPUT_HOST}/{request_id}/{action.id}"),
+        origin=input_origin(request_id, action.id),
         note=SecretStr(note), project_id=context.idea.project_id,
     )
     save_manual_capture(db, config, workspace_id, body, scope, local_only=True)
@@ -643,13 +662,19 @@ def send_input_receipt(
     if view is None or view[0].title is None:
         return
     status = INPUT_STATUS.get(view[0].status, "Запись сохранена.")
+    line_count = db.scalar(
+        snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1)
+        .with_only_columns(func.jsonb_array_length(OCRSnapshot.lines))
+    )
+    body = f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web."
+    if line_count is not None:
+        status = "Текст распознан." if line_count else "Текст на снимке не найден."
+        project = db.get(Project, (workspace_id, context.idea.project_id))
+        where = f" в проекте «{project.name}»" if project is not None else ""
+        body = f"Снимок принят\n{status}\nКвитанция {row.id}\nВо «Входящих» в Web откройте «{view[0].title}»{where}."
     with context.journal.guard_epoch(context.epoch):
         if grants_available(db, (*context.scopes, scope), datetime.now(UTC)):
-            send_card(
-                chat_id,
-                f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web.",
-                None,
-            )
+            send_card(chat_id, body, None)
 
 
 def deliver_effect(
@@ -782,11 +807,21 @@ def render_effect(
             ("Для поиска по другому проекту ответьте его полным названием.", {"force_reply": True}, True),
         ]
     if kind == "input_prompt":
-        return [("Ответить на карточку\nПришлите свою заметку или вопрос.", {"force_reply": True}, True)]
+        return [("Ответить на карточку\nПришлите свою заметку, вопрос или снимок.", {"force_reply": True}, True)]
     if kind == "invalid_input":
         return [("Ответьте на приглашение своим текстом до 4096 символов.", None, False)]
     if kind == "input_unavailable":
         return [("Запись не сохранена. Для ручного захвата нужен один источник с действующим допуском.", None, False)]
+    if kind == "photo_disabled":
+        return [("Снимок не сохранён. Локальное распознавание сейчас недоступно.", None, False)]
+    if kind == "photo_archived":
+        return [("Снимок не сохранён. Проект в архиве. Откройте карточку действующего проекта.", None, False)]
+    if kind in ("photo_failed", "photo_invalid"):
+        detail = "Пришлите одно фото до 5 МБ." if kind == "photo_invalid" else "Пришлите снимок ещё раз."
+        keyboard = actionable_markup([[
+            action_button(db, delivery, "personal_input", "Отправить снимок снова", now),
+        ]])
+        return [(f"Снимок не сохранён\n{detail}", keyboard, False)]
     if kind == "receipt":
         stored = db.get(Decision, (idea.workspace_id, idea.id, version))
         if stored is None:

@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,10 +18,12 @@ from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
 from second_brain import captures, decisions, ideas, inbox, projects, revoke
+from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognition
 from second_brain.app import create_app
 from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
@@ -33,6 +37,7 @@ from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
+from second_brain.telegram.personal_photo_transport import PhotoSize, download_photo
 from second_brain.telegram.reader import ReadBatch
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
@@ -40,6 +45,21 @@ GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
 PASSPHRASE = "synthetic browser fixture phrase"
 PERSONAL_BOT = BotConfig(3201, "fixture_personal_brain_bot", 3202)
 PERSONAL_MESSAGES = count(1000)
+
+
+def fixture_image() -> bytes:
+    with BytesIO() as data, Image.new("RGB", (240, 160), "white") as image:
+        image.save(data, format="PNG")
+        return data.getvalue()
+
+
+def fixture_recognition(image: PreparedImage) -> Recognition:
+    assert (image.width, image.height) == (240, 160)
+    box = ImageBox(left=10, top=20, width=200, height=28)
+    return Recognition("browser-ocr-fixture", (
+        OCRLine(text="Импорт календаря", state="recognized", confidence=95, box=box),
+        OCRLine(text="Расхождение на 1 час после переноса", state="needs_review", confidence=55, box=box),
+    ))
 
 
 class FixtureClock(datetime):
@@ -199,6 +219,8 @@ def main() -> None:
             def personal_buttons(body: dict, _: MutationIdentity) -> dict[str, list]:
                 messages = []
                 callbacks = []
+                file_requests = []
+                image = fixture_image()
 
                 def poll(request: httpx.Request) -> httpx.Response:
                     if request.url.path.endswith("/getUpdates"):
@@ -219,20 +241,40 @@ def main() -> None:
                     messages.append(sent)
                     return httpx.Response(200, json={"ok": True, "result": sent})
 
+                async def media(request: httpx.Request) -> httpx.Response:
+                    file_requests.append(request.url.path)
+                    if request.url.path.endswith("/getFile"):
+                        payload = json.loads(request.content)
+                        if payload.get("file_id") != "synthetic-browser-image":
+                            return httpx.Response(404)
+                        result = {
+                            "file_unique_id": "synthetic-browser-image-id",
+                            "file_path": "photos/browser-fixture.png", "file_size": len(image),
+                        }
+                        return httpx.Response(200, stream=httpx.ByteStream(json.dumps({"ok": True, "result": result}).encode()))
+                    if request.url.path.endswith("/photos/browser-fixture.png"):
+                        return httpx.Response(200, stream=httpx.ByteStream(image))
+                    return httpx.Response(404)
+
                 origin = "https://api.telegram.org/synthetic/"
                 with httpx.Client(base_url=origin, transport=httpx.MockTransport(poll)) as client, asyncio.Runner() as runner:
                     async_client = httpx.AsyncClient(base_url=origin, transport=httpx.MockTransport(send))
+                    files = httpx.AsyncClient(base_url=origin, transport=httpx.MockTransport(media))
                     try:
                         def outbound(chat_id: int, message: str, markup: dict | None) -> int:
                             return runner.run(send_proposal_card(async_client, chat_id, message, markup))
 
+                        def retrieve(photo: PhotoSize, allowed: Callable[[], bool]) -> bytearray:
+                            return runner.run(download_photo(files, files, photo, allowed))
+
                         PersonalBotPoller(
                             app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
-                            journal=settings.revocations, send_card=outbound,
+                            journal=settings.revocations, send_card=outbound, download=retrieve, recognize=fixture_recognition,
                         ).poll_once()
                     finally:
                         runner.run(async_client.aclose())
-                return {"messages": messages, "callbacks": callbacks}
+                        runner.run(files.aclose())
+                return {"messages": messages, "callbacks": callbacks, "file_requests": file_requests}
 
             @app.post("/testing/personal-card-lost-ack", include_in_schema=False)
             def personal_card_lost_ack(_: MutationIdentity) -> dict[str, list[str]]:

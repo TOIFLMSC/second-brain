@@ -29,6 +29,8 @@ export interface InboxPage {
 
 export interface CaptureDetail extends InboxItem {
   note: string | null;
+  photo_ocr?: { text: string; needs_review: boolean }[] | null;
+  photo_project_name?: string | null;
 }
 
 export interface Idea {

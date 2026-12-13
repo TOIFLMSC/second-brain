@@ -16,6 +16,9 @@ from pydantic import (
 from sqlalchemy import and_, func, literal, or_, select, text, tuple_, union_all, update
 from sqlalchemy.orm import Session, aliased
 
+from second_brain.analysis.ocr import OCRLine
+from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.ocr_store import snapshots
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Grant, Job, ManualCaptureBinding, Revision, Source
 from second_brain.captures import Envelope, Receipt, capture
@@ -23,7 +26,7 @@ from second_brain.db import Db, Project
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.ideas import readable_content, settings_for
 from second_brain.jobs import PREPARATION_STAGES
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name
 from second_brain.proposal_store import (
     current_grounded_proposal,
@@ -67,8 +70,15 @@ class InboxItem(BaseModel):
     observed_at: datetime
 
 
+class PhotoOCRLine(BaseModel):
+    text: str
+    needs_review: bool
+
+
 class CaptureDetail(InboxItem):
     note: str | None
+    photo_ocr: list[PhotoOCRLine] | None = None
+    photo_project_name: str | None = None
 
 
 class Cursor(BaseModel):
@@ -222,6 +232,8 @@ def capture_view(
     )
     status: Status = "reference_only"
     note = None
+    photo_ocr = None
+    photo_project_name = None
     job_id = None
     if analyze:
         newer = aliased(Revision)
@@ -262,6 +274,13 @@ def capture_view(
                     Revision.id == row.revision_id,
                 )
             )
+            if evidence.local_only:
+                original = db.scalar(snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1))
+                if original is not None:
+                    lines = [OCRLine.model_validate(line) for line in original.lines]
+                    photo_ocr = [PhotoOCRLine(text=line.text, needs_review=line.state == "needs_review") for line in lines]
+                    project = db.get(Project, (row.workspace_id, row.project_id)) if row.project_id is not None else None
+                    photo_project_name = project.name if project is not None else None
     return CaptureDetail(
         id=row.id,
         kind="capture",
@@ -271,6 +290,8 @@ def capture_view(
         title=row.title if analyze else None,
         origin=None if evidence.local_only else evidence.origin,
         note=note,
+        photo_ocr=photo_ocr,
+        photo_project_name=photo_project_name,
         occurred_at=row.occurred_at.astimezone(UTC),
         observed_at=row.observed_at.astimezone(UTC),
     ), job_id

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import Protocol
@@ -14,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from second_brain.analysis.ocr import PreparedImage, Recognition, TesseractEngine
 from second_brain.db import Owner
 from second_brain.revocation_journal import JournalConfig
 from second_brain.settings import Settings
@@ -27,6 +29,8 @@ from second_brain.telegram.delivery import (
     record_poll_success,
 )
 from second_brain.telegram.interactions import cleanup_expired, deliver_effect, process_interaction
+from second_brain.telegram.personal_photo import DownloadPhoto, RecognizePhoto, process_photo_reply
+from second_brain.telegram.personal_photo_transport import PhotoSize, download_photo
 
 OFFSET_WINDOW_SECONDS = 24 * 60 * 60
 UPDATES = TypeAdapter(list[BotUpdate])
@@ -119,6 +123,7 @@ class PersonalBotPoller:
     def __init__(
         self, factory: sessionmaker[Session], workspace_id: UUID, config: BotConfig, transport: BotTransport,
         *, journal: JournalConfig | None = None, send_card: SendCard | None = None,
+        download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
@@ -126,6 +131,8 @@ class PersonalBotPoller:
         self.transport = transport
         self.journal = journal
         self.send_card = send_card
+        self.download = download
+        self.recognize = recognize
         self.offset: int | None = None
         self.offset_until = 0.0
 
@@ -141,9 +148,15 @@ class PersonalBotPoller:
             cleanup_expired(db, self.workspace_id, self.config, datetime.now(UTC))
         for update in sorted(batch, key=lambda event: event.update_id):
             if update.callback_query is not None or (update.message is not None and update.message.reply_to_message is not None):
-                result = process_interaction(
-                    self.factory, self.journal, self.workspace_id, self.config, update, datetime.now(UTC),
-                )
+                if update.callback_query is None and update.message is not None and update.message.photo is not None:
+                    result = process_photo_reply(
+                        self.factory, self.journal, self.workspace_id, self.config, update,
+                        download=self.download, recognize=self.recognize, send=self.send_card,
+                    )
+                else:
+                    result = process_interaction(
+                        self.factory, self.journal, self.workspace_id, self.config, update, datetime.now(UTC),
+                    )
                 self.offset = update.update_id + 1
                 self.offset_until = offset_until
                 if update.callback_query is not None:
@@ -190,13 +203,26 @@ def main() -> None:
                 transport = TelegramBotAPI(client)
                 transport.verify_identity(config)
                 sender = httpx.AsyncClient(base_url=client.base_url, trust_env=False, follow_redirects=False)
+                files = httpx.AsyncClient(
+                    base_url=f"https://api.telegram.org/file/bot{bot_credential}/", trust_env=False, follow_redirects=False,
+                )
+                ocr = TesseractEngine(settings.ocr_executable) if settings.ocr_executable is not None else None
                 try:
                     def send_card(chat_id: int, message: str, markup: Markup | None) -> int:
                         return runner.run(send_proposal_card(sender, chat_id, message, markup))
 
+                    def download(photo: PhotoSize, allowed: Callable[[], bool]) -> bytearray:
+                        return runner.run(download_photo(sender, files, photo, allowed))
+
+                    def recognize(image: PreparedImage) -> Recognition:
+                        assert ocr is not None
+                        return runner.run(ocr.recognize_async(image))
+
                     poller = PersonalBotPoller(
                         sessionmaker(engine), workspace_id, config, transport,
                         journal=settings.revocations, send_card=send_card,
+                        download=download if ocr is not None else None,
+                        recognize=recognize if ocr is not None else None,
                     )
                     while True:
                         # A lost connection ends this worker along with its session lock.
@@ -209,6 +235,7 @@ def main() -> None:
                             sleep(5)
                 finally:
                     runner.run(sender.aclose())
+                    runner.run(files.aclose())
     finally:
         engine.dispose()
 

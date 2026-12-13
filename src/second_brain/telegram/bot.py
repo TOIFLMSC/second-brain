@@ -59,6 +59,9 @@ class BotMessage(BaseModel):
     sender: BotUser | None = Field(default=None, alias="from")
     chat: BotChat
     text: str | None = None
+    photo: object = None
+    caption: object = None
+    media_group_id: object = None
     forward_origin: object = None
     forward_from: object = None
     forward_from_chat: object = None
