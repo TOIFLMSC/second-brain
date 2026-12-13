@@ -1,15 +1,15 @@
 """Assemble an event from its current, independently permitted observations."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel
 from sqlalchemy import and_, select, tuple_
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, aliased, defer
 
-from second_brain.brief_models import EventLink
+from second_brain.brief_models import BriefGroupingAction, EventLink
 from second_brain.capture_models import Capture, Document, Revision
 from second_brain.inbox import active_grants
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
@@ -20,7 +20,9 @@ from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, Tel
 
 type RevisionKey = tuple[UUID, UUID]
 type PublicationKey = tuple[str, str, str]
+type ReplyTarget = tuple[UUID | None, PublicationKey, int | None]
 type Role = Literal["primary", "republish", "supports", "challenges", "selection", "comment"]
+type RelationCause = Literal["original", "explicit", "forward", "reply", "same_publication", "detached"]
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,57 @@ class Event:
     def independent(self, role: Literal["supports", "challenges"]) -> int:
         original = {item.actor_scope for item, kind in self.publications if kind == "primary"}
         return len({item.actor_scope for item, kind in self.publications if kind == role and item.analyze} - original)
+
+
+@dataclass(frozen=True)
+class Relation:
+    target: RevisionKey
+    role: Role
+    cause: RelationCause
+
+
+@dataclass(frozen=True)
+class EventGraph:
+    workspace: UUID
+    publications: dict[RevisionKey, Publication]
+    relations: dict[RevisionKey, Relation]
+    linked_at: dict[RevisionKey, datetime]
+    link_ids: dict[RevisionKey, UUID] = field(default_factory=dict)
+    detached: frozenset[RevisionKey] = frozenset()
+    applied_detachments: dict[RevisionKey, UUID] = field(default_factory=dict)
+
+    def without_link(self, member: RevisionKey, receipt_id: UUID | None = None) -> "EventGraph":
+        edge = self.relations[member]
+        applied = {**self.applied_detachments, member: receipt_id} if receipt_id is not None else self.applied_detachments
+        return replace(
+            self, relations={**self.relations, member: Relation(member, edge.role, "detached")},
+            detached=self.detached | {member}, applied_detachments=applied,
+        )
+
+    def events(self) -> dict[UUID, Event]:
+        events: dict[UUID, Event] = {}
+        for key, member in self.publications.items():
+            edge = self.relations[key]
+            root, role = edge.target, edge.role
+            direct = root
+            seen = {key}
+            while self.relations[root].target != root and root not in seen:
+                seen.add(root)
+                root = self.relations[root].target
+            if self.relations[root].target != root:
+                root, role = key, "primary"
+            if role in ("supports", "challenges") and root != direct:
+                root, role = key, "primary"
+            if root == key and role in ("republish", "supports", "challenges"):
+                role = "primary"
+            primary = self.publications[root]
+            name = f"separate/{root[0]}/{primary.revision.document_id}" if root in self.linked_at or root in self.detached \
+                else "/".join(primary.identity)
+            event_id = uuid5(self.workspace, name)
+            if role in ("supports", "challenges") and key in self.linked_at:
+                member = replace(member, related_at=self.linked_at[key])
+            events.setdefault(event_id, Event(event_id, [])).publications.append((member, role))
+        return events
 
 
 def current_publications(
@@ -142,6 +195,29 @@ def active_links(
     )}
 
 
+def grouping_overrides(db: Session, graph: EventGraph, cutoff: datetime) -> EventGraph:
+    action = BriefGroupingAction
+    undo = aliased(action)
+    reversed_at_cutoff = select(undo.id).where(
+        undo.workspace_id == graph.workspace, undo.undo_id == action.id, undo.recorded_at <= cutoff,
+    ).correlate(action).exists()
+    active = db.scalars(select(action).where(
+        action.workspace_id == graph.workspace, action.action == "detach", action.recorded_at <= cutoff,
+        ~reversed_at_cutoff, tuple_(action.member_source_id, action.member_revision_id).in_(graph.relations),
+    ).distinct(action.member_source_id, action.member_revision_id).order_by(
+        action.member_source_id, action.member_revision_id, action.sequence.desc(),
+    ))
+    for row in active:
+        member = row.member_source_id, row.member_revision_id
+        target = row.anchor_source_id, row.anchor_revision_id
+        actual = graph.relations[member].target
+        if graph.link_ids.get(member) == row.explicit_link_id and (
+            actual == target or (actual == member and target not in graph.publications)
+        ):
+            graph = graph.without_link(member, row.id)
+    return graph
+
+
 def original_capture_keys(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot,
     members: dict[RevisionKey, Publication], actions: dict[RevisionKey, TelegramObservation], cutoff: datetime, now: datetime,
@@ -170,7 +246,7 @@ def original_capture_keys(
 def album_reply_targets(
     db: Session, workspace_id: UUID, members: dict[RevisionKey, Publication],
     actions: dict[RevisionKey, TelegramObservation], cutoff: datetime,
-) -> dict[PublicationKey, tuple[RevisionKey, int | None]]:
+) -> dict[ReplyTarget, RevisionKey]:
     album_documents = {
         (member.revision.source_id, member.revision.document_id, member.revision.policy_ref): member
         for member in members.values() if member.identity[2].startswith("telegram:album:")
@@ -179,36 +255,45 @@ def album_reply_targets(
     if not album_documents or not replies:
         return {}
     part = TelegramAlbumPart
-    return {
-        (*album_documents[(source, document, policy)].actor_scope, f"telegram:{message}"):
-        (album_documents[(source, document, policy)].key, topic)
-        for source, document, policy, message, topic in db.execute(select(
-            part.source_id, part.document_id, part.policy_ref, part.message_id, part.topic_id,
-        ).where(
-            part.workspace_id == workspace_id, part.intent == "publication", part.observed_at <= cutoff,
-            part.message_id.in_(replies), tuple_(part.source_id, part.document_id, part.policy_ref).in_(album_documents),
-        ).order_by(part.source_id))
-    }
+    result: dict[ReplyTarget, RevisionKey] = {}
+    for source, document, policy, message, topic in db.execute(select(
+        part.source_id, part.document_id, part.policy_ref, part.message_id, part.topic_id,
+    ).where(
+        part.workspace_id == workspace_id, part.intent == "publication", part.observed_at <= cutoff,
+        part.message_id.in_(replies), tuple_(part.source_id, part.document_id, part.policy_ref).in_(album_documents),
+    ).order_by(part.source_id)):
+        member = album_documents[(source, document, policy)]
+        address = (*member.actor_scope, f"telegram:{message}")
+        result[(source, address, topic)] = member.key
+        result.setdefault((None, address, topic), member.key)
+    return result
 
 
-def assemble_events(
+def event_graph(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope: set[UUID], cutoff: datetime, now: datetime,
-) -> dict[UUID, Event]:
+) -> EventGraph:
     members = current_publications(db, workspace_id, snapshot, scope, cutoff, now)
     if not members:
-        return {}
+        return EventGraph(workspace_id, {}, {}, {})
     observed = observations(db, workspace_id, members, cutoff)
     actions = {key: action for key, (action, _) in observed.items()}
     originals = original_capture_keys(db, workspace_id, snapshot, members, actions, cutoff, now)
     links = active_links(db, workspace_id, members, cutoff)
     by_post = {members[key].identity: key for key in sorted(members, reverse=True)}
-    album_targets = album_reply_targets(db, workspace_id, members, actions, cutoff)
-    relations: dict[RevisionKey, tuple[RevisionKey, Role]] = {}
+    reply_targets = album_reply_targets(db, workspace_id, members, actions, cutoff)
+    for key in sorted(members, reverse=True):
+        member = members[key]
+        action = actions.get(key)
+        topic = action.topic_id if action is not None else member.topic_id
+        reply_targets[(key[0], member.identity, topic)] = key
+        reply_targets[(None, member.identity, topic)] = key
+    relations: dict[RevisionKey, Relation] = {}
     for key, member in members.items():
         explicit = links.get(key)
         action = actions.get(key)
         target = None
         role: Role = "primary"
+        cause: RelationCause = "original"
         if action is not None:
             if action.intent == "comment":
                 role = "comment"
@@ -220,6 +305,7 @@ def assemble_events(
             anchor = (explicit.anchor_source_id, explicit.anchor_revision_id)
             if member.analyze and anchor in members and members[anchor].analyze and explicit.relation != "detached":
                 target = anchor
+                cause = "explicit"
                 if action is None:
                     if explicit.relation == "republish":
                         role = "republish"
@@ -227,45 +313,33 @@ def assemble_events(
                         role = "supports"
                     elif explicit.relation == "challenges":
                         role = "challenges"
+            elif explicit.relation == "detached":
+                cause = "detached"
         elif action is not None:
             if (
                 action.intent == "selection" and action.original_source_id is not None and action.original_capture_id is not None
                 and action.original_linked_at is not None and action.original_linked_at <= cutoff
             ):
                 target = originals.get((action.original_source_id, action.original_capture_id))
+                if target is not None:
+                    cause = "forward"
             if action.intent == "comment" and action.reply_to_message_id is not None:
                 address = (*member.actor_scope, f"telegram:{action.reply_to_message_id}")
-                target = by_post.get(address)
-                target_topic = None
+                target = reply_targets.get((key[0], address, action.topic_id)) or reply_targets.get((None, address, action.topic_id))
                 if target is not None:
-                    referred = actions.get(target)
-                    target_topic = referred.topic_id if referred is not None else members[target].topic_id
-                elif address in album_targets:
-                    target, target_topic = album_targets[address]
-                if action.topic_id != target_topic:
-                    target = None
+                    cause = "reply"
         elif by_post[member.identity] != key:
             target, role = by_post[member.identity], "republish"
-        relations[key] = (target, role) if target is not None and target in members and target != key else (key, role)
+            cause = "same_publication"
+        relations[key] = Relation(target, role, cause) if target is not None and target in members and target != key else Relation(
+            key, role, "detached" if cause == "detached" else "original",
+        )
+    graph = EventGraph(workspace_id, members, relations, {key: link.recorded_at for key, link in links.items()},
+                       {key: link.id for key, link in links.items()})
+    return grouping_overrides(db, graph, cutoff)
 
-    events: dict[UUID, Event] = {}
-    for key, member in members.items():
-        root, role = relations[key]
-        direct = root
-        seen = {key}
-        while relations[root][0] != root and root not in seen:
-            seen.add(root)
-            root = relations[root][0]
-        if relations[root][0] != root:
-            root, role = key, "primary"
-        if role in ("supports", "challenges") and root != direct:
-            root, role = key, "primary"
-        if root == key and role in ("republish", "supports", "challenges"):
-            role = "primary"
-        identity = members[root].identity
-        name = f"separate/{root[0]}/{members[root].revision.document_id}" if root in links else "/".join(identity)
-        event_id = uuid5(workspace_id, name)
-        if role in ("supports", "challenges") and key in links:
-            member = replace(member, related_at=links[key].recorded_at)
-        events.setdefault(event_id, Event(event_id, [])).publications.append((member, role))
-    return events
+
+def assemble_events(
+    db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope: set[UUID], cutoff: datetime, now: datetime,
+) -> dict[UUID, Event]:
+    return event_graph(db, workspace_id, snapshot, scope, cutoff, now).events()

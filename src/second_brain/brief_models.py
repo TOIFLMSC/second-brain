@@ -166,3 +166,30 @@ class BriefFeedback(Base):
     undo_id: Mapped[UUID | None]
     return_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BriefGroupingAction(Base):
+    __tablename__ = "brief_grouping_actions"
+    __table_args__ = (
+        CheckConstraint("sequence > 0 AND action IN ('detach', 'undo') AND (action = 'undo') = (undo_id IS NOT NULL)",
+                        name="brief_grouping_action"),
+        Index("uq_grouping_sequence", "workspace_id", "sequence", unique=True),
+        Index("uq_grouping_undo", "workspace_id", "undo_id", unique=True),
+        Index("ix_grouping_member", "workspace_id", "member_source_id", "member_revision_id", "sequence"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(12))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    member_source_id: Mapped[UUID]
+    member_revision_id: Mapped[UUID]
+    anchor_source_id: Mapped[UUID]
+    anchor_revision_id: Mapped[UUID]
+    explicit_link_id: Mapped[UUID | None]
+    event_id: Mapped[UUID]
+    separated_event_id: Mapped[UUID]
+    project_id: Mapped[UUID | None]
+    undo_id: Mapped[UUID | None]
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

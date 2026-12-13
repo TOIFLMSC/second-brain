@@ -257,6 +257,8 @@ export function Today({ query }: { query: URLSearchParams }) {
                   })}>{sourceName(row, result.data.coverage)}</Link>
               </li>;
             })}</ul>
+            <Link id="check-event-grouping" className="source-link"
+              href={locationFor("grouping", { day, project, event: current.event_id })}>Проверить группировку</Link>
           </details>
           <div className="case-actions">
             <Link className="link-button secondary" href={locationFor("idea", {

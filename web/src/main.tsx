@@ -13,6 +13,7 @@ import { AddRssSource, SourceKind, initialRssDraft } from "./RssSources";
 import type { RssDraft } from "./RssSources";
 import { Today } from "./Today";
 import { BriefFeedbackHistory } from "./BriefFeedback";
+import { Grouping } from "./Grouping";
 import { BriefSchedule } from "./BriefSchedule";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
@@ -65,7 +66,7 @@ function App() {
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
     : view === "schedule" ? "telegram"
-    : view === "feedback-history" ? "today"
+    : view === "feedback-history" || view === "grouping" ? "today"
     : ["sources", "source", "source-add", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
@@ -137,6 +138,7 @@ function App() {
         {view === "journal" && <DecisionJournal key={location} query={query} />}
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {view === "today" && <Today key={location} query={query} />}
+        {view === "grouping" && <Grouping query={query} />}
         {view === "feedback-history" && <BriefFeedbackHistory key={location} home={locationFor("today", {
           day: query.get("day"), project: query.get("project"),
         })} />}

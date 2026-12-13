@@ -15,6 +15,7 @@ from second_brain import (
     auth,
     brief,
     brief_feedback,
+    brief_grouping,
     brief_schedule,
     captures,
     decisions,
@@ -78,6 +79,7 @@ def create_app(
     app.include_router(inbox.router)
     app.include_router(brief.router)
     app.include_router(brief_feedback.router)
+    app.include_router(brief_grouping.router)
     app.include_router(brief_schedule.router)
     app.include_router(sources.router)
     app.include_router(rss_sources.router)
