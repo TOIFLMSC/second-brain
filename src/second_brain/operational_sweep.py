@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.budget import AnalysisBudget
+from second_brain.brief_models import BriefRun
 from second_brain.decision_models import LinkedRecheck
 from second_brain.retention_access import operational_visible
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
@@ -26,6 +27,10 @@ from second_brain.telegram.bot_models import (
 def sweep_operational_records(db: Session, workspace_id: UUID, snapshot: JournalSnapshot, now: datetime) -> None:
     if not snapshot.retention:
         return
+    # The schedule's last_run_day remains after old diagnostics are removed.
+    db.execute(delete(BriefRun).where(
+        BriefRun.workspace_id == workspace_id, ~operational_visible(snapshot, BriefRun.recorded_at, now=now),
+    )).close()
     # mark_update locks replay guards before receipt rows. This transaction
     # does not take a bot-link lock.
     db.execute(delete(PersonalBotUpdateFence).where(

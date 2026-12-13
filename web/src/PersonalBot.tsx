@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import type { TelegramCard } from "./api";
-import { Link, locationFor } from "./navigation";
+import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
 
 const path = "/owner/telegram/connection";
@@ -137,11 +137,18 @@ function Pairing({ initial, refresh, changed }: { initial: Connection; refresh: 
   </section>;
 }
 
-export function PersonalBot() {
+export function PersonalBot({ query }: { query: URLSearchParams }) {
   const read = useLoad<Connection>(path);
+  const { back } = useNavigation();
+  const schedule = locationFor("schedule", { day: query.get("day"), project: query.get("project") });
   const [deliveryRevision, setDeliveryRevision] = useState(0);
   return <>
-    <Page title="Telegram" />
+    <Page title="Telegram" action={query.get("from") === "schedule" && <Link className="source-link" href={schedule}
+      onClick={(event) => {
+        if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        back(schedule, "schedule");
+      }}>К расписанию</Link>} />
     {read.state === "loading" && <Notice>Проверяем состояние привязки…</Notice>}
     {read.state === "error" && <RequestFailure subject="Состояние привязки недоступно" error={read.error} retry={read.retry} />}
     {read.state === "ready" && <div className="telegram-panels">

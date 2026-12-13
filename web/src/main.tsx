@@ -10,6 +10,7 @@ import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
 import { AddSource, Sources } from "./Sources";
 import { Today } from "./Today";
+import { BriefSchedule } from "./BriefSchedule";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
 import type { Draft } from "./state";
@@ -60,6 +61,7 @@ function App() {
   const query = new URLSearchParams(location);
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
+    : view === "schedule" ? "telegram"
     : ["sources", "source", "source-add"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
@@ -129,9 +131,10 @@ function App() {
         {view === "journal" && <DecisionJournal key={location} query={query} />}
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {view === "today" && <Today key={location} query={query} />}
+        {view === "schedule" && <BriefSchedule key={location} query={query} />}
         {(view === "sources" || view === "source") && <Sources key={location} id={view === "source" ? id : ""} />}
         {view === "source-add" && <AddSource key={location} />}
-        {view === "telegram" && <PersonalBot key={location} />}
+        {view === "telegram" && <PersonalBot key={location} query={query} />}
       </ClientProvider>}
     </main>
   </>;

@@ -206,3 +206,15 @@ h3 { font-size: 1rem; }
   .tabs { gap: 0 14px; }
   .source-facts > div { grid-template-columns: 1fr; gap: 4px; }
 }
+.schedule-screen { overflow-wrap: anywhere; }
+.schedule-screen h1 { font-size: clamp(2rem, 3.8vw, 2.7rem); }
+.schedule-return { margin-bottom: .75rem; min-height: 44px; }
+.schedule-facts { display: grid; grid-template-columns: minmax(0, .65fr) minmax(0, 1fr); margin: .85rem 0; border-top: 1px solid var(--rule); }
+.schedule-facts dt, .schedule-facts dd { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--rule); }
+.schedule-facts dt { font-weight: 650; padding-right: .55rem; }
+.schedule-panel input[type="time"] { width: auto; max-width: 100%; }
+@media (max-width: 540px) {
+  .schedule-facts { grid-template-columns: minmax(0, 1fr); }
+  .schedule-facts dt { padding-bottom: 0; border: 0; }
+  .schedule-panel .actions { display: grid; justify-items: start; }
+}

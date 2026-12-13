@@ -143,7 +143,8 @@ export function Today({ query }: { query: URLSearchParams }) {
   }
 
   return <section aria-labelledby="page-title">
-    <Page title="Сегодня" />
+    <Page title="Сегодня" action={<Link className="source-link" id="brief-schedule-link"
+      href={locationFor("schedule", filters)}>Расписание обзора</Link>} />
     <div className="form brief-filters">
       <div className="field"><label htmlFor="brief-day">День обзора</label>
       <input id="brief-day" type="date" value={day} max={today}

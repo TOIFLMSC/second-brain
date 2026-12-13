@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from test_access import PASSPHRASE
+from test_inbox import fixture_admin
 from test_revocation import journal_for
 
 from second_brain import auth
@@ -186,8 +187,12 @@ def test_restore_disables_link_even_if_snapshot_had_active_recipient(personal, c
     assert receive(engine, workspace_id, received(token)) == CHAT
     assert client.post(CONNECTION + "/confirm", json=link, headers=headers).status_code == 200
     journal = journal_for(capture_context, workspace_id)
-    with Session(engine) as db, db.begin():
-        assert replay(db, journal, minimum_epoch=0) == 0
+    admin = fixture_admin(capture_context)
+    try:
+        with Session(admin) as db, db.begin():
+            assert replay(db, journal, minimum_epoch=0) == 0
+    finally:
+        admin.dispose()
     assert client.get(CONNECTION).status_code == 401
     assert client.post("/session", json={"passphrase": PASSPHRASE}).status_code == 201
     assert client.get(CONNECTION).json()["state"] == "unlinked"

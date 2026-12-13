@@ -1,9 +1,19 @@
 """Durable metadata for verified coverage and explicit evidence relationships."""
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKeyConstraint, Index, String
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -57,3 +67,69 @@ class EventLink(Base):
     anchor_revision_id: Mapped[UUID]
     relation: Mapped[str] = mapped_column(String(12))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BriefSchedule(Base):
+    __tablename__ = "brief_schedules"
+    __table_args__ = (
+        CheckConstraint("version > 0 AND bot_id > 0", name="brief_schedule_ids"),
+        CheckConstraint(
+            "(state = 'active' AND next_due_at IS NOT NULL) OR (state = 'paused' AND next_due_at IS NULL)",
+            name="brief_schedule_state",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger)
+    local_time: Mapped[str] = mapped_column(String(5))
+    timezone: Mapped[str] = mapped_column(String(100))
+    state: Mapped[str] = mapped_column(String(8))
+    bot_id: Mapped[int] = mapped_column(BigInteger)
+    link_id: Mapped[UUID]
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_day: Mapped[date | None] = mapped_column(Date)
+
+
+class BriefScheduleAction(Base):
+    __tablename__ = "brief_schedule_actions"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="brief_schedule_action_version"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("brief_schedules.workspace_id"), primary_key=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    change_digest: Mapped[str] = mapped_column(String(64))
+    version: Mapped[int] = mapped_column(BigInteger)
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BriefRun(Base):
+    __tablename__ = "brief_runs"
+    __table_args__ = (
+        CheckConstraint("schedule_version > 0", name="brief_run_schedule_version"),
+        CheckConstraint(
+            "state IN ('missed', 'quiet', 'gap', 'unavailable', 'unknown', 'sent')",
+            name="brief_run_state",
+        ),
+        CheckConstraint(
+            "(state = 'sent' AND message_id IS NOT NULL AND message_id > 0 AND coverage_complete IS NOT NULL) "
+            "OR (state <> 'sent' AND message_id IS NULL)", name="brief_run_acknowledgement",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("brief_schedules.workspace_id"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    schedule_version: Mapped[int] = mapped_column(BigInteger)
+    link_id: Mapped[UUID]
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(12))
+    coverage_complete: Mapped[bool | None] = mapped_column(Boolean)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class BriefRestoreFence(Base):
+    __tablename__ = "brief_restore_fences"
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    blocked_through: Mapped[date] = mapped_column(Date)
