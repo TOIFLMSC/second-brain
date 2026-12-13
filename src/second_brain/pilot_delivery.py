@@ -96,7 +96,7 @@ def load_card(db: Session, local: LocalPilot, message_id: int, proposal_id: UUID
             selection.source_id, target.revision.document_id, approval.project_id, approval.project_revision,
         )
         or (content.source_id, content.policy_ref, content.revision_id, content.analysis_provider) != (
-            selection.source_id, selection.policy_ref, target.revision.id, approval.budget.provider,
+            selection.source_id, selection.policy_ref, target.revision.id, approval.hosted_budget.provider,
         )
         or proposal.source_order != target.revision.source_order
         or content.media_input is not False

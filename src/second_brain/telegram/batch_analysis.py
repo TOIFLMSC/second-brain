@@ -49,6 +49,7 @@ class Outcome:
 
 def load_target(db: Session, local: LocalPilot, batch_id: UUID, version: int) -> Target:
     approval, config = local.approval, local.settings.revocations
+    budget = approval.hosted_budget
     selection, source_scope = approval.selection, approval.source_scope
     workspace, source_id = selection.workspace_id, selection.source_id
     if config is None or not isinstance(source_scope, PrivatePilotSourceScope):
@@ -67,7 +68,7 @@ def load_target(db: Session, local: LocalPilot, batch_id: UUID, version: int) ->
         or isinstance(selection, PilotSelection) and not recipient_ready(db, selection, local.bot)
         or policy is None or (policy.version, policy.rules.digest) != (approval.retention_version, approval.retention_digest)
         or (local.provider.name, local.provider.model, local.runtime.daily_token_limit, local.runtime.hosted_sources)
-        != (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit, {source_id})
+        != (budget.provider, budget.model, budget.daily_token_limit, {source_id})
     ):
         raise ProbeUnavailable("Private batch analysis authority changed")
     grant = scope.grant
@@ -117,7 +118,7 @@ def analyze_approved_batch(
         request = target.evidence.request
         reservation = reserve(
             db, target.key[0], datetime.now(UTC).date(), tokens=local.provider.estimate(request),
-            limit=approval.budget.daily_token_limit, background=True,
+            limit=approval.hosted_budget.daily_token_limit, background=True,
         )
         if reservation is None:
             raise ProbeUnavailable("The pilot has insufficient token budget")

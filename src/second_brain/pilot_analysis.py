@@ -154,7 +154,7 @@ def analyze_approved_post(
         request, key, revision_id = target.request, target.key, target.revision.id
         reservation = reserve(
             db, approval.selection.workspace_id, datetime.now(UTC).date(), tokens=local.provider.estimate(request),
-            limit=approval.budget.daily_token_limit, background=True,
+            limit=approval.hosted_budget.daily_token_limit, background=True,
         )
         if reservation is None:
             raise ProbeUnavailable("The pilot has insufficient token budget")

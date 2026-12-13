@@ -92,6 +92,13 @@ class RecoveryEvidence:
 
 
 @dataclass(frozen=True)
+class LocalGrouping:
+    approval: PilotApproval
+    identity: DatabaseIdentity
+    settings: Settings = field(repr=False)
+
+
+@dataclass(frozen=True)
 class LocalPilot:
     approval: PilotApproval
     identity: DatabaseIdentity
@@ -219,12 +226,17 @@ def provider_ready(runtime: AnalysisRuntime | None, source_id: UUID) -> bool:
     return runtime.provider.estimate(smallest_request) <= runtime.daily_token_limit * 4 // 5
 
 
-def text_only_runtime(settings: Settings | None, runtime: AnalysisRuntime | None) -> bool:
+def text_only_intake(settings: Settings | None) -> bool:
     return (
         settings is not None and not (settings.telegram_photo_sources or settings.telegram_pdf_sources)
-        and runtime is not None and runtime.fetcher is None
-        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
         and os.environ.get("SECOND_BRAIN_TELEGRAM_PASSIVE") != "1"
+    )
+
+
+def text_only_runtime(settings: Settings | None, runtime: AnalysisRuntime | None) -> bool:
+    return (
+        text_only_intake(settings) and runtime is not None and runtime.fetcher is None
+        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
     )
 
 
@@ -414,13 +426,11 @@ def approval_checks(
     return validate_approval(approval, selection, identity, runtime, now=now, storage_checked=storage_checked, text_only=text_only)
 
 
-def validate_approval(
+def approved_scope_checks(
     approval: PilotApproval, selection: PilotTarget, identity: DatabaseIdentity | None,
-    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+    *, now: datetime, text_only: bool,
 ) -> list[Check]:
-    gates = APPROVAL_GATES if approval.local_storage_reference is None else (
-        *APPROVAL_GATES[:2], "local_storage_and_budget_approval",
-    )
+    gates = APPROVAL_GATES[:2]
     if identity is None or not approval.current(selection, identity.journal_id, now):
         return [check(name, False) for name in gates]
     retention_ok = False
@@ -448,13 +458,38 @@ def validate_approval(
         and identity.deleted_message_ids.isdisjoint(approval.message_ids)
         and identity.hosted_projects == ((approval.project_id, approval.project_revision, approval.project_digest),)
     )
+    return [check(name, ok) for name, ok in zip(gates, (retention_ok, source_ok), strict=True)]
+
+
+def validate_approval(
+    approval: PilotApproval, selection: PilotTarget, identity: DatabaseIdentity | None,
+    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+) -> list[Check]:
+    budget = approval.budget
     budget_ok = (
-        storage_checked and runtime is not None and isinstance(runtime.provider, OpenAIProvider)
+        identity is not None and approval.current(selection, identity.journal_id, now)
+        and storage_checked and not approval.grouping_only and budget is not None
+        and runtime is not None and isinstance(runtime.provider, OpenAIProvider)
         and provider_ready(runtime, selection.source_id)
         and (runtime.provider.name, runtime.provider.model, runtime.daily_token_limit)
-        == (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit)
+        == (budget.provider, budget.model, budget.daily_token_limit)
     )
-    return [check(name, ok) for name, ok in zip(gates, (retention_ok, source_ok, budget_ok), strict=True)]
+    gate = APPROVAL_GATES[2] if approval.local_storage_reference is None else "local_storage_and_budget_approval"
+    return [*approved_scope_checks(approval, selection, identity, now=now, text_only=text_only), check(gate, budget_ok)]
+
+
+def inspect_local_grouping(selection_file: Path, approval_file: Path) -> LocalGrouping:
+    selection, approval = read_selection(selection_file), read_approval(approval_file)
+    if not approval.grouping_only or approval.selection != selection:
+        raise ValueError("A matching grouping-only approval is required")
+    settings = Settings.from_env()
+    checks, identity = inspect_database(settings, selection, None, datetime.now(UTC))
+    checks.extend(approved_scope_checks(
+        approval, selection, identity, now=datetime.now(UTC), text_only=text_only_intake(settings),
+    ))
+    if identity is None or any(row.state != "pass" for row in checks):
+        raise ValueError("The exact local grouping scope is unavailable")
+    return LocalGrouping(approval, identity, settings)
 
 
 def inspect_local_pilot(

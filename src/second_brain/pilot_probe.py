@@ -42,6 +42,7 @@ from second_brain.pilot_endpoint_proof import (
 )
 from second_brain.preflight import (
     DatabaseIdentity,
+    LocalGrouping,
     LocalPilot,
     inspect_database,
     inspect_local_pilot,
@@ -162,7 +163,7 @@ def check_current(local: LocalPilot, credentials: EndpointCredentials, inputs: P
 
 @asynccontextmanager
 async def open_reader(
-    local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None],
+    local: LocalPilot | LocalGrouping, credentials: EndpointCredentials, require: Callable[[], None],
     *, permit_reads: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> AsyncIterator[MtprotoDirectory]:
     async def before_rpc() -> None:
@@ -221,7 +222,7 @@ def verify_model(
     with factory.begin() as db:
         reservation = reserve(
             db, local.identity.workspace_id, datetime.now(UTC).date(), tokens=provider.estimate(request),
-            limit=local.approval.budget.daily_token_limit, background=True,
+            limit=local.approval.hosted_budget.daily_token_limit, background=True,
         )
     if reservation is None:
         raise ProbeUnavailable("Pilot token budget unavailable")
@@ -262,7 +263,7 @@ async def probe_endpoints(
     with factory() as db:
         available = remaining(
             db, local.identity.workspace_id, datetime.now(UTC).date(),
-            limit=local.approval.budget.daily_token_limit, background=True,
+            limit=local.approval.hosted_budget.daily_token_limit, background=True,
         )
     if available < local.provider.estimate(request):
         raise ProbeUnavailable("Pilot token budget unavailable")

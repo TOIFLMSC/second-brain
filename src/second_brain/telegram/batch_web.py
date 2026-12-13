@@ -16,7 +16,7 @@ from sqlalchemy.pool import NullPool
 from second_brain.analysis.extract import AnalysisInvalid
 from second_brain.analysis.provider import ProviderUnavailable, SubmissionDenied
 from second_brain.auth import Identity, active_owner_session, lock_owner_session
-from second_brain.pilot_approval import PrivatePilotSourceScope, read_selection
+from second_brain.pilot_approval import PrivatePilotSourceScope, read_approval, read_selection
 from second_brain.pilot_endpoint_proof import EndpointCredentials
 from second_brain.pilot_import import require_endpoint
 from second_brain.pilot_probe import (
@@ -118,7 +118,11 @@ class WebBatchRunner:
             try:
                 inputs, _ = protected_inputs()
                 selection = read_selection(inputs.selection)
-                return (selection.workspace_id, selection.source_id) == (workspace, source)
+                approval = read_approval(inputs.approval)
+                return (
+                    not approval.grouping_only and approval.selection == selection
+                    and (selection.workspace_id, selection.source_id) == (workspace, source)
+                )
             except PILOT_ERRORS:
                 return False
 

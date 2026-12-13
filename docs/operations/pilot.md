@@ -153,6 +153,7 @@ Save the owner's explicit approval as `.local/pilot-approval.json` in owner-cont
 | `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
 | `encrypted_storage_reference` or `local_storage_reference` | For an encrypted data directory, record the operator's verification. Use `local_storage_reference` for a one-source `web` pilot in an owner-restricted local directory without backup. Use one field |
 | `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
+| `grouping_only` | Set to `true` for the local grouping check below and omit `budget`. Leave this field out of approvals for model analysis |
 | `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time. Include enough time for the seven-day revisit |
 
 Use the same source UUID to read the binding fields for `source_scope`.
@@ -214,6 +215,16 @@ uv run --frozen python -m second_brain.pilot_import --confirm-network-read --sel
 ```
 
 The import rechecks the receipt before opening Telegram and again before committing the local captures. For the public pilot, Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.
+
+### Check a real grouped forward locally
+
+Use the `web` selection, an exact private topic, and a fresh denied binding in a local pilot workspace. Set `grouping_only` to `true`, include `local_storage_reference` and omit `budget`. List the owner-approved message IDs from a single forwarding action and any replies selected for the check. Apply the grant and run the local retention sweep. Keep any existing approval for model analysis in its original workspace.
+
+```shell
+uv run --frozen python -m second_brain.pilot_import --confirm-network-read --grouping-only --selection .local/pilot.json --approval .local/pilot-approval.json
+```
+
+In Inbox, check the batch membership, order and reply links before making any manual changes. This command uses Telegram alone. It leaves hosted analysis unavailable for the grouping approval and needs no OpenAI credential or endpoint receipt. If extending a grouping-only approval through `--extend-from`, obtain authorization for all listed IDs because the import reads the complete approved list again.
 
 ## Analyze one approved edition
 

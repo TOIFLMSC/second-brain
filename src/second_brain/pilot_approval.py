@@ -127,9 +127,10 @@ class PilotApproval(BaseModel):
     sweep_interval_seconds: int = Field(strict=True, gt=0, le=86400)
     encrypted_storage_reference: LocalReference | None = Field(default=None, exclude_if=lambda value: value is None)
     local_storage_reference: LocalReference | None = Field(default=None, exclude_if=lambda value: value is None)
-    budget: PilotBudget
+    budget: PilotBudget | None = Field(default=None, exclude_if=lambda value: value is None)
     approved_at: PilotTimestamp
     expires_at: PilotTimestamp
+    grouping_only: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
     @field_validator("message_ids")
     @classmethod
@@ -149,7 +150,18 @@ class PilotApproval(BaseModel):
                 raise ValueError("Use one documented storage location for the Web-only pilot")
         elif self.encrypted_storage_reference is None:
             raise ValueError("Record the approved pilot storage location")
+        if self.grouping_only:
+            if self.local_storage_reference is None or self.budget is not None:
+                raise ValueError("Grouping-only approval requires local Web storage and no hosted budget")
+        elif self.budget is None:
+            raise ValueError("Record the approved hosted budget")
         return self
+
+    @property
+    def hosted_budget(self) -> PilotBudget:
+        if self.grouping_only or self.budget is None:
+            raise ValueError("This approval does not authorize hosted analysis")
+        return self.budget
 
     def current(self, selection: PilotTarget, journal_id: UUID, now: datetime) -> bool:
         return (

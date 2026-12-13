@@ -47,12 +47,14 @@ def private_batch(capture_context, pilot_setup, request):
         at = binding.since.replace(microsecond=0) - timedelta(days=1)
     default_ids = (101, 102, 103, 104, 105, 106, 108)
     variant = getattr(request, "param", default_ids)
-    message_ids = default_ids if variant in ("paired", "web") else variant
-    if variant == "web":
+    message_ids = default_ids if variant in ("paired", "web", "grouping") else variant
+    if variant in ("web", "grouping"):
         selection = WebPilotSelection(**selection.model_dump(exclude={"bot_id", "owner_user_id", "chat_id", "link_id"}), mode="web")
     updates = {"selection": selection, "message_ids": message_ids}
-    if variant == "web":
+    if variant in ("web", "grouping"):
         updates.update({"encrypted_storage_reference": None, "local_storage_reference": "synthetic private runtime directory"})
+    if variant == "grouping":
+        updates.update({"grouping_only": True, "budget": None})
     approval = private_approval(template).model_copy(update=updates)
     approval = type(approval).model_validate_json(approval.model_dump_json())
     assert activate(capture_context, (selection, approval, config))
