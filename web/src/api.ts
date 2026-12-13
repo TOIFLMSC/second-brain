@@ -29,6 +29,8 @@ export interface InboxPage {
 
 export interface CaptureDetail extends InboxItem {
   note: string | null;
+  photo_ocr?: { text: string; needs_review: boolean }[] | null;
+  photo_project_name?: string | null;
 }
 
 export interface Idea {
@@ -74,6 +76,13 @@ export interface Decision {
   title: string | null;
   reason: string | null;
   return_condition: string | null;
+}
+
+export interface TelegramCard {
+  idea_id: string;
+  version: number;
+  title: string;
+  decision_id: string | null;
 }
 
 export interface Session {

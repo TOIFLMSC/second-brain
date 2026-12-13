@@ -1,24 +1,55 @@
+import { useLayoutEffect, useRef } from "react";
 import type { FormEvent } from "react";
-import { dateLabel, withQuery } from "./api";
-import type { Decision, Idea } from "./api";
+import { ApiError, dateLabel, withQuery } from "./api";
+import type { Decision, Idea, TelegramCard } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad } from "./state";
+
+const cardCode = /^(?:SB|RD)-[0-9A-F]{12}$/i;
 
 export function DecisionJournal({ query }: { query: URLSearchParams }) {
   const { go } = useNavigation();
   const filters = { q: query.get("q"), date: query.get("date") };
-  const result = useLoad<Decision[]>(withQuery("/decisions", filters));
   const search = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const input = new FormData(event.currentTarget);
-    go(locationFor("journal", { q: String(input.get("q")).trim(), date: String(input.get("date")) }));
+    const q = String(input.get("q")).trim();
+    go(locationFor("journal", { q, date: cardCode.test(q) ? null : String(input.get("date")) }));
   };
   return <><Page title="Решения" /><section className="stack journal">
     <form className="form inline-form" onSubmit={search}>
-      <label>Причина решения<input name="q" type="search" defaultValue={filters.q ?? ""} maxLength={200} /></label>
+      <label>Причина решения или код<input name="q" type="search" defaultValue={filters.q ?? ""} maxLength={200} /></label>
       <label>Дата решения<input name="date" type="date" defaultValue={filters.date ?? ""} /></label>
       <button className="button secondary">Найти</button>
     </form>
+    {filters.q && cardCode.test(filters.q) ? <CardResult code={filters.q} /> : <JournalResults filters={filters} />}
+  </section></>;
+}
+
+function CardResult({ code }: { code: string }) {
+  const result = useLoad<TelegramCard>(withQuery("/owner/telegram/card-code", { code }));
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => { if (result.state !== "loading") heading.current?.focus(); }, [result.state]);
+  if (result.state === "loading") return <Notice>Ищем карточку…</Notice>;
+  if (result.state === "error" && !(result.error instanceof ApiError && result.error.status === 404)) {
+    return <RequestFailure subject="Поиск по коду недоступен" error={result.error} retry={result.retry} />;
+  }
+  if (result.state === "error") return <section className="state-box" data-page-ready>
+    <h2 ref={heading} tabIndex={-1}>Карточка по этому коду недоступна</h2><p>Проверьте код или измените запрос.</p>
+  </section>;
+  const card = result.data;
+  const href = card.decision_id ? locationFor("entry", { id: card.decision_id, q: code })
+    : locationFor("idea", { id: card.idea_id, version: card.version, from: "journal", q: code });
+  return <section className="state-box" data-page-ready>
+    <h2 ref={heading} tabIndex={-1}>Найдена 1 запись</h2>
+    <p><Link className="record-link" id="journal-code-result" href={href}>{card.title}</Link></p>
+    <p className="meta">Редакция {card.version}</p>
+  </section>;
+}
+
+function JournalResults({ filters }: { filters: { q: string | null; date: string | null } }) {
+  const result = useLoad<Decision[]>(withQuery("/decisions", filters));
+  return <>
     {result.state === "loading" && <Notice>Загружаем решения…</Notice>}
     {result.state === "error" && <RequestFailure subject="Решения не загрузились"
       error={result.error} retry={result.retry} />}
@@ -38,7 +69,7 @@ export function DecisionJournal({ query }: { query: URLSearchParams }) {
         </> : <p>Здесь появятся принятые решения.</p>}
       </section>}
     </div>}
-  </section></>;
+  </>;
 }
 
 export function DecisionEntry({ id, query }: { id: string; query: URLSearchParams }) {

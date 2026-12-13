@@ -11,6 +11,7 @@ from second_brain.revocation_journal import Journal, JournalUnavailable
 from second_brain.revocation_models import PublicationDeletionReceipt, RevocationReceipt
 from second_brain.revoke import apply_publication_deletion, apply_tombstone, trusted_snapshot
 from second_brain.settings import configured_journal
+from second_brain.telegram.bot_models import PersonalBotDraft, PersonalBotLink
 
 
 def replay(
@@ -39,6 +40,8 @@ def replay(
         if entry.source_id not in applied:
             apply_tombstone(db, journal, entry)
     if reset_sessions:
+        db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.workspace_id == workspace_id))
+        db.execute(delete(PersonalBotLink).where(PersonalBotLink.workspace_id == workspace_id))
         db.execute(delete(OwnerSession).where(OwnerSession.workspace_id == workspace_id))
     if trusted_snapshot(db, journal, minimum_epoch=snapshot.epoch).epoch != snapshot.epoch:
         raise JournalUnavailable("Revocation journal advanced during restore")

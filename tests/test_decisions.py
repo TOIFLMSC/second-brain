@@ -2,9 +2,10 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
@@ -15,6 +16,7 @@ from test_revocation import journal_for, revoke, stored_reference
 
 from second_brain import decisions, ideas
 from second_brain.capture_models import Grant
+from second_brain.db import Project
 from second_brain.restore import replay
 from second_brain.source_access import lock_source
 
@@ -125,6 +127,50 @@ def test_concurrent_retries_return_one_receipt(decision_context):
     assert sorted(result.status_code for result in results) == [200, 201]
     assert results[0].json() == results[1].json()
     assert client.get("/decisions").json() == [results[0].json()]
+
+
+def test_decision_service_uses_callers_transaction(decision_context):
+    client, headers, engine, _ = decision_context
+    proposal = publish(decision_context, new_project(decision_context))
+    payload = refusal(proposal)
+    body = decisions.DeclineRequest.model_validate(payload)
+    workspace_id = stored_reference(decision_context).scope.workspace_id
+    config = client.app.state.settings.revocations
+
+    with Session(engine) as db:
+        discarded, created = decisions.record_decline(db, config, workspace_id, body)
+        assert created
+        db.rollback()
+
+    assert client.get("/decisions").json() == []
+    with Session(engine) as db, db.begin():
+        saved, created = decisions.record_decline(db, config, workspace_id, body)
+        assert created and saved.id != discarded.id
+
+    retry = client.post("/decisions", json=payload, headers=headers)
+    assert retry.status_code == 200 and retry.headers["cache-control"] == "no-store"
+    assert retry.json() == saved.model_dump(mode="json")
+    assert client.get("/decisions").json() == [retry.json()]
+
+
+def test_decision_service_rechecks_a_preloaded_project_under_lock(decision_context):
+    client, headers, engine, _ = decision_context
+    project_id = new_project(decision_context)
+    proposal = publish(decision_context, project_id)
+    workspace_id = stored_reference(decision_context).scope.workspace_id
+    body = decisions.DeclineRequest.model_validate(refusal(proposal))
+    config = client.app.state.settings.revocations
+
+    with Session(engine) as db:
+        project = db.get(Project, (workspace_id, UUID(project_id)))
+        assert project is not None and project.archived_at is None
+        archived = client.post(f"/projects/{project_id}/archive", headers=headers)
+        assert archived.status_code == 200 and archived.json()["archived_at"]
+        with pytest.raises(HTTPException) as error:
+            decisions.record_decline(db, config, workspace_id, body)
+        assert error.value.status_code == 409 and error.value.detail == {"code": "project_archived"}
+
+    assert client.get("/decisions").json() == []
 
 
 def test_revocation_hides_and_purges_dependent_data(decision_context):

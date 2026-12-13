@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -57,6 +58,13 @@ def active_owner_session(db: Session, token_digest: str) -> OwnerSession:
     if owner_session is None or owner_session.expires_at <= datetime.now(UTC):
         raise HTTPException(401, "Owner session required")
     return owner_session
+
+
+def lock_owner_session(db: Session, token_digest: str) -> None:
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"second-brain:owner-session:{token_digest}"},
+    ).close()
 
 
 def session_identity(
@@ -139,7 +147,8 @@ def read_session(identity: OwnerIdentity, response: Response) -> dict[str, str]:
 
 @router.delete("/session", status_code=204)
 def logout(db: Db, identity: MutationIdentity) -> Response:
-    current = db.get(OwnerSession, identity.token_digest)
+    lock_owner_session(db, identity.token_digest)
+    current = db.get(OwnerSession, identity.token_digest, populate_existing=True)
     if current is not None:
         db.delete(current)
         db.commit()

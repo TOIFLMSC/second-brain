@@ -16,13 +16,17 @@ from pydantic import (
 from sqlalchemy import and_, func, literal, or_, select, text, tuple_, union_all, update
 from sqlalchemy.orm import Session, aliased
 
+from second_brain.analysis.ocr import OCRLine
+from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.ocr_store import snapshots
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Grant, Job, ManualCaptureBinding, Revision, Source
 from second_brain.captures import Envelope, Receipt, capture
 from second_brain.db import Db, Project
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.ideas import readable_content, settings_for
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.jobs import PREPARATION_STAGES
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name
 from second_brain.proposal_store import (
     current_grounded_proposal,
@@ -66,8 +70,15 @@ class InboxItem(BaseModel):
     observed_at: datetime
 
 
+class PhotoOCRLine(BaseModel):
+    text: str
+    needs_review: bool
+
+
 class CaptureDetail(InboxItem):
     note: str | None
+    photo_ocr: list[PhotoOCRLine] | None = None
+    photo_project_name: str | None = None
 
 
 class Cursor(BaseModel):
@@ -131,23 +142,26 @@ def manual_scope(
     return CaptureScope(workspace_id, options[0].source_id, options[0].id)
 
 
-@router.post("/captures", status_code=201)
-def post_manual_capture(
-    body: ManualCapture, db: Db, identity: MutationIdentity, request: Request, response: Response
-) -> Receipt:
-    workspace_id = identity.workspace_id
+def lock_manual_request(db: Session, workspace_id: UUID, request_id: UUID) -> None:
     db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"second-brain:manual-capture:{workspace_id}:{body.request_id}"},
+        {"key": f"second-brain:manual-capture:{workspace_id}:{request_id}"},
     ).close()
+
+
+def save_manual_capture(
+    db: Session, config: JournalConfig | None, workspace_id: UUID, body: ManualCapture, scope: CaptureScope,
+    *, local_only: bool = False,
+) -> tuple[Receipt, bool]:
+    """Write under the caller's manual request lock and transaction."""
     previous = db.scalar(
         select(Capture).where(
             Capture.workspace_id == workspace_id, Capture.manual_request_id == body.request_id
         )
     )
-    config = settings_for(request).revocations
     binding = db.get(ManualCaptureBinding, (workspace_id, body.request_id))
-    scope = manual_scope(db, config, workspace_id, binding)
+    if binding is not None and (binding.source_id, binding.policy_ref) != (scope.source_id, scope.policy_ref):
+        raise HTTPException(409, "Manual capture binding changed")
     key = f"manual:{body.request_id}"
     envelope = Envelope(
         source_id=scope.source_id,
@@ -163,7 +177,9 @@ def post_manual_capture(
         note=body.note,
         project_id=body.project_id,
     )
-    receipt, duplicate = capture(db, workspace_id, envelope, config, manual_request_id=body.request_id)
+    receipt, duplicate = capture(
+        db, workspace_id, envelope, config, manual_request_id=body.request_id, local_only=local_only,
+    )
     if receipt.status == "denied":
         raise HTTPException(403, "Manual capture is unavailable")
     if binding is None:
@@ -171,6 +187,19 @@ def post_manual_capture(
             workspace_id=workspace_id, request_id=body.request_id,
             source_id=scope.source_id, policy_ref=scope.policy_ref,
         ))
+    return receipt, duplicate
+
+
+@router.post("/captures", status_code=201)
+def post_manual_capture(
+    body: ManualCapture, db: Db, identity: MutationIdentity, request: Request, response: Response
+) -> Receipt:
+    workspace_id = identity.workspace_id
+    config = settings_for(request).revocations
+    lock_manual_request(db, workspace_id, body.request_id)
+    binding = db.get(ManualCaptureBinding, (workspace_id, body.request_id))
+    scope = manual_scope(db, config, workspace_id, binding)
+    receipt, duplicate = save_manual_capture(db, config, workspace_id, body, scope)
     db.commit()
     if duplicate:
         response.status_code = 200
@@ -189,7 +218,7 @@ def capture_view(
     if admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
         return None
     evidence = db.execute(
-        select(Revision.mode, Revision.origin, Revision.digest).where(
+        select(Revision.mode, Revision.origin, Revision.digest, Revision.local_only).where(
             Revision.workspace_id == row.workspace_id,
             Revision.source_id == row.source_id,
             Revision.id == row.revision_id,
@@ -203,6 +232,8 @@ def capture_view(
     )
     status: Status = "reference_only"
     note = None
+    photo_ocr = None
+    photo_project_name = None
     job_id = None
     if analyze:
         newer = aliased(Revision)
@@ -223,7 +254,7 @@ def capture_view(
                 Job.workspace_id == row.workspace_id,
                 Job.source_id == row.source_id,
                 Job.policy_ref == row.policy_ref,
-                Job.stage == "prepare",
+                Job.stage.in_(PREPARATION_STAGES),
                 Revision.document_id == row.document_id,
                 Revision.source_order <= row.source_order,
                 Revision.digest == evidence.digest,
@@ -243,6 +274,13 @@ def capture_view(
                     Revision.id == row.revision_id,
                 )
             )
+            if evidence.local_only:
+                original = db.scalar(snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1))
+                if original is not None:
+                    lines = [OCRLine.model_validate(line) for line in original.lines]
+                    photo_ocr = [PhotoOCRLine(text=line.text, needs_review=line.state == "needs_review") for line in lines]
+                    project = db.get(Project, (row.workspace_id, row.project_id)) if row.project_id is not None else None
+                    photo_project_name = project.name if project is not None else None
     return CaptureDetail(
         id=row.id,
         kind="capture",
@@ -250,8 +288,10 @@ def capture_view(
         revision_id=row.revision_id,
         status=status,
         title=row.title if analyze else None,
-        origin=evidence.origin,
+        origin=None if evidence.local_only else evidence.origin,
         note=note,
+        photo_ocr=photo_ocr,
+        photo_project_name=photo_project_name,
         occurred_at=row.occurred_at.astimezone(UTC),
         observed_at=row.observed_at.astimezone(UTC),
     ), job_id
@@ -304,7 +344,7 @@ def retry_capture(
                 Job.source_id == row.source_id,
                 Job.id == job_id,
                 Job.policy_ref == row.policy_ref,
-                Job.stage == "prepare",
+                Job.stage.in_(PREPARATION_STAGES),
                 Job.state == "failed",
             ).values(
                 state="ready", attempts=0, lease_until=None, lease_key=None, last_error=None,
@@ -429,7 +469,7 @@ def inbox_candidates(
     ).subquery()
     scheduled = select(Job.id).where(
         Job.workspace_id == workspace_id, Job.source_id == latest.c.source_id,
-        Job.revision_id == latest.c.revision_id, Job.stage == "prepare",
+        Job.revision_id == latest.c.revision_id, Job.stage.in_(PREPARATION_STAGES),
     ).correlate(latest).exists()
     changed_after_proposal = select(later_evidence.id).where(
         later_evidence.workspace_id == workspace_id,

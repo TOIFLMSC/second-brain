@@ -95,6 +95,8 @@ def allowed_capture(
         revision = db.get(Revision, (workspace_id, ref.scope.source_id, ref.revision_id))
         if revision is None or not eligible_revision(db, revision):
             raise HTTPException(409, "Capture has a newer edition")
+        if revision.local_only:
+            raise HTTPException(409, "This capture uses local preparation")
     return ref
 
 

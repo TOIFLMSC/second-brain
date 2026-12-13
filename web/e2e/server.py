@@ -1,36 +1,65 @@
 """Start the Web acceptance API against an isolated synthetic PostgreSQL schema."""
 
+import asyncio
+import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import ClassVar
 from uuid import UUID, uuid4
 
+import httpx
 import uvicorn
 from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
 from second_brain import captures, decisions, ideas, inbox, projects, revoke
+from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognition
 from second_brain.app import create_app
 from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
 from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.settings import Settings, local_database_url
+from second_brain.telegram.bot_config import BotConfig
+from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
 from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import ActorKind, MessageKey, Peer, PeerKind, Role, Update
+from second_brain.telegram.personal_photo_transport import PhotoSize, download_photo
 from second_brain.telegram.reader import ReadBatch
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
 GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
 PASSPHRASE = "synthetic browser fixture phrase"
+PERSONAL_BOT = BotConfig(3201, "fixture_personal_brain_bot", 3202)
+PERSONAL_MESSAGES = count(1000)
+
+
+def fixture_image() -> bytes:
+    with BytesIO() as data, Image.new("RGB", (240, 160), "white") as image:
+        image.save(data, format="PNG")
+        return data.getvalue()
+
+
+def fixture_recognition(image: PreparedImage) -> Recognition:
+    assert (image.width, image.height) == (240, 160)
+    box = ImageBox(left=10, top=20, width=200, height=28)
+    return Recognition("browser-ocr-fixture", (
+        OCRLine(text="Импорт календаря", state="recognized", confidence=95, box=box),
+        OCRLine(text="Расхождение на 1 час после переноса", state="needs_review", confidence=55, box=box),
+    ))
 
 
 class FixtureClock(datetime):
@@ -151,6 +180,7 @@ def main() -> None:
                 runtime.render_as_string(hide_password=False),
                 revocations=JournalConfig(journal.path, journal.journal_id),
                 synthetic_proposals=True,
+                personal_bot=PERSONAL_BOT,
             )
             for module in (captures, decisions, ideas, inbox, projects, revoke):
                 module.datetime = FixtureClock
@@ -164,6 +194,136 @@ def main() -> None:
                     raise HTTPException(409, "The fixture clock already advanced")
                 FixtureClock.offset = timedelta(days=7)
                 return {"now": FixtureClock.now(UTC).isoformat()}
+
+            @app.post("/testing/personal-bot-update", include_in_schema=False)
+            def personal_bot_update(body: dict, _: MutationIdentity) -> dict[str, list[int]]:
+                replies = []
+
+                def emulate(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/getUpdates"):
+                        return httpx.Response(200, json={"ok": True, "result": [body]})
+                    if request.url.path.endswith("/sendMessage"):
+                        replies.append(json.loads(request.content)["chat_id"])
+                        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+                    return httpx.Response(404)
+
+                with httpx.Client(
+                    base_url="https://api.telegram.org/synthetic/", transport=httpx.MockTransport(emulate),
+                ) as client:
+                    PersonalBotPoller(
+                        app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
+                    ).poll_once()
+                return {"replies": replies}
+
+            @app.post("/testing/personal-buttons", include_in_schema=False)
+            def personal_buttons(body: dict, _: MutationIdentity) -> dict[str, list]:
+                messages = []
+                callbacks = []
+                file_requests = []
+                image = fixture_image()
+
+                def poll(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/getUpdates"):
+                        return httpx.Response(200, json={"ok": True, "result": body.get("updates", [])})
+                    if request.url.path.endswith("/answerCallbackQuery"):
+                        callbacks.append(json.loads(request.content))
+                        return httpx.Response(200, json={"ok": True, "result": True})
+                    return httpx.Response(404)
+
+                async def send(request: httpx.Request) -> httpx.Response:
+                    payload = json.loads(request.content)
+                    sent = {
+                        "message_id": next(PERSONAL_MESSAGES), "text": payload["text"],
+                        "chat": {"id": payload["chat_id"], "type": "private"},
+                        "from": {"id": PERSONAL_BOT.bot_id, "is_bot": True},
+                        "reply_markup": payload.get("reply_markup"),
+                    }
+                    messages.append(sent)
+                    return httpx.Response(200, json={"ok": True, "result": sent})
+
+                async def media(request: httpx.Request) -> httpx.Response:
+                    file_requests.append(request.url.path)
+                    if request.url.path.endswith("/getFile"):
+                        payload = json.loads(request.content)
+                        if payload.get("file_id") != "synthetic-browser-image":
+                            return httpx.Response(404)
+                        result = {
+                            "file_unique_id": "synthetic-browser-image-id",
+                            "file_path": "photos/browser-fixture.png", "file_size": len(image),
+                        }
+                        return httpx.Response(200, stream=httpx.ByteStream(json.dumps({"ok": True, "result": result}).encode()))
+                    if request.url.path.endswith("/photos/browser-fixture.png"):
+                        return httpx.Response(200, stream=httpx.ByteStream(image))
+                    return httpx.Response(404)
+
+                origin = "https://api.telegram.org/synthetic/"
+                with httpx.Client(base_url=origin, transport=httpx.MockTransport(poll)) as client, asyncio.Runner() as runner:
+                    async_client = httpx.AsyncClient(base_url=origin, transport=httpx.MockTransport(send))
+                    files = httpx.AsyncClient(base_url=origin, transport=httpx.MockTransport(media))
+                    try:
+                        def outbound(chat_id: int, message: str, markup: dict | None) -> int:
+                            return runner.run(send_proposal_card(async_client, chat_id, message, markup))
+
+                        def retrieve(photo: PhotoSize, allowed: Callable[[], bool]) -> bytearray:
+                            return runner.run(download_photo(files, files, photo, allowed))
+
+                        PersonalBotPoller(
+                            app.state.session_factory, workspace_id, PERSONAL_BOT, TelegramBotAPI(client),
+                            journal=settings.revocations, send_card=outbound, download=retrieve, recognize=fixture_recognition,
+                        ).poll_once()
+                    finally:
+                        runner.run(async_client.aclose())
+                        runner.run(files.aclose())
+                return {"messages": messages, "callbacks": callbacks, "file_requests": file_requests}
+
+            @app.post("/testing/personal-card-lost-ack", include_in_schema=False)
+            def personal_card_lost_ack(_: MutationIdentity) -> dict[str, list[str]]:
+                messages = []
+
+                async def emulate(request: httpx.Request) -> httpx.Response:
+                    messages.append(json.loads(request.content)["text"])
+                    raise httpx.ReadTimeout("synthetic lost reply")
+
+                with asyncio.Runner() as runner:
+                    async_client = httpx.AsyncClient(
+                        base_url="https://api.telegram.org/synthetic/", transport=httpx.MockTransport(emulate),
+                    )
+                    try:
+                        def send(chat_id: int, message: str, markup: dict | None) -> int:
+                            return runner.run(send_proposal_card(async_client, chat_id, message, markup))
+
+                        dispatch_next(app.state.session_factory, settings.revocations, workspace_id, PERSONAL_BOT, send)
+                    finally:
+                        runner.run(async_client.aclose())
+                return {"messages": messages}
+
+            @app.post("/testing/personal-bot-gap", include_in_schema=False)
+            def personal_bot_gap(_: MutationIdentity) -> None:
+                with app.state.session_factory.begin() as db:
+                    record_poll_success(db, workspace_id, PERSONAL_BOT, datetime.now(UTC) + timedelta(hours=26))
+
+            @app.post("/testing/personal-delivery-source", include_in_schema=False)
+            def personal_delivery_source(identity: MutationIdentity, reuse: bool = False) -> dict[str, UUID | bool]:
+                # The decision scenario revokes its own fixture. This scenario uses a separate public source.
+                source_id, grant_id = uuid4(), uuid4()
+                with Session(engine) as db, db.begin():
+                    now = datetime.now(UTC)
+                    if reuse:
+                        existing = db.execute(select(Grant.source_id, Grant.id).join(
+                            Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id),
+                        ).where(
+                            Grant.workspace_id == identity.workspace_id, Source.kind == "manual", Source.enabled,
+                            Grant.mode == "analyze", Grant.revoked_at.is_(None), Grant.expires_at > now,
+                        )).one_or_none()
+                        if existing is not None:
+                            return {"source_id": existing[0], "policy_ref": existing[1], "reused": True}
+                    db.add(Source(workspace_id=identity.workspace_id, id=source_id, kind="manual", enabled=True, is_public=True))
+                    db.flush()
+                    db.add(Grant(
+                        workspace_id=identity.workspace_id, source_id=source_id, id=grant_id,
+                        mode="analyze", starts_at=now - timedelta(days=1), expires_at=now + timedelta(days=30),
+                    ))
+                return {"source_id": source_id, "policy_ref": grant_id}
 
             uvicorn.run(app, host="127.0.0.1", port=8737, access_log=False)
         finally:

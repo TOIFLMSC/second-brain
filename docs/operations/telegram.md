@@ -36,3 +36,65 @@ For hosted analysis, also approve the source in the separate [native PDF analysi
 For scanned pages, add the approved source IDs to `SECOND_BRAIN_TELEGRAM_PDF_OCR_SOURCES` and configure `SECOND_BRAIN_OCR_EXECUTABLE` in the reader. These source IDs must also be on the local PDF list. On opting in, the reader can retry text-only jobs that previously returned no usable text. Stored text editions remain intact. Sending OCR text to a model requires the [separate hosted OCR approval](analysis.md#scanned-pdf-pages).
 
 To turn off the pilot, stop the reader and restart the owner API without the two bridge settings. The Telegram account holder can terminate the dedicated session in Telegram's Devices settings.
+
+## Personal bot pairing
+
+Personal pairing, proposal delivery, decisions and capture use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic.
+
+1. Apply the latest migration and rerun `python tools/grant_db_runtime.py`.
+2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
+3. Keep `SECOND_BRAIN_PERSONAL_BOT_TOKEN` in the poller environment. The API requires only the three identity settings. Use a dedicated bot without a webhook or another consumer of its updates. When authorized to make a live connection, launch one `uv run --frozen python -m second_brain.telegram.bot_poll`. [Telegram getUpdates](https://core.telegram.org/bots/api#getupdates)
+4. Open **Telegram** in Web. Select **Открыть личного бота**, then **Запустить** in the private chat. Return to the same Web session, select **Проверить привязку**, then **Подтвердить привязку**. The link can be used once within ten minutes or until the issuing Web session ends. [Telegram deep links](https://core.telegram.org/bots/features#deep-linking)
+5. To stop pairing, cancel the pending request or use **Отвязать** for a confirmed connection. Recovered databases require a fresh Web sign-in and pairing.
+
+The poller acknowledges a batch up to the last committed update. It deduplicates recent update IDs after a restart. Receiving the start command consumes the URL token and records the update ID in the same transaction. The token is stored as a digest. The database retains the configured bot and owner IDs, the private chat ID once observed, and recent update IDs and receipt times. If the short acknowledgement in Telegram is uncertain, check the pairing state in Web. The poller does not resend that acknowledgement on redelivery.
+
+Run the local smoke test with `uv run --frozen pytest tests/test_personal_bot.py` and `pnpm --dir web exec playwright test personal-bot.spec.ts` after preparing the disposable PostgreSQL test database, installing Chromium for Playwright and building Web. The browser test uses a local Bot API emulator and intercepts the external Telegram URL.
+
+## Personal proposal delivery
+
+After the owner confirms the chat, explicitly enqueue an edition with `POST /owner/telegram/deliveries`. Use the owner cookie and CSRF header. The request names `recipient_id` (the configured numeric owner user ID), `proposal_id` (the exact proposal UUID from the idea view) and `version`. The poller resolves the destination from the confirmed pairing and verifies the current proposal, project and source grant again before sending. Telegram displays the proposal summary, project question, source and edition. The owner can enter the card code in **Решения** to open that edition or its saved decision.
+
+The system commits one attempt before calling `sendMessage`. A crash or uncertain reply leaves its status unknown. The worker does not resend that edition for the same pairing. A verified Bot API reply from the exact recipient turns the existing attempt into a confirmed delivery. The Web status panel gives unknown attempts priority and shows the latest delivery state when there are none. [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
+
+The same panel shows possible Bot API gaps longer than 24 hours independently of the registered sources' last verified reader check. The outage can remain visible after polling recovers. [Telegram update retention](https://core.telegram.org/bots/api#getting-updates)
+
+Exercise the lost acknowledgement and keyboard search locally with `uv run --frozen pytest tests/test_personal_delivery.py` and `pnpm --dir web exec playwright test personal-delivery.spec.ts` using the same disposable database and browser setup as pairing.
+
+## Review a card in Telegram
+
+Use **Посмотреть основание** for the exact edition and **Ещё** for its Web journal code. When the evidence supports a decision, **Отклонить** opens the reason prompt. Reply to that message or select a constraint from the confirmed project. Reply to the next prompt with the return condition. Review both values, then select **Сохранить отказ**. A new edition requires a comparison and a new confirmation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
+
+The bot and Web use one decision per edition. Concurrent confirmed actions return the receipt that was saved first. Replayed updates do not repeat the write. A new press of a confirmed button reads the same receipt while its evidence is available. The card code and the receipt code after a rebase resolve only through the issuing pairing and an active owner Web session.
+
+Card buttons have a seven-day lifetime. Draft steps use a 30-minute rolling lifetime and require a reply to the current bot message. If the bot cannot confirm delivery of a reply prompt, open **Отклонить** again to replace that prompt. Unlinking or restoring clears the draft. Revoked evidence blocks future reads and actions.
+
+Run `uv run --frozen pytest tests/test_personal_actions.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` for the synthetic Telegram and real Web acceptance path.
+
+## Capture a personal note or question
+
+For an existing installation, stop the API, bot and workers before applying migration `020_personal_input`. Resume these processes together on the updated version after refreshing the runtime grants. The migration preserves the local processing marker by blocking downgrades while local-only captures exist.
+
+Open **Ещё** on a delivered card and select **Ответить боту**. Reply with your own text to the invitation from the linked bot. The invitation expires after 30 minutes at most. A new confirmed invitation replaces the previous one for that card. If the prompt expires or its delivery could not be confirmed, open **Ещё** again and use a fresh invitation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
+
+The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis.
+
+Run `uv run --frozen pytest tests/test_personal_input.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify text capture, replay, and the matching entry in Web.
+
+## Capture a personal screenshot
+
+Set `SECOND_BRAIN_OCR_EXECUTABLE` for the bot worker to the absolute path of the local Tesseract executable with the English and Russian models installed. From **Ответить боту**, reply to the current invitation with one Telegram photo and an optional caption. The bot selects a rendition of at most 5 MiB. It posts the receipt after local recognition and the database commit. [Telegram getFile](https://core.telegram.org/bots/api#getfile)
+
+Open **Снимок из Telegram** under the same project in **Входящие**. Web shows the caption separately, marks lines that need review, and reports when the recognizer found no text. The database retains the image digest, dimensions and OCR result. The image bytes only pass through memory. The photo and its text use local preparation under the active manual grant. A replay within the update window can return the same capture without downloading it again.
+
+Run `uv run --frozen pytest tests/test_personal_photo.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` for the emulated transport and local OCR contract. These use a synthetic recognizer. Use the existing native OCR smoke tests with `SECOND_BRAIN_TEST_TESSERACT` set to the local executable to verify the installed engine.
+
+## Find an earlier decision in Telegram
+
+Open **Ещё**, then **Найти прошлую причину**. Select **Найти по этому проекту** for the project on the card. To look up another project, reply to the bot with its full confirmed name. The search ignores case and surrounding spaces. A name shared by multiple projects produces the empty state.
+
+The bot shows the latest decision in that project whose evidence is still available. It includes the saved edition, a short reason and return condition, and a code. Enter that code in the **Решения** search in Web to open the full receipt. Codes are scoped to the issuing pairing, even when the decision belongs to another idea.
+
+Stop the API and bot before applying `021_personal_history`. Resume them together on the updated version. The migration preserves previous receipt codes and blocks downgrade while codes for other ideas exist.
+
+Run `uv run --frozen pytest tests/test_personal_history.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify the lookup and open the exact edition in Web.

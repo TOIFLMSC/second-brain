@@ -13,6 +13,8 @@ from second_brain.telegram.models import TelegramBinding
 
 LEASE_TIME = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
+LOCAL_PREPARATION = "prepare_local"
+PREPARATION_STAGES = ("prepare", LOCAL_PREPARATION)
 OCR_ANALYSIS = "ocr_analysis"
 LINKED_ANALYSIS = "linked_analysis"
 TELEGRAM_PHOTO_PREFIX = "telegram_photo:"
@@ -116,7 +118,7 @@ def claim(
         TelegramBinding.blocked_reason.is_(None),
     ).correlate(Job).exists()
     stages = or_(
-        Job.stage == "prepare", and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)), linked_stage,
+        Job.stage.in_(PREPARATION_STAGES), and_(Job.stage == OCR_ANALYSIS, Job.source_id.in_(ocr_sources)), linked_stage,
         and_(Job.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX, autoescape=True),
              Job.source_id.in_(native_pdf_analysis_sources), active_binding),
     )

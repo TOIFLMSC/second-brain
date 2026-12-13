@@ -4,19 +4,25 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.auth import MutationIdentity, OwnerIdentity
+from second_brain.auth import (
+    MutationIdentity,
+    OwnerIdentity,
+    active_owner_session,
+    lock_owner_session,
+)
 from second_brain.db import Db, ProjectSnapshot
 from second_brain.decision_models import Decision, DecisionDetail, Idea, Proposal, ProposalContent
 from second_brain.ideas import Description, idea_proposals, readable_content, settings_for
+from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import lock_project, require_active_project
 from second_brain.proposal_store import current_grounded_proposal
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
-from second_brain.source_access import lock_source
+from second_brain.source_access import load_grant, lock_source
 
 router = APIRouter(prefix="/decisions")
 
@@ -110,6 +116,12 @@ def read_receipt(
     return view_decision(db, receipt, idea, readable_content(db, config, idea, receipt.version))
 
 
+def receipt_rows(workspace_id: UUID) -> Select[tuple[Decision, Idea]]:
+    return select(Decision, Idea).join(
+        Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id),
+    ).where(Decision.workspace_id == workspace_id)
+
+
 def verify_repeat(
     db: Session, receipt: Decision, idea: Idea, body: DeclineRequest, content: ProposalContent
 ) -> DecisionView:
@@ -130,8 +142,30 @@ def verify_repeat(
 def decline_proposal(
     body: DeclineRequest, db: Db, identity: MutationIdentity, request: Request, response: Response
 ) -> DecisionView:
-    workspace_id = identity.workspace_id
     config = settings_for(request).revocations
+    lock_owner_session(db, identity.token_digest)
+    journal, snapshot = checked_journal(db, config, identity.workspace_id)
+    result, created = record_decline(db, config, identity.workspace_id, body)
+    content = db.get(ProposalContent, (identity.workspace_id, result.idea_id, result.version))
+    if content is None:
+        raise HTTPException(404, "Proposal unavailable")
+    scope = CaptureScope(identity.workspace_id, content.source_id, content.policy_ref)
+    with journal.guard_epoch(snapshot.epoch):
+        active_owner_session(db, identity.token_digest)
+        if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
+            raise HTTPException(404, "Proposal unavailable")
+        if created:
+            db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    if not created:
+        response.status_code = 200
+    return result
+
+
+def record_decline(
+    db: Session, config: JournalConfig | None, workspace_id: UUID, body: DeclineRequest
+) -> tuple[DecisionView, bool]:
+    """Record an authorized decline inside the caller's transaction."""
     proposal = db.scalar(
         select(Proposal).where(Proposal.workspace_id == workspace_id, Proposal.id == body.proposal_id)
     )
@@ -151,10 +185,8 @@ def decline_proposal(
     if proposal.version != body.expected_version:
         raise HTTPException(409, {"code": "stale_proposal", "current_version": latest.version})
     existing = stored_decision(db, workspace_id, body.action_key)
-    response.headers["Cache-Control"] = "no-store"
     if existing is not None:
-        response.status_code = 200
-        return verify_repeat(db, existing, idea, body, content)
+        return verify_repeat(db, existing, idea, body, content), False
     if latest.version != proposal.version:
         raise HTTPException(409, {"code": "stale_proposal", "current_version": latest.version})
     if content.missing_evidence is not None:
@@ -167,6 +199,9 @@ def decline_proposal(
         raise HTTPException(409, {"code": "stale_evidence"})
     if body.project_constraint_index is not None:
         snapshot_constraint(db, idea, body.project_constraint_index)
+    previous = db.get(Decision, (workspace_id, idea.id, proposal.version))
+    if previous is not None:
+        return view_decision(db, previous, idea, content), False
 
     receipt = db.scalar(
         insert(Decision).values(
@@ -183,8 +218,7 @@ def decline_proposal(
         existing = stored_decision(db, workspace_id, body.action_key)
         if existing is None:
             raise HTTPException(409, "A decision already exists for this proposal")
-        response.status_code = 200
-        return verify_repeat(db, existing, idea, body, content)
+        return verify_repeat(db, existing, idea, body, content), False
     db.add(
         DecisionDetail(
             workspace_id=workspace_id,
@@ -195,9 +229,7 @@ def decline_proposal(
         )
     )
     db.flush()
-    view = view_decision(db, receipt, idea, content)
-    db.commit()
-    return view
+    return view_decision(db, receipt, idea, content), True
 
 
 @router.get("")
@@ -212,9 +244,7 @@ def list_decisions(
 ) -> list[DecisionView]:
     config = settings_for(request).revocations
     checked_journal(db, config, identity.workspace_id)
-    statement = select(Decision, Idea).join(
-        Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id)
-    ).where(Decision.workspace_id == identity.workspace_id)
+    statement = receipt_rows(identity.workspace_id)
     if day is not None:
         start = datetime.combine(day, time.min, tzinfo=UTC)
         statement = statement.where(Decision.decided_at >= start)
@@ -246,11 +276,7 @@ def get_decision(
     request: Request,
     response: Response,
 ) -> DecisionView:
-    row = db.execute(
-        select(Decision, Idea).join(
-            Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id)
-        ).where(Decision.workspace_id == identity.workspace_id, Decision.id == decision_id)
-    ).one_or_none()
+    row = db.execute(receipt_rows(identity.workspace_id).where(Decision.id == decision_id)).one_or_none()
     if row is None:
         raise HTTPException(404, "Decision unavailable")
     receipt, idea = row

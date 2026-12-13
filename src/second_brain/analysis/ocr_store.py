@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.analysis.ocr import OCRInputError, PreparedImage, Recognition, validate_lines
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.capture_models import Revision
 from second_brain.jobs import enqueue_ocr_analysis
 from second_brain.policy import EvidenceRef
 
@@ -47,7 +48,11 @@ def store_original(
     existing = original_or_capacity(db, ref, digest, media_type)
     if existing is not None:
         return existing
-    validate_lines(result.lines)
+    revision = db.get(Revision, (ref.scope.workspace_id, ref.scope.source_id, ref.revision_id))
+    if revision is None:
+        raise OCRInputError("OCR revision unavailable")
+    if result.lines or not revision.local_only:
+        validate_lines(result.lines)
     snapshot = OCRSnapshot(
         workspace_id=ref.scope.workspace_id, source_id=ref.scope.source_id, revision_id=ref.revision_id,
         policy_ref=ref.scope.policy_ref, image_digest=digest, version=1, media_type=media_type,
@@ -55,5 +60,6 @@ def store_original(
         created_at=datetime.now(UTC), lines=[line.model_dump() for line in result.lines],
     )
     db.add(snapshot)
-    enqueue_ocr_analysis(db, ref, now=snapshot.created_at)
+    if not revision.local_only:
+        enqueue_ocr_analysis(db, ref, now=snapshot.created_at)
     return snapshot
