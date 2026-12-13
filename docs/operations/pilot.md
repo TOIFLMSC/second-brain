@@ -74,6 +74,29 @@ Set `SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE` to the absolute path of a protecte
 
 The private import keeps its edits local. The message type, topic, reply parent and any Telegram grouping ID are kept with the exact capture and deleted with it. The message body remains on the existing revision. After upgrading a database and reapplying the runtime database grants, a fresh point read of an existing approved message can attach its verified grouping metadata to the same capture. The public pilot's analysis, personal bot delivery and follow-up steps require a public source, so rehearse the private import with synthetic text first. The ordinary reader still excludes the private binding.
 
+### Add an explicitly approved reply
+
+Keep the previous approval file. Create a new approval for the same private scope and add the exact message IDs. Keep the reader, topic, project, retention policy, budget and expiry window from the current approval. Record the new approval time and any updated consent reference. The maintenance command validates the previous approval against the issued restriction before applying the larger list.
+
+```shell
+uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json --approval .local/pilot-next.json --extend-from .local/pilot-approval.json
+```
+
+Run the preflight and endpoint verification for the new approval before importing. A late reply whose parent is part of the selected material joins its parent's batch, creating a new version. Historical versions retain their exact membership while the underlying material remains authorized and retained.
+
+### Inspect and edit the local composition
+
+The private import creates batch versions. It uses a two-second gap between consecutive forwarded messages as the starting rule and keeps replies and members of a known Telegram group together. An owner may split between independent messages, including forwards with the same timestamp, or merge two batches in the same scope. Refreshing captures preserves those boundaries.
+
+- `GET /telegram-batches` lists authorized batches and accepts `project_id`.
+- `GET /telegram-batches/{source_id}/{batch_id}` opens a batch. Use `version` to open an exact historical composition. An absorbed batch returns the destination ID from its latest version.
+- `GET /telegram-batches/{source_id}/{batch_id}/history` lists recent retained compositions, including versions of batches absorbed into this one.
+- `POST /telegram-batches/{source_id}/sync` builds or refreshes batches from existing approved local captures. Use it after an upgrade to group already imported material. It makes no Telegram request.
+- `POST /telegram-batches/{source_id}/preview` takes a `split` or `merge` action with exact version addresses. For a split, send `before_message_id`. For a merge, send the second version as `other`.
+- `POST /telegram-batches/{source_id}/operations` takes the draft, its preview fingerprint and an operation UUID. `GET /telegram-batches/{source_id}/operations/{operation_id}` retrieves the receipt. An identical retry returns the saved receipt. A change to either reviewed composition requires a fresh preview.
+
+Use the owner session and CSRF header for POST requests. The batch endpoints are separate from the public review and outbound analysis routes.
+
 ## Record retention approval
 
 Agree on a duration for Telegram text, manual captures, media, derived analysis and operational metadata. The policy JSON requires the five positive integer fields `telegram_text_seconds`, `manual_capture_seconds`, `media_seconds`, `derived_seconds` and `operational_seconds`. There are no default durations. Keep the approved file under `.local`.

@@ -22,6 +22,7 @@ from second_brain.retention_access import lock_retention_policy
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
 from second_brain.source_access import PilotIntake, lock_source, lock_telegram_peer
+from second_brain.telegram.batch_store import open_scope, refresh_batches
 from second_brain.telegram.bot import lock_bot
 from second_brain.telegram.models import TelegramPilotMessage
 from second_brain.telegram.mtproto_directory import MtprotoDirectory, public_usernames
@@ -291,6 +292,12 @@ def store_approved_posts(
                                          duplicate=result[1], provenance=provenance, now=datetime.now(UTC))
             receipts.append(result)
         db.flush()
+        if private:
+            batch_scope = open_scope(db, selection.workspace_id, selection.source_id, snapshot)
+            if batch_scope is None:
+                raise PilotIntakeUnavailable("pilot_approval_changed")
+            refresh_batches(db, batch_scope)
+            db.flush()
         guard.enter_context(journal.guard_epoch(snapshot.epoch))
         if before_commit is not None:
             before_commit()

@@ -38,7 +38,10 @@ class PilotGrantUnavailable(ValueError):
     """The owner-approved pilot grant cannot be issued on this binding."""
 
 
-def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, approval: PilotApproval) -> bool:
+def issue_grant(
+    db: Session, config: JournalConfig, selection: PilotSelection, approval: PilotApproval,
+    *, previous_approval: PilotApproval | None = None,
+) -> bool:
     selected = approval.source_scope
     private = isinstance(selected, PrivatePilotSourceScope)
     key = selection.workspace_id, selection.source_id
@@ -99,19 +102,36 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
         raise PilotGrantUnavailable("The registry grant is unavailable")
     existing = pilot_restriction(db, binding)
     if existing is not None:
-        if (
-            existing.source_id == selection.source_id and existing.approval_digest == approval.digest
+        same_scope = (
+            existing.source_id == selection.source_id
             and (existing.policy_ref, existing.generation, existing.peer_kind, existing.peer_id)
             == (selection.policy_ref, selection.generation, binding.peer_kind, binding.peer_id)
-            and (tuple(existing.message_ids), existing.project_id, existing.project_revision, existing.project_digest, existing.expires_at)
-            == (approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at)
+            and (existing.project_id, existing.project_revision, existing.project_digest, existing.expires_at)
+            == (approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at)
             and (existing.retention_version, existing.retention_digest) == (approval.retention_version, approval.retention_digest)
             and (existing.private_topic_id, existing.private_reader_id) == private_identity
             and (grant.mode, grant.starts_at, grant.expires_at)
             == (AccessMode.DENY.value, selected.grant_starts_at, selected.grant_expires_at)
-        ):
+        )
+        if same_scope and existing.approval_digest == approval.digest and tuple(existing.message_ids) == approval.message_ids:
             return False
+        if private and same_scope and previous_approval is not None:
+            changeable = {"message_ids", "consent_reference", "approved_at"}
+            if (
+                previous_approval.digest == existing.approval_digest
+                and previous_approval.message_ids == tuple(existing.message_ids)
+                and set(previous_approval.message_ids) < set(approval.message_ids)
+                and previous_approval.approved_at <= approval.approved_at
+                and previous_approval.model_dump(exclude=changeable) == approval.model_dump(exclude=changeable)
+            ):
+                with journal.guard_epoch(snapshot.epoch):
+                    existing.message_ids = list(approval.message_ids)
+                    existing.approval_digest = approval.digest
+                    db.flush()
+                return True
         raise PilotGrantUnavailable("This peer already has a different pilot restriction")
+    if previous_approval is not None:
+        raise PilotGrantUnavailable("There is no private pilot grant to extend")
     siblings = db.scalars(select(TelegramBinding).where(
         TelegramBinding.workspace_id == selection.workspace_id, TelegramBinding.source_id != selection.source_id,
         TelegramBinding.peer_kind == binding.peer_kind, TelegramBinding.peer_id == binding.peer_id,
@@ -147,6 +167,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Record the owner-approved Telegram pilot grant locally")
     parser.add_argument("--selection", required=True, type=Path)
     parser.add_argument("--approval", required=True, type=Path)
+    parser.add_argument("--extend-from", type=Path, help="Previously issued approval for the same private topic")
     args = parser.parse_args()
     try:
         selection, approval = read_selection(args.selection), read_approval(args.approval)
@@ -157,7 +178,8 @@ def main() -> None:
         engine = create_engine(url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4})
         try:
             with Session(engine) as db, db.begin():
-                created = issue_grant(db, config, selection, approval)
+                previous = read_approval(args.extend_from) if args.extend_from is not None else None
+                created = issue_grant(db, config, selection, approval, previous_approval=previous)
         finally:
             engine.dispose()
     except (ValueError, KeyError, OSError, RuntimeError, SQLAlchemyError):

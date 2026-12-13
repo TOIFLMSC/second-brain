@@ -30,6 +30,7 @@ from second_brain import (
     revoke,
     rss_sources,
     sources,
+    telegram_batches,
     telegram_catalog,
     telegram_login,
 )
@@ -91,6 +92,7 @@ def create_app(
     app.include_router(brief_grouping.router)
     app.include_router(brief_omissions.router)
     app.include_router(brief_schedule.router)
+    app.include_router(telegram_batches.router)
     app.include_router(telegram_catalog.router)
     app.include_router(telegram_login.router)
     app.include_router(sources.router)
