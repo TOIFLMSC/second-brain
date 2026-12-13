@@ -104,4 +104,14 @@ Run the following command only when the owner has authorized the external checks
 uv run --frozen python -m second_brain.pilot_probe --confirm-network-check --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
 ```
 
-The probe writes an encrypted receipt to a fresh local path with the approval, recovery artifact, journal epoch, and credentials bound to it. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration and authenticated backup are current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms those readiness checks. It does not record a delivered Telegram card.
+The probe writes an encrypted receipt to a fresh local path with the approval, recovery artifact, journal epoch, and credentials bound to it. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration and authenticated backup are current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms readiness. The pilot run records card delivery separately.
+
+## Import the approved posts
+
+After the owner authorizes reading those posts and the live preflight passes, use the same local files and receipt for the exact-post import.
+
+```shell
+uv run --frozen python -m second_brain.pilot_import --confirm-network-read --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The import rechecks the receipt before opening Telegram and again before committing the local captures. The listing in Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.

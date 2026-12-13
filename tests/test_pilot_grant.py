@@ -1,6 +1,8 @@
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,6 +18,7 @@ from test_preflight import selection_for
 from test_retention import approved, rules
 from test_sources import grant, register, sources
 
+from second_brain import pilot_import
 from second_brain.capture_models import Cursor, Grant, Job, PilotSourceGrant, Revision
 from second_brain.captures import Envelope, capture
 from second_brain.db import ProjectSnapshot
@@ -276,3 +279,86 @@ def test_point_write_rejects_mixed_topic_and_older_observations(capture_context,
             store_approved_posts(factory, config, approval, (first, altered))
     with factory() as db:
         assert not db.scalars(select(Revision.id)).all() and not db.scalars(select(Job.id)).all()
+
+
+@pytest.mark.parametrize("stop", ["before_network", "after_network", "before_commit", "none"])
+def test_verified_import_stops_at_each_approval_boundary(capture_context, pilot_setup, monkeypatch, stop):
+    client, _, engine, _ = capture_context
+    _, approval, _ = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    journal = client.app.state.settings.revocations.open(approval.selection.workspace_id)
+    identity = SimpleNamespace(workspace_id=approval.selection.workspace_id, epoch=journal.snapshot().epoch)
+    local = SimpleNamespace(approval=approval, settings=client.app.state.settings, identity=identity)
+    opened = closed = False
+    after_close_checks = 0
+    responses = point_observations(approval)
+
+    @asynccontextmanager
+    async def open_reader(*_, permit_reads):
+        nonlocal opened, closed
+        opened = True
+        yield permit_reads
+        closed = True
+
+    async def read_only(permit_reads, _, allowed):
+        assert await allowed()
+        with permit_reads():
+            return responses
+
+    def require():
+        nonlocal after_close_checks
+        if closed:
+            after_close_checks += 1
+            if after_close_checks == 2:
+                with Session(engine) as concurrent:
+                    assert concurrent.scalar(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), {
+                        "key": f"second-brain:personal-bot:{approval.selection.workspace_id}:{approval.selection.bot_id}",
+                    }) is False
+        if stop == "before_network" or (stop == "after_network" and closed) or (
+            stop == "before_commit" and after_close_checks == 2
+        ):
+            raise pilot_import.ProbeUnavailable("Pilot approval changed")
+
+    monkeypatch.setattr(pilot_import, "open_reader", open_reader)
+    monkeypatch.setattr(pilot_import, "read_approved_posts", read_only)
+    factory = sessionmaker(engine)
+    if stop == "none":
+        results = asyncio.run(pilot_import.import_approved_posts(local, None, factory, require))
+        assert len(results) == 2 and all(receipt.status == "accepted" and not replay for receipt, replay in results)
+    else:
+        with pytest.raises(pilot_import.ProbeUnavailable):
+            asyncio.run(pilot_import.import_approved_posts(local, None, factory, require))
+    assert opened is (stop != "before_network")
+    with factory() as db:
+        assert len(db.scalars(select(Revision.id)).all()) == (2 if stop == "none" else 0)
+        assert len(db.scalars(select(Job.id)).all()) == (2 if stop == "none" else 0)
+
+
+def test_verified_import_checks_journal_at_request_boundary(capture_context, pilot_setup, monkeypatch):
+    client, _, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    journal = config.open(selection.workspace_id)
+    identity = SimpleNamespace(workspace_id=selection.workspace_id, epoch=journal.snapshot().epoch)
+    local = SimpleNamespace(approval=approval, settings=client.app.state.settings, identity=identity)
+    at_request = False
+
+    @asynccontextmanager
+    async def open_reader(*_, permit_reads):
+        yield permit_reads
+
+    async def read_only(permit_reads, _, allowed):
+        nonlocal at_request
+        assert await allowed()
+        at_request = True
+        with permit_reads():
+            pytest.fail("Post request reached Telegram after the journal changed")
+
+    def require():
+        if at_request:
+            journal.record_publication("supergroup", selection.peer_id, 105, (), now=datetime.now(UTC))
+
+    monkeypatch.setattr(pilot_import, "open_reader", open_reader)
+    monkeypatch.setattr(pilot_import, "read_approved_posts", read_only)
+    with pytest.raises(JournalUnavailable):
+        asyncio.run(pilot_import.import_approved_posts(local, None, sessionmaker(engine), require))

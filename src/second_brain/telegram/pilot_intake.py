@@ -15,6 +15,7 @@ from second_brain.retention_access import lock_retention_policy
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal
 from second_brain.source_access import PilotIntake, lock_source, lock_telegram_peer
+from second_brain.telegram.bot import lock_bot
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.mtproto_events import decode_message, forum_reply
 from second_brain.telegram.normalize import Intent, Observation, Peer, Role, SourceRule, normalize
@@ -141,12 +142,14 @@ async def read_approved_posts(
 
 def store_approved_posts(
     factory: sessionmaker[Session], config: JournalConfig, approval: PilotApproval, observations: tuple[Observation, ...],
+    *, before_commit: Callable[[], None] | None = None,
 ) -> tuple[tuple[Receipt, bool], ...]:
     selection, source = approval.selection, approval.source_scope
     if tuple(item.place.message_id for item in observations) != approval.message_ids:
         raise PilotIntakeUnavailable("pilot_message_changed")
     receipts: list[tuple[Receipt, bool]] = []
     with ExitStack() as guard, factory.begin() as db:
+        lock_bot(db, selection.workspace_id, selection.bot_id)
         lock_telegram_peer(db, selection.workspace_id, source.peer_kind, selection.peer_id)
         lock_source(db, selection.workspace_id, selection.source_id)
         lock_retention_policy(db, selection.workspace_id)
@@ -179,4 +182,6 @@ def store_approved_posts(
             receipts.append(result)
         db.flush()
         guard.enter_context(journal.guard_epoch(snapshot.epoch))
+        if before_commit is not None:
+            before_commit()
     return tuple(receipts)

@@ -6,19 +6,28 @@ import hmac
 import logging
 import os
 import struct
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 from alembic.util.exc import CommandError
+from fastapi import HTTPException
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
-from telethon import errors
+from telethon import errors, functions
 from telethon.sessions import StringSession
 
 from second_brain.analysis.budget import record_usage, remaining, reserve
@@ -56,6 +65,40 @@ from second_brain.telegram.service import connect_user
 
 class ProbeUnavailable(RuntimeError):
     """The selected configuration or an endpoint could not be verified."""
+
+
+PILOT_ERRORS = (
+    OSError, ValueError, RuntimeError, TypeError, SQLAlchemyError, CommandError, struct.error, DirectoryError, HTTPException,
+    BufferError, errors.RPCError, errors.BadMessageError, errors.AuthKeyNotFound, errors.TypeNotFoundError,
+)
+
+
+def configure_pilot_logging() -> None:
+    # Bot API URLs include credentials, and MTProto errors can contain raw frames.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("telethon").setLevel(logging.CRITICAL + 1)
+
+
+@contextmanager
+def locked_pilot_connection(engine: Engine, workspace_id: UUID) -> Iterator[Callable[[], None]]:
+    lock_key = {"key": f"second-brain:pilot-operation:{workspace_id}"}
+    with engine.connect() as control:
+        if not control.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), lock_key):
+            raise ProbeUnavailable("A pilot operation is already running")
+        lock_backend = control.scalar(text("SELECT pg_backend_pid()"))
+        control.commit()
+
+        def verify_connection() -> None:
+            if control.scalar(text("SELECT pg_backend_pid()")) != lock_backend:
+                raise ProbeUnavailable("The pilot operation lock was lost")
+            control.commit()
+
+        try:
+            yield verify_connection
+        finally:
+            with suppress(SQLAlchemyError):
+                control.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), lock_key).close()
 
 
 @dataclass(frozen=True)
@@ -108,7 +151,11 @@ def check_current(local: LocalPilot, credentials: EndpointCredentials, inputs: P
         raise ProbeUnavailable("Pilot approval or local evidence expired")
 
 
-async def verify_reader(local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None]) -> None:
+@asynccontextmanager
+async def open_reader(
+    local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None],
+    *, permit_reads: Callable[[], AbstractContextManager[None]] | None = None,
+) -> AsyncIterator[MtprotoDirectory]:
     async def before_rpc() -> None:
         require()
 
@@ -124,12 +171,22 @@ async def verify_reader(local: LocalPilot, credentials: EndpointCredentials, req
 
         async def rpc(request: object) -> object:
             require()
-            return await client(request)
+            if isinstance(request, functions.channels.GetMessagesRequest):
+                if permit_reads is None:
+                    raise ProbeUnavailable("This pilot operation cannot read post content")
+                with permit_reads():
+                    return await asyncio.wait_for(client(request), timeout=12)
+            return await asyncio.wait_for(client(request), timeout=12)
 
-        await asyncio.wait_for(resolve_approved_peer(MtprotoDirectory(rpc, user.id), local.approval), timeout=12)
-        require()
+        yield MtprotoDirectory(rpc, user.id)
     finally:
         await asyncio.wait_for(client.disconnect(), timeout=5)
+
+
+async def verify_reader(local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None]) -> None:
+    async with open_reader(local, credentials, require) as directory:
+        await resolve_approved_peer(directory, local.approval)
+        require()
 
 
 def verify_bot(local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None]) -> None:
@@ -222,10 +279,7 @@ def main() -> None:
     parser.add_argument("--backup-key-file", type=Path, required=True)
     parser.add_argument("--endpoint-proof", type=Path, required=True)
     args = parser.parse_args()
-    # The Bot API URL includes the credential.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("telethon").setLevel(logging.CRITICAL + 1)
+    configure_pilot_logging()
     try:
         inputs = ProbeInputs(
             args.selection, args.approval, args.backup, args.restore_proof, args.backup_key_file,
@@ -237,38 +291,22 @@ def main() -> None:
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )
-        lock_key = {"key": f"second-brain:pilot-probe:{local.identity.workspace_id}"}
-
         try:
-            with engine.connect() as control:
-                if not control.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), lock_key):
-                    raise ProbeUnavailable("An endpoint verification is already running")
-                lock_backend = control.scalar(text("SELECT pg_backend_pid()"))
-                control.commit()
-
+            with locked_pilot_connection(engine, local.identity.workspace_id) as verify_connection:
                 def require() -> None:
                     check_current(local, credentials, inputs)
-                    if control.scalar(text("SELECT pg_backend_pid()")) != lock_backend:
-                        raise ProbeUnavailable("The pilot verification lock was lost")
-                    control.commit()
+                    verify_connection()
 
-                try:
-                    if os.path.lexists(args.endpoint_proof):
-                        raise ProbeUnavailable("An endpoint proof already exists at the selected path")
-                    receipt = asyncio.run(probe_endpoints(local, credentials, sessionmaker(engine), require))
-                    if verified_restore(args.backup, args.restore_proof, local.backup_key, local.identity) != local.recovery:
-                        raise ProbeUnavailable("The verified recovery artifact changed")
-                    require()
-                    write_endpoint_proof(args.endpoint_proof, local.backup_key, receipt)
-                finally:
-                    with suppress(SQLAlchemyError):
-                        control.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), lock_key).close()
+                if os.path.lexists(args.endpoint_proof):
+                    raise ProbeUnavailable("An endpoint proof already exists at the selected path")
+                receipt = asyncio.run(probe_endpoints(local, credentials, sessionmaker(engine), require))
+                if verified_restore(args.backup, args.restore_proof, local.backup_key, local.identity) != local.recovery:
+                    raise ProbeUnavailable("The verified recovery artifact changed")
+                require()
+                write_endpoint_proof(args.endpoint_proof, local.backup_key, receipt)
         finally:
             engine.dispose()
-    except (
-        OSError, ValueError, RuntimeError, TypeError, SQLAlchemyError, CommandError, struct.error, DirectoryError,
-        errors.RPCError, errors.InvalidBufferError, errors.AuthKeyNotFound, errors.TypeNotFoundError,
-    ):
+    except PILOT_ERRORS:
         parser.exit(1, "Pilot endpoint verification failed. Check local readiness and service access.\n")
     print("Pilot endpoints verified. An authenticated proof was written locally.")
 

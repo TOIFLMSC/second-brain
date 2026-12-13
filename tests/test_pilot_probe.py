@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -11,13 +12,14 @@ import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
-from telethon import errors, functions
+from telethon import errors, functions, types
+from telethon.extensions import BinaryReader
 from test_mtproto_adapter import resolved
 from test_personal_bot import BOT
 from test_pilot_intake import offline_approval as shared_approval
 from test_pilot_intake import offline_recovery, point_approval
 
-from second_brain import pilot_probe, preflight
+from second_brain import pilot_import, pilot_probe, preflight
 from second_brain.analysis.budget import AnalysisBudget
 from second_brain.analysis.provider import OpenAIProvider, ProviderUnavailable, SubmissionDenied
 from second_brain.db import Owner
@@ -225,6 +227,8 @@ def test_preflight_validates_endpoint_proof_without_network(probe_fixture, monke
     dummy = (path,) * 5
     assert preflight.run_checks(*dummy)[-1].state == "pending"
     assert preflight.run_checks(*dummy, endpoint_file=path)[-1].state == "pass"
+    monkeypatch.setattr(pilot_import, "check_current", lambda *_: None)
+    assert pilot_import.require_endpoint(local, credentials, ProbeInputs(*dummy), path) is None
     assert not local.proof_matches(proof, replace(credentials, reader_session="rotated"), now=now)
     assert not local.proof_matches(proof, credentials, now=now + preflight.BACKUP_MAX_AGE)
     current = replace(local, identity=replace(local.identity, epoch=local.identity.epoch + 1))
@@ -233,6 +237,8 @@ def test_preflight_validates_endpoint_proof_without_network(probe_fixture, monke
     original = path.read_bytes()
     path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     assert preflight.run_checks(*dummy, endpoint_file=path)[-1].state == "blocked"
+    with pytest.raises(ValueError, match="proof"):
+        pilot_import.require_endpoint(local, credentials, ProbeInputs(*dummy), path)
 
 
 def test_exhausted_budget_stops_before_telegram(probe_fixture, monkeypatch):
@@ -334,3 +340,93 @@ def test_probe_cli_drops_raw_transport_errors(monkeypatch, capsys, tmp_path):
         pilot_probe.main()
     report = capsys.readouterr()
     assert stopped.value.code == 1 and "synthetic-marker" not in report.err and not report.out
+
+
+def test_import_cli_requires_explicit_activation(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "pilot_import", "--c", "--selection", "example.json", "--approval", "approval.json", "--backup", "backup.sbk",
+        "--restore-proof", "restore.sbp", "--backup-key-file", "backup.key", "--endpoint-proof", "endpoint.sbp",
+    ])
+    monkeypatch.setattr(pilot_import, "inspect_local_pilot", lambda *a: pytest.fail("Import began without explicit activation"))
+    with pytest.raises(SystemExit) as stopped:
+        pilot_import.main()
+    assert stopped.value.code == 2 and "--confirm-network-read" in capsys.readouterr().err
+
+
+def test_import_cli_drops_raw_tl_buffer_errors(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "pilot_import", "--confirm-network-read", "--selection", "example.json", "--approval", "approval.json",
+        "--backup", "backup.sbk", "--restore-proof", "restore.sbp", "--backup-key-file", "backup.key",
+        "--endpoint-proof", "endpoint.sbp",
+    ])
+
+    def failed(*_):
+        BinaryReader(b"\x63SYNTHETIC_PROTECTED_FRAME").tgread_string()
+
+    monkeypatch.setattr(pilot_import, "inspect_local_pilot", failed)
+    with pytest.raises(SystemExit) as stopped:
+        pilot_import.main()
+    report = capsys.readouterr()
+    assert stopped.value.code == 1 and "SYNTHETIC_PROTECTED_FRAME" not in report.err and not report.out
+
+
+@pytest.mark.parametrize("scope", ["revoked", "permitted", "probe_only"])
+def test_reader_wraps_content_rpc_in_journal_permit(probe_fixture, monkeypatch, scope):
+    local, credentials, _ = probe_fixture
+    requests = []
+    guard_active = False
+
+    class Reader:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def get_me(self):
+            return SimpleNamespace(id=local.approval.reader_user_id, bot=False)
+
+        async def __call__(self, request):
+            assert guard_active
+            requests.append(request)
+
+        async def disconnect(self):
+            pass
+
+    @contextmanager
+    def permit():
+        nonlocal guard_active
+        if scope == "revoked":
+            raise ProbeUnavailable("Pilot approval revoked")
+        guard_active = True
+        try:
+            yield
+        finally:
+            guard_active = False
+
+    async def read():
+        async with pilot_probe.open_reader(
+            local, credentials, lambda: None, permit_reads=None if scope == "probe_only" else permit,
+        ) as directory:
+            request = functions.channels.GetMessagesRequest(types.InputChannel(410, 31), [types.InputMessageID(55)])
+            await directory.call(request)
+
+    monkeypatch.setattr(pilot_probe, "ScopedTelegramClient", Reader)
+    if scope == "permitted":
+        asyncio.run(read())
+        assert len(requests) == 1 and not guard_active
+    else:
+        with pytest.raises(ProbeUnavailable):
+            asyncio.run(read())
+        assert not requests
+
+
+def test_probe_and_import_share_exclusive_workspace_lock(probe_fixture):
+    local, _, factory = probe_fixture
+    engine, workspace = factory.kw["bind"], local.identity.workspace_id
+    with pilot_probe.locked_pilot_connection(engine, workspace) as confirm:
+        confirm()
+        with pytest.raises(ProbeUnavailable, match="already running"), pilot_probe.locked_pilot_connection(engine, workspace):
+            pytest.fail("The competing pilot operation acquired the lock")
+    with pilot_probe.locked_pilot_connection(engine, workspace) as confirm:
+        confirm()
