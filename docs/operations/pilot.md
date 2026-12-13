@@ -126,4 +126,16 @@ uv run --frozen python -m second_brain.pilot_analysis --confirm-network-analysis
 
 The command reserves tokens before sending. A confirmed local denial releases the reservation and permits an explicit retry. An uncertain outcome keeps the reservation and the attempt becomes ineligible for another request for that edition and project revision. Inspect the provider's usage record before any recovery action. A response with verified evidence and a current edition creates one proposal in Inbox. An edit, including an edit that leaves the text unchanged, makes an older proposal ineligible.
 
-The attempt ledger survives process restarts on the same database history. An older restore can rewind the attempt ledger and daily token total. Keep the pilot stopped after restoring a live database until the operator reconciles external usage and uncertain attempts and confirms a fresh approved scope. Pilot proposals use local Web review. Personal Telegram delivery still requires its own pilot acceptance check.
+The attempt ledger survives process restarts on the same database history. An older restore can rewind the attempt ledger and daily token total. Keep the pilot stopped after restoring a live database until the operator reconciles external usage and uncertain attempts and confirms a fresh approved scope.
+
+## Send one approved card to the paired chat
+
+After the owner authorizes the delivery, use the same message ID and the proposal UUID printed by the analysis command. The command checks the exact source edition, the current approval and the private-chat pairing. It sends a protected message with the proposal title and a code. The card's copy button copies the code. The printed code can also be entered manually. Open **Решения** in Second Brain and use the field **Причина решения или код** to open the corresponding edition or decision. [Telegram CopyTextButton](https://core.telegram.org/bots/api#copytextbutton)
+
+```shell
+uv run --frozen python -m second_brain.pilot_delivery --confirm-network-delivery --message-id <approved-message-id> --proposal-id <published-proposal-uuid> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The attempt is recorded before Telegram is contacted. A valid reply for the paired private chat confirms the send. If Telegram's reply is missing or invalid, check the paired chat for the recorded code. Repeating the same authorized command returns the saved state without sending another message. A confirmed local denial before sending records the stopped attempt. Use Web to record a decision. Pilot-specific decision buttons and live acceptance are separate steps.
+
+Keep the pilot stopped after restoring an earlier database copy until you have reconciled any deliveries that occurred after the backup as well as model usage. A code follows the original edition and can stop working after expiry, revocation, or a change to the pairing. Run `uv run --frozen pytest tests/test_pilot_delivery.py tests/test_personal_delivery.py` to verify the dedicated route and the general bot queue with a disposable PostgreSQL database and an emulated transport.

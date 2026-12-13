@@ -136,6 +136,29 @@ def display_delivery(
     )
 
 
+def saved_delivery(db: Session, proposal: Proposal, link: PersonalBotLink) -> PersonalBotDelivery | None:
+    return db.scalar(select(PersonalBotDelivery).where(
+        PersonalBotDelivery.workspace_id == proposal.workspace_id, PersonalBotDelivery.bot_id == link.bot_id,
+        PersonalBotDelivery.link_id == link.link_id, PersonalBotDelivery.idea_id == proposal.idea_id,
+        PersonalBotDelivery.version == proposal.version,
+    ))
+
+
+def create_delivery(
+    db: Session, proposal: Proposal, link: PersonalBotLink, *, now: datetime, attempted: bool = False,
+) -> PersonalBotDelivery:
+    for _ in range(3):
+        delivery_id = uuid4()
+        saved = db.scalar(insert(PersonalBotDelivery).values(
+            id=delivery_id, workspace_id=proposal.workspace_id, bot_id=link.bot_id, link_id=link.link_id,
+            idea_id=proposal.idea_id, version=proposal.version, code=f"SB-{delivery_id.hex[:12].upper()}",
+            state="unknown" if attempted else "queued", queued_at=now, attempted_at=now if attempted else None,
+        ).on_conflict_do_nothing().returning(PersonalBotDelivery))
+        if saved is not None:
+            return saved
+    raise HTTPException(503, "Could not assign a card code")
+
+
 def enqueue_delivery(
     db: Session, journal: JournalConfig | None, workspace_id: UUID, config: BotConfig,
     request: DeliveryRequest,
@@ -146,25 +169,12 @@ def enqueue_delivery(
     proposal = db.scalar(select(Proposal).where(Proposal.workspace_id == workspace_id, Proposal.id == request.proposal_id))
     if proposal is None or proposal.version != request.version:
         raise HTTPException(404, "Proposal edition unavailable")
-    existing = db.scalar(select(PersonalBotDelivery).where(
-        PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == config.bot_id,
-        PersonalBotDelivery.link_id == link.link_id, PersonalBotDelivery.idea_id == proposal.idea_id,
-        PersonalBotDelivery.version == proposal.version,
-    ))
+    existing = saved_delivery(db, proposal, link)
     if existing is not None:
         return existing
     if eligible_proposal(db, journal, proposal) is None:
         raise HTTPException(409, "Proposal no longer eligible for delivery")
-    for _ in range(3):
-        delivery_id = uuid4()
-        saved = db.scalar(insert(PersonalBotDelivery).values(
-            id=delivery_id, workspace_id=workspace_id, bot_id=config.bot_id, link_id=link.link_id,
-            idea_id=proposal.idea_id, version=proposal.version, code=f"SB-{delivery_id.hex[:12].upper()}",
-            state="queued", queued_at=datetime.now(UTC),
-        ).on_conflict_do_nothing().returning(PersonalBotDelivery))
-        if saved is not None:
-            return saved
-    raise HTTPException(503, "Could not assign a card code")
+    return create_delivery(db, proposal, link, now=datetime.now(UTC))
 
 
 def reserve_delivery(

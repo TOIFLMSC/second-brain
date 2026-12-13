@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import Protocol
@@ -92,8 +92,19 @@ class TelegramBotAPI:
         self.call("answerCallbackQuery", payload)
 
 
+class CheckedCardBody(httpx.AsyncByteStream):
+    def __init__(self, content: bytes, require: Callable[[], None]) -> None:
+        self.content = content
+        self.require = require
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.require()
+        yield self.content
+
+
 async def send_proposal_card(
     client: httpx.AsyncClient, chat_id: int, message: str, markup: Markup | None = None,
+    *, before_body: Callable[[], None] | None = None,
 ) -> int:
     payload: dict[str, object] = {
         "chat_id": chat_id, "text": message, "protect_content": True,
@@ -103,7 +114,13 @@ async def send_proposal_card(
         payload["reply_markup"] = markup
     try:
         async with asyncio.timeout(CARD_SEND_SECONDS):
-            reply = await client.post("sendMessage", json=payload)
+            request = client.build_request("POST", "sendMessage", json=payload)
+            if before_body is not None:
+                request = httpx.Request(
+                    request.method, request.url, headers=request.headers, extensions=request.extensions,
+                    stream=CheckedCardBody(request.content, before_body),
+                )
+            reply = await client.send(request)
             data = reply.json()
     except (httpx.HTTPError, TimeoutError, ValueError):
         raise BotSendUnknown("Could not confirm Telegram card delivery") from None
@@ -113,7 +130,8 @@ async def send_proposal_card(
             message_id, chat = result.get("message_id"), result.get("chat")
             if (
                 type(message_id) is int and 0 < message_id < 2**63
-                and isinstance(chat, dict) and chat.get("type") == "private" and chat.get("id") == chat_id
+                and isinstance(chat, dict) and chat.get("type") == "private"
+                and type(chat.get("id")) is int and chat["id"] == chat_id
             ):
                 return message_id
     raise BotSendUnknown("Could not confirm Telegram card delivery")
