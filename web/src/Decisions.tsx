@@ -2,10 +2,10 @@ import { useLayoutEffect, useRef } from "react";
 import type { FormEvent } from "react";
 import { ApiError, dateLabel, withQuery } from "./api";
 import type { Decision, Idea, TelegramCard } from "./api";
-import { Link, locationFor, useNavigation } from "./navigation";
+import { ideaLocation, Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad } from "./state";
 
-const cardCode = /^(?:SB|RD)-[0-9A-F]{12}$/i;
+export const cardCode = /^(?:SB|RD)-[0-9A-F]{12}$/i;
 
 export function DecisionJournal({ query }: { query: URLSearchParams }) {
   const { go } = useNavigation();
@@ -77,6 +77,7 @@ export function DecisionEntry({ id, query }: { id: string; query: URLSearchParam
   const result = useLoad<Decision>(`/decisions/${encodeURIComponent(id)}`);
   const filters = { q: query.get("q"), date: query.get("date") };
   const journal = locationFor("journal", filters);
+  const fromSearch = query.get("from") === "search";
   return <>
     <Page title={result.state === "ready" ? `Решение от ${dateLabel(result.data.decided_at)}` : "Решение"} />
     <section className="stack">
@@ -93,11 +94,11 @@ export function DecisionEntry({ id, query }: { id: string; query: URLSearchParam
       </div>}
       <div className="case-actions actions">
         <Link className="link-button secondary" href={journal} onClick={(event) => {
-          event.preventDefault(); back(journal, "journal");
-        }}>К решениям</Link>
+          event.preventDefault(); back(journal, fromSearch ? "search" : "journal");
+        }}>{fromSearch ? "К результатам поиска" : "К решениям"}</Link>
         {result.state === "ready" && result.data.idea_id && result.data.version && <Link
-          className="link-button primary" href={locationFor("idea", {
-            id: result.data.idea_id, version: result.data.version, from: "entry", decision: id, ...filters,
+          className="link-button primary" href={ideaLocation(result.data.idea_id, {
+            version: result.data.version, from: "entry", decision: id, ...filters,
           })}>Открыть редакцию {result.data.version}</Link>}
         {result.state === "ready" && result.data.idea_id && result.data.version &&
           <CompareLink id={result.data.idea_id} version={result.data.version} />}
@@ -107,7 +108,7 @@ export function DecisionEntry({ id, query }: { id: string; query: URLSearchParam
 }
 
 function CompareLink({ id, version }: { id: string; version: number }) {
-  const idea = useLoad<Idea>(withQuery(`/ideas/${encodeURIComponent(id)}`, { version }));
+  const idea = useLoad<Idea>(withQuery(`/api/ideas/${encodeURIComponent(id)}`, { version }));
   if (idea.state !== "ready" || idea.data.current_version < 2) return null;
   const last = idea.data.current_version;
   return <Link className="link-button secondary" href={locationFor("compare", {

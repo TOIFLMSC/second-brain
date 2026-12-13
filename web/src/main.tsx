@@ -15,6 +15,7 @@ import { Today } from "./Today";
 import { BriefFeedbackHistory } from "./BriefFeedback";
 import { Grouping } from "./Grouping";
 import { BriefSchedule } from "./BriefSchedule";
+import { Search } from "./Search";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
 import type { Draft } from "./state";
@@ -117,6 +118,7 @@ function App() {
           {tabs.map(([key, title]) => <Link key={key} href={locationFor(key)}
             aria-current={section === key ? "page" : undefined}>{title}</Link>)}
         </nav>}
+        {active && <Search expire={expire} />}
       </div>
     </header>
     <main id="main" className="workspace" tabIndex={-1}>

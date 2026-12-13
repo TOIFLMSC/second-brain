@@ -147,7 +147,7 @@ export function BriefFeedback({ idea, version, timezone, onOpen, onClose, onChan
     setFailed(false);
     setLoading(true);
     try {
-      const currentIdea = await mutate<Idea>(`/ideas/${idea}`, undefined, "GET");
+      const currentIdea = await mutate<Idea>(`/api/ideas/${idea}`, undefined, "GET");
       operation.reset();
       onUpdatedCard(currentIdea.current_version);
       setStep("choose");

@@ -44,6 +44,7 @@ export interface Idea {
   next_step: string;
   missing_evidence: string | null;
   project_id: string;
+  project_revision: number;
   project_name: string;
   project_question: string;
   project_archived: boolean;
@@ -76,6 +77,7 @@ export interface Decision {
   title: string | null;
   reason: string | null;
   return_condition: string | null;
+  project_name: string | null;
 }
 
 export interface TelegramCard {

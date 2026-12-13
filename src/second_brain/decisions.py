@@ -54,6 +54,7 @@ class DecisionView(BaseModel):
     title: str | None = None
     reason: str | None = None
     return_condition: str | None = None
+    project_name: str | None = None
 
 
 def snapshot_constraint(db: Session, idea: Idea, index: int) -> str:
@@ -96,6 +97,7 @@ def view_decision(
     proposal = db.get(Proposal, key)
     if proposal is None:
         raise RuntimeError("Decision points to a missing proposal")
+    passport = db.get(ProjectSnapshot, (idea.workspace_id, idea.project_id, idea.project_revision))
     return DecisionView(
         id=receipt.id,
         idea_id=receipt.idea_id,
@@ -106,6 +108,7 @@ def view_decision(
         title=content.title,
         reason=constraint if constraint is not None else detail.reason,
         return_condition=detail.return_condition,
+        project_name=passport.name if passport is not None else None,
     )
 
 

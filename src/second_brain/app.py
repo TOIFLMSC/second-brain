@@ -19,6 +19,7 @@ from second_brain import (
     brief_schedule,
     captures,
     decisions,
+    handoffs,
     ideas,
     inbox,
     ocr_capture,
@@ -76,6 +77,7 @@ def create_app(
     app.include_router(revoke.router)
     app.include_router(ideas.router)
     app.include_router(decisions.router)
+    app.include_router(handoffs.router)
     app.include_router(inbox.router)
     app.include_router(brief.router)
     app.include_router(brief_feedback.router)
