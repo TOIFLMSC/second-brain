@@ -79,6 +79,8 @@ class PilotSourceGrant(Base):
     retention_digest: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     approval_digest: Mapped[str] = mapped_column(String(64))
+    private_topic_id: Mapped[int | None] = mapped_column(BigInteger)
+    private_reader_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class PendingAlbumMember(TypedDict):

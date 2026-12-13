@@ -15,6 +15,7 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -76,6 +77,17 @@ class PilotSourceScope(BaseModel):
         return tuple(sorted(set(authors)))
 
 
+class PrivatePilotSourceScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    username: None
+    peer_kind: Literal["supergroup"]
+    role: Literal["collection"]
+    topic_id: PositiveInt
+    grant_starts_at: PilotTimestamp
+    grant_expires_at: PilotTimestamp
+
+
 class PilotBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -92,7 +104,7 @@ class PilotApproval(BaseModel):
 
     selection: PilotSelection
     journal_id: UUID
-    source_scope: PilotSourceScope
+    source_scope: PilotSourceScope | PrivatePilotSourceScope
     reader_user_id: TelegramId
     message_ids: tuple[PositiveInt, ...] = Field(min_length=1)
     consent_reference: LocalReference
@@ -113,6 +125,12 @@ class PilotApproval(BaseModel):
         if len(set(values)) != len(values):
             raise ValueError("Duplicate approved message")
         return tuple(sorted(values))
+
+    @model_validator(mode="after")
+    def bound_private_batch(self) -> "PilotApproval":
+        if isinstance(self.source_scope, PrivatePilotSourceScope) and len(self.message_ids) > 100:
+            raise ValueError("A private pilot can approve up to 100 exact messages")
+        return self
 
     def current(self, selection: PilotSelection, journal_id: UUID, now: datetime) -> bool:
         return (
@@ -142,6 +160,10 @@ def source_scope(binding: TelegramBinding, starts_at: datetime, expires_at: date
         "allowed_authors": tuple(binding.allowed_authors), "since": binding.since,
         "grant_starts_at": starts_at, "grant_expires_at": expires_at,
     })
+
+
+def private_origin(peer_id: int, topic_id: int, message_id: int) -> str:
+    return f"https://t.me/c/{peer_id}/{topic_id}/{message_id}"
 
 
 def read_document(path: Path, limit: int) -> object:

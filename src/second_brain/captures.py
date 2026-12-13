@@ -34,6 +34,7 @@ from second_brain.jobs import (
     enqueue_telegram_photo,
     failed_jobs,
 )
+from second_brain.pilot_approval import private_origin
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, SourceGrant, admit
 from second_brain.projects import (
     Name,
@@ -186,11 +187,20 @@ def capture(
                 restriction = db.get(PilotSourceGrant, (target.workspace_id, target.source_id))
                 binding = db.get(TelegramBinding, (target.workspace_id, target.source_id))
                 policy = snapshot.retention[-1] if snapshot.retention else None
+                if restriction is None or binding is None:
+                    return None
+                if restriction.private_topic_id is not None:
+                    if telegram_topic_id != restriction.private_topic_id:
+                        return None
+                    expected_origin = private_origin(restriction.peer_id, restriction.private_topic_id, pilot.message_id)
+                elif binding.username is not None:
+                    expected_origin = f"https://t.me/{binding.username.lower()}/{pilot.message_id}"
+                else:
+                    return None
                 if (
-                    restriction is None or binding is None or binding.username is None
-                    or policy is None or (policy.version, policy.rules.digest)
+                    policy is None or (policy.version, policy.rules.digest)
                     != (restriction.retention_version, restriction.retention_digest)
-                    or str(envelope.origin) != f"https://t.me/{binding.username.lower()}/{pilot.message_id}"
+                    or str(envelope.origin) != expected_origin
                     or publication_deleted(snapshot, restriction.peer_kind, restriction.peer_id, pilot.message_id)
                     or tuple((item.project_id, item.revision, project_digest(item))
                              for item in active_confirmed_snapshots(db, workspace_id))
@@ -230,7 +240,8 @@ def capture(
     operation = AccessMode.ANALYZE if photos or pdfs else AccessMode(envelope.operation)
     if retired_media and (original_photos or original_pdfs) and not (envelope.note and envelope.note.get_secret_value()):
         operation = AccessMode.REFERENCE
-    admission = admit(scope, operation, request_grant(scope), now=now)
+    grant = request_grant(scope)
+    admission = admit(scope, operation, grant, now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
     if expired(snapshot.retention, retention_start, retention_kind, "material", now=now):
@@ -393,7 +404,7 @@ def capture(
             policy_ref=scope.policy_ref, message_id=item.message_id, document_id=item.document_id,
             grouped_id=item.grouped_id, edited_at=item.edited_at, size=item.size,
         ) for item in pdfs)
-        if not unchanged:
+        if not unchanged and (grant is None or not grant.private_pilot_only):
             enqueue_preparation(db, revision, now=now)
             if analyze_media:
                 for pdf in pdfs:

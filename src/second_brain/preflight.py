@@ -29,6 +29,7 @@ from second_brain.pilot_approval import (
     PilotApproval,
     PilotSelection,
     PilotSourceScope,
+    PrivatePilotSourceScope,
     read_approval,
     read_selection,
     source_scope,
@@ -45,7 +46,7 @@ from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
 from second_brain.revocation_models import RetentionApprovalReceipt, RetentionMaintenancePass
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
-from second_brain.source_access import load_grant
+from second_brain.source_access import load_grant, private_pilot_grant
 from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.bot_models import PersonalBotLink
 from second_brain.telegram.bridge import Bridge
@@ -73,13 +74,14 @@ class DatabaseIdentity:
     journal_id: UUID
     epoch: int
     schema_revision: str
-    source_scope: PilotSourceScope | None = None
+    source_scope: PilotSourceScope | PrivatePilotSourceScope | None = None
     hosted_projects: tuple[tuple[UUID, int, str], ...] = ()
     retention: tuple[int, str, datetime] | None = None
     maintenance: tuple[int, datetime, datetime] | None = None
     deleted_message_ids: frozenset[int] = frozenset()
     pilot_grant_digest: str | None = None
     pilot_grant_limits: tuple[tuple[int, ...], UUID, int, str, datetime, int, str] | None = None
+    private_reader_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,10 @@ def source_ready(
             continue
         scope = CaptureScope(selection.workspace_id, binding.source_id, binding.policy_ref)
         grant = load_grant(db, scope, source_kind="telegram")
+        if binding.source_id == selection.source_id and binding.username is None:
+            pilot = db.get(PilotSourceGrant, (selection.workspace_id, binding.source_id))
+            if pilot is not None:
+                grant = private_pilot_grant(db, scope, pilot, binding)
         if binding.source_id != selection.source_id:
             if grant is not None and not admit(scope, AccessMode.REFERENCE, grant, now=max(now, grant.starts_at)).denied:
                 return False
@@ -148,11 +154,24 @@ def source_ready(
     return selected
 
 
-def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceScope | None:
+def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceScope | PrivatePilotSourceScope | None:
     binding = db.get(TelegramBinding, (selection.workspace_id, selection.source_id))
     scope = CaptureScope(selection.workspace_id, selection.source_id, selection.policy_ref)
+    if binding is None:
+        return None
+    if binding.username is None:
+        pilot = db.get(PilotSourceGrant, (selection.workspace_id, selection.source_id))
+        if pilot is None or pilot.private_topic_id is None:
+            return None
+        private_grant = private_pilot_grant(db, scope, pilot, binding)
+        if private_grant is None:
+            return None
+        return PrivatePilotSourceScope(
+            username=None, peer_kind="supergroup", role="collection", topic_id=pilot.private_topic_id,
+            grant_starts_at=private_grant.starts_at, grant_expires_at=private_grant.expires_at,
+        )
     grant = load_grant(db, scope, source_kind="telegram")
-    if binding is None or grant is None:
+    if grant is None:
         return None
     return source_scope(binding, grant.starts_at, grant.expires_at)
 
@@ -309,6 +328,7 @@ def inspect_database(
                 (tuple(pilot.message_ids), pilot.project_id, pilot.project_revision, pilot.project_digest, pilot.expires_at,
                  pilot.retention_version, pilot.retention_digest)
                 if issued and pilot is not None else None,
+                pilot.private_reader_id if issued and pilot is not None else None,
             )
             return results, identity
     finally:
@@ -360,6 +380,11 @@ def validate_approval(
             and approved_at <= started_at <= completed_at <= now
             and now - started_at <= timedelta(seconds=approval.sweep_interval_seconds)
         )
+    source = approval.source_scope
+    reader_matches = identity.private_reader_id == approval.reader_user_id if isinstance(source, PrivatePilotSourceScope) else (
+        (source.role != "collection" or source.owner_id is not None)
+        and (source.owner_id is None or approval.reader_user_id == source.owner_id)
+    )
     source_ok = (
         text_only and identity.source_scope == approval.source_scope
         and identity.pilot_grant_digest == approval.digest
@@ -367,8 +392,7 @@ def validate_approval(
             approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at,
             approval.retention_version, approval.retention_digest,
         )
-        and (approval.source_scope.role != "collection" or approval.source_scope.owner_id is not None)
-        and (approval.source_scope.owner_id is None or approval.reader_user_id == approval.source_scope.owner_id)
+        and reader_matches
         and identity.deleted_message_ids.isdisjoint(approval.message_ids)
         and identity.hosted_projects == ((approval.project_id, approval.project_revision, approval.project_digest),)
     )
@@ -450,7 +474,7 @@ def run_checks(
     ok = False
     if local is not None:
         try:
-            credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+            credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
             endpoint = read_endpoint_proof(endpoint_file, local.backup_key)
             ok = local.proof_matches(endpoint, credentials, now=datetime.now(UTC))
         except (OSError, ValueError, RuntimeError, TypeError, struct.error):

@@ -265,7 +265,7 @@ def main() -> None:
         _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
         if local is None or args.message_id not in local.approval.message_ids:
             raise ProbeUnavailable("Complete the local preflight and select an approved message")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )

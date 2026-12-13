@@ -66,6 +66,14 @@ The checked runtime database uses the restricted API role and the current migrat
 
 The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
 
+## Rehearse exact reads in a private forum topic
+
+Register the topic from the Telegram catalog with a dedicated reader session that already belongs to the forum. The private approval uses `source_scope` with `username` set to `null`, `peer_kind` set to `supergroup`, `role` set to `collection`, the positive numeric `topic_id`, and the same `grant_starts_at` and `grant_expires_at` fields used by the public approval. Include the reader account ID and the selected message IDs in the approval. A private message can predate registration if its ID is explicitly selected. Keep the underlying registry grant at `deny`.
+
+Set `SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE` to the absolute path of a protected local file containing the forum's invite link. The probe checks the identity of the private forum through the reader's existing membership. Keep the invite file outside the public checkout. The importer asks for each approved message by ID and rechecks the membership. An original text post, a forwarded text and a reply can each be captured in the selected topic. Replies retain the parent message ID. The importer does not fetch the parent or the forwarded source. Existing retention and recovery checks apply.
+
+The private import keeps its edits local. The public pilot's analysis, personal bot delivery and follow-up steps require a public source, so rehearse the private import with synthetic text first. The ordinary reader still excludes the private binding.
+
 ## Record retention approval
 
 Agree on a duration for Telegram text, manual captures, media, derived analysis and operational metadata. The policy JSON requires the five positive integer fields `telegram_text_seconds`, `manual_capture_seconds`, `media_seconds`, `derived_seconds` and `operational_seconds`. There are no default durations. Keep the approved file under `.local`.
@@ -100,7 +108,7 @@ Save the owner's explicit approval as `.local/pilot-approval.json` in owner-cont
 | Fields | Record |
 | --- | --- |
 | `selection`, `journal_id` | The exact selection object above and the independent journal ID |
-| `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`. Set `grant_starts_at` and `grant_expires_at` to the agreed interval for the exact-post grant. Use JSON `null` for an absent topic or owner |
+| `source_scope` | For a public source, use the binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`. Use JSON `null` for an absent topic or owner. For a private topic, use the fields in the [private forum rehearsal](#rehearse-exact-reads-in-a-private-forum-topic). Set `grant_starts_at` and `grant_expires_at` to the agreed interval for the exact-post grant |
 | `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
 | `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.projects.project_digest` calculates its digest from the stored name, question, goal and constraints |
 | `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
@@ -128,7 +136,7 @@ uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json
 
 This command runs locally and records the allowed message IDs, project snapshot and expiry. It keeps the ordinary registry grant at `deny`. The restricted peer is excluded from manual coverage and passive reading, including other registrations of that peer. The exact-post capture path leaves coverage untouched and prepares captured evidence locally until the pilot runner verifies live dispatch. Repeating the same active approval returns the existing result. A different approval or a changed binding requires a new decision before the scope can be used.
 
-Use original text posts published within the binding's `since` window. The point reader checks the reader account, public peer, ownership and current permission before requesting the exact message IDs. It retains the text and original link. For an edit, its Telegram timestamp determines the edition regardless of channel coverage. The storage transaction repeats the approval checks and rolls back if the journal advances. Run `uv run --frozen pytest tests/test_pilot_intake.py tests/test_pilot_grant.py` for the emulated Telegram reads and local capture. Live startup and outbound model verification are separate gates.
+Use text messages within the approved scope. For a public source, use original posts published within the binding's `since` window. The point reader checks the reader account, public peer ownership or private peer membership, and current permission before requesting the exact message IDs. It retains the text and message link. For an edit, its Telegram timestamp determines the edition regardless of channel coverage. The storage transaction repeats the approval checks and rolls back if the journal advances. Run `uv run --frozen pytest tests/test_pilot_intake.py tests/test_pilot_grant.py` for the emulated Telegram reads and local capture. Live startup and outbound model verification are separate gates.
 
 ## Prove recovery and run the check
 
@@ -148,7 +156,7 @@ A zero exit code with `--stage local` means the offline checks passed. The repor
 
 ## Verify the approved endpoints
 
-Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and public source ownership through MTProto, checks the bot identity and its stored private-chat pairing, and submits one synthetic request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and either public source ownership or private forum membership through MTProto, checks the bot identity and its stored private-chat pairing, and submits one synthetic request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ```shell
 uv run --frozen python -m second_brain.pilot_probe --confirm-network-check --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
@@ -164,7 +172,7 @@ After the owner authorizes reading those posts and the live preflight passes, us
 uv run --frozen python -m second_brain.pilot_import --confirm-network-read --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
 ```
 
-The import rechecks the receipt before opening Telegram and again before committing the local captures. The listing in Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.
+The import rechecks the receipt before opening Telegram and again before committing the local captures. For the public pilot, Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.
 
 ## Analyze one approved edition
 

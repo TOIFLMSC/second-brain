@@ -12,6 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.captures import Receipt
+from second_brain.pilot_approval import PrivatePilotSourceScope
 from second_brain.pilot_endpoint_proof import EndpointCredentials, read_endpoint_proof
 from second_brain.pilot_probe import (
     PILOT_ERRORS,
@@ -55,7 +56,10 @@ async def import_approved_posts(
 
     require()
     async with open_reader(local, credentials, require, permit_reads=permit_reads) as directory:
-        observations = await read_approved_posts(directory, local.approval, allowed)
+        if isinstance(local.approval.source_scope, PrivatePilotSourceScope):
+            observations = await read_approved_posts(directory, local.approval, allowed, credentials.private_invite)
+        else:
+            observations = await read_approved_posts(directory, local.approval, allowed)
     require()
     return store_approved_posts(factory, config, local.approval, observations, before_commit=require)
 
@@ -76,7 +80,7 @@ def main() -> None:
         _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
         if local is None:
             raise ProbeUnavailable("Complete the local preflight before reading the selected posts")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )

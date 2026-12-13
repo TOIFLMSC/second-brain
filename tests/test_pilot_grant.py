@@ -14,6 +14,7 @@ from telethon import types
 from test_album_verification import AlbumRpc, channel_messages
 from test_decisions import new_project
 from test_inbox import fixture_admin
+from test_pilot_intake import PRIVATE_INVITE, TOPIC, PrivatePointRpc, permitted, private_approval
 from test_preflight import selection_for
 from test_retention import approved, rules
 from test_sources import grant, register, sources
@@ -24,11 +25,16 @@ from second_brain.captures import Envelope, capture
 from second_brain.db import ProjectSnapshot
 from second_brain.pilot_approval import PilotApproval, source_scope
 from second_brain.pilot_grant import PilotGrantUnavailable, issue_grant
+from second_brain.policy import CaptureScope
+from second_brain.preflight import bound_source_scope
 from second_brain.projects import project_digest
 from second_brain.revocation_journal import Journal, JournalUnavailable
-from second_brain.source_access import PilotIntake
-from second_brain.telegram.models import TelegramBinding
+from second_brain.source_access import PilotIntake, load_grant
+from second_brain.sources import insert_source
+from second_brain.telegram.directory import ResolvedSource
+from second_brain.telegram.models import TelegramBinding, TelegramObservation
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
+from second_brain.telegram.normalize import Peer, PeerKind, Role
 from second_brain.telegram.passive import admitted_targets
 from second_brain.telegram.pilot_intake import (
     PilotIntakeUnavailable,
@@ -99,6 +105,49 @@ def test_pilot_grant_is_maintenance_only_and_retries_the_same_approval(capture_c
         assert ordinary.mode == "deny" and ordinary.expires_at == approval.expires_at
     with pytest.raises(IntegrityError):
         grant(capture_context, str(selection.source_id), "analyze")
+
+
+def test_private_pilot_imports_one_topic_and_keeps_reply_links_local(capture_context, pilot_setup):
+    client, _, engine, _ = capture_context
+    previous, template, config = pilot_setup
+    workspace = previous.workspace_id
+    peer = Peer(97007, "", PeerKind.SUPERGROUP, public=False, forum=True)
+    with Session(engine) as db, db.begin():
+        source_id = insert_source(db, workspace, ResolvedSource(peer, "Synthetic private forum", (Role.COLLECTION,)),
+                                  Role.COLLECTION, TOPIC, [])
+        binding = db.get(TelegramBinding, (workspace, source_id))
+        selection = previous.model_copy(update={"source_id": source_id, "policy_ref": binding.policy_ref,
+                                                "peer_id": binding.peer_id, "generation": binding.generation})
+        registered_at = binding.since
+    approval = private_approval(template).model_copy(update={"selection": selection})
+    assert activate(capture_context, (selection, approval, config))
+    assert not activate(capture_context, (selection, approval, config))
+    at = registered_at.replace(microsecond=0) - timedelta(days=1)
+    one = types.Message(101, types.PeerChannel(peer.id), at, "Synthetic forward", fwd_from=types.MessageFwdHeader(at),
+                        reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=TOPIC))
+    two = types.Message(105, types.PeerChannel(peer.id), at, "Synthetic reply", from_id=types.PeerUser(917),
+                        reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=101, reply_to_top_id=TOPIC))
+    transport = PrivatePointRpc(approval, [one, two])
+    points = asyncio.run(read_approved_posts(MtprotoDirectory(transport, approval.reader_user_id), approval,
+                                             permitted, PRIVATE_INVITE))
+    factory = sessionmaker(engine)
+    first = store_approved_posts(factory, config, approval, points)
+    second = store_approved_posts(factory, config, approval, points)
+    assert all(receipt.status == "accepted" and not duplicate for receipt, duplicate in first)
+    assert second == tuple((receipt, True) for receipt, _ in first)
+    assert transport.read_ids == [101, 105]
+    with factory() as db:
+        scope = CaptureScope(workspace, source_id, selection.policy_ref)
+        assert load_grant(db, scope, source_kind="telegram") is None
+        assert bound_source_scope(db, selection) == approval.source_scope
+        assert admitted_targets(db, client.app.state.settings) == set()
+        revisions = db.scalars(select(Revision).where(Revision.source_id == source_id)).all()
+        assert len(revisions) == 2 and all(row.local_only and row.telegram_topic_id == TOPIC for row in revisions)
+        assert db.scalars(select(Job.id).where(Job.source_id == source_id)).all() == []
+        observations = db.scalars(select(TelegramObservation).where(
+            TelegramObservation.source_id == source_id,
+        ).order_by(TelegramObservation.message_id)).all()
+        assert [(row.intent, row.reply_to_message_id) for row in observations] == [("selection", None), ("comment", 101)]
 
 
 @pytest.mark.parametrize("drift", [

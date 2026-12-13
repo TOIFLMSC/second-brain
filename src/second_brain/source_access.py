@@ -53,7 +53,33 @@ def load_telegram_intake_grant(
         or restricted.approval_digest != pilot.approval_digest or pilot.message_id not in restricted.message_ids
     ):
         return None
+    if restricted.private_topic_id is not None:
+        return private_pilot_grant(db, scope, restricted, binding)
     return load_grant(db, scope, source_kind="telegram")
+
+
+def private_pilot_grant(
+    db: Session, scope: CaptureScope, pilot: PilotSourceGrant, binding: TelegramBinding,
+) -> SourceGrant | None:
+    """Use only from the exact-post pilot after its selection or revision has been verified."""
+    if (
+        pilot.private_topic_id is None or not pilot.private_reader_id
+        or (pilot.workspace_id, pilot.source_id, pilot.policy_ref)
+        != (scope.workspace_id, scope.source_id, scope.policy_ref)
+        or (binding.workspace_id, binding.source_id, binding.policy_ref) != (scope.workspace_id, scope.source_id, scope.policy_ref)
+        or (binding.peer_kind, binding.peer_id, binding.topic_id, binding.generation)
+        != (pilot.peer_kind, pilot.peer_id, pilot.private_topic_id, pilot.generation)
+        or binding.username is not None or not binding.forum or binding.role != "collection" or binding.owner_id is not None
+        or binding.paused or binding.blocked_reason is not None
+    ):
+        return None
+    source = db.get(Source, (scope.workspace_id, scope.source_id), populate_existing=True)
+    grant = db.get(Grant, (scope.workspace_id, scope.source_id, scope.policy_ref), populate_existing=True)
+    if (source is None or source.kind != "telegram" or source.is_public or not source.enabled
+            or grant is None or grant.mode != AccessMode.DENY or grant.expires_at != pilot.expires_at):
+        return None
+    return SourceGrant(scope, False, source.enabled, AccessMode.ANALYZE, grant.starts_at, grant.expires_at,
+                       grant.revoked_at, private_pilot_only=True)
 
 
 def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:

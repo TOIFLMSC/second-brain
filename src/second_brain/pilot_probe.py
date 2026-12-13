@@ -136,7 +136,9 @@ def check_current(local: LocalPilot, credentials: EndpointCredentials, inputs: P
         or not provider_ready(runtime, approval.selection.source_id) or not text_only_runtime(settings, runtime)
     ):
         raise ProbeUnavailable("Pilot runtime configuration changed")
-    current_credentials = EndpointCredentials.from_env(local.bot, os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", ""))
+    current_credentials = EndpointCredentials.from_env(
+        local.bot, os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", ""), approval,
+    )
     if not hmac.compare_digest(
         current_credentials.digest(local.backup_key, runtime.provider, settings.database_url), local.credential_digest(credentials),
     ):
@@ -185,7 +187,7 @@ async def open_reader(
 
 async def verify_reader(local: LocalPilot, credentials: EndpointCredentials, require: Callable[[], None]) -> None:
     async with open_reader(local, credentials, require) as directory:
-        await resolve_approved_peer(directory, local.approval)
+        await resolve_approved_peer(directory, local.approval, credentials.private_invite)
         require()
 
 
@@ -287,7 +289,7 @@ def main() -> None:
         _, local = inspect_local_pilot(args.selection, args.backup, args.restore_proof, args.backup_key_file, args.approval)
         if local is None or os.path.lexists(args.endpoint_proof) or not args.endpoint_proof.parent.is_dir():
             raise ProbeUnavailable("Complete the local preflight and select a fresh proof path")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )

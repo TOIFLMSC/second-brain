@@ -14,6 +14,7 @@ from second_brain.capture_models import Cursor, Grant, PilotSourceGrant, Revisio
 from second_brain.pilot_approval import (
     PilotApproval,
     PilotSelection,
+    PrivatePilotSourceScope,
     read_approval,
     read_selection,
     source_scope,
@@ -39,6 +40,7 @@ class PilotGrantUnavailable(ValueError):
 
 def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, approval: PilotApproval) -> bool:
     selected = approval.source_scope
+    private = isinstance(selected, PrivatePilotSourceScope)
     key = selection.workspace_id, selection.source_id
     lock_telegram_peer(db, selection.workspace_id, selected.peer_kind, selection.peer_id)
     lock_source(db, *key)
@@ -58,13 +60,26 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
         or (binding.policy_ref, binding.generation, binding.peer_id)
         != (selection.policy_ref, selection.generation, selection.peer_id)
         or cursor is None or cursor.generation != selection.generation
-        or source is None or source.kind != "telegram" or not source.is_public or not source.enabled
+        or source is None or source.kind != "telegram" or source.is_public == private or not source.enabled
     ):
-        raise PilotGrantUnavailable("The public binding changed")
+        raise PilotGrantUnavailable("The Telegram binding changed")
+    if isinstance(selected, PrivatePilotSourceScope):
+        binding_matches = (
+            binding.username is None and binding.forum and binding.peer_kind == selected.peer_kind
+            and binding.role == selected.role and binding.topic_id == selected.topic_id
+            and binding.owner_id is None
+        )
+        private_identity: tuple[int | None, int | None] = (selected.topic_id, approval.reader_user_id)
+    else:
+        binding_matches = (
+            binding.username is not None
+            and source_scope(binding, selected.grant_starts_at, selected.grant_expires_at) == selected
+            and (selected.role != "collection" or selected.owner_id is not None)
+            and (selected.owner_id is None or selected.owner_id == approval.reader_user_id)
+        )
+        private_identity = (None, None)
     if (
-        source_scope(binding, selected.grant_starts_at, selected.grant_expires_at) != selected
-        or selected.role == "collection" and selected.owner_id is None
-        or selected.owner_id is not None and selected.owner_id != approval.reader_user_id
+        not binding_matches
         or any(publication_deleted(snapshot, binding.peer_kind, binding.peer_id, message) for message in approval.message_ids)
     ):
         raise PilotGrantUnavailable("The approved message scope changed")
@@ -91,6 +106,7 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
             and (tuple(existing.message_ids), existing.project_id, existing.project_revision, existing.project_digest, existing.expires_at)
             == (approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at)
             and (existing.retention_version, existing.retention_digest) == (approval.retention_version, approval.retention_digest)
+            and (existing.private_topic_id, existing.private_reader_id) == private_identity
             and (grant.mode, grant.starts_at, grant.expires_at)
             == (AccessMode.DENY.value, selected.grant_starts_at, selected.grant_expires_at)
         ):
@@ -119,6 +135,7 @@ def issue_grant(db: Session, config: JournalConfig, selection: PilotSelection, a
             message_ids=list(approval.message_ids), project_id=approval.project_id, project_revision=approval.project_revision,
             project_digest=approval.project_digest, retention_version=approval.retention_version,
             retention_digest=approval.retention_digest, expires_at=approval.expires_at, approval_digest=approval.digest,
+            private_topic_id=private_identity[0], private_reader_id=private_identity[1],
         ))
         grant.starts_at = selected.grant_starts_at
         grant.expires_at = selected.grant_expires_at

@@ -14,7 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from telethon.sessions import StringSession
 
 from second_brain.analysis.provider import OpenAIProvider
-from second_brain.pilot_approval import PilotApproval
+from second_brain.pilot_approval import PilotApproval, PrivatePilotSourceScope
 from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.session_file import SessionFile, telegram_api
 
@@ -29,22 +29,36 @@ class EndpointCredentials:
     reader_api_id: int
     reader_api_hash: str = field(repr=False)
     reader_session: str = field(repr=False)
+    private_invite: str | None = field(default=None, repr=False)
 
     @classmethod
-    def from_env(cls, bot: BotConfig, bot_credential: str) -> "EndpointCredentials":
+    def from_env(cls, bot: BotConfig, bot_credential: str, approval: PilotApproval | None = None) -> "EndpointCredentials":
         if not matches_bot_credential(bot, bot_credential):
             raise ValueError("Invalid pilot bot credential")
         session = SessionFile.from_env().read()
         if StringSession(session).auth_key is None:
             raise ValueError("The pilot requires an authorized Telegram session")
         api_id, api_hash = telegram_api()
-        return cls(bot, bot_credential, api_id, api_hash, session)
+        private_invite = None
+        if approval is not None and isinstance(approval.source_scope, PrivatePilotSourceScope):
+            path = Path(os.environ.get("SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE", ""))
+            if not path.is_absolute():
+                raise ValueError("An absolute private pilot locator path is required")
+            with path.open("rb") as locator:
+                value = locator.read(257)
+            if not value or len(value) > 256 or not value.isascii():
+                raise ValueError("Invalid private pilot locator")
+            private_invite = value.decode("ascii").strip()
+        return cls(bot, bot_credential, api_id, api_hash, session, private_invite)
 
     def digest(self, key: bytes, provider: OpenAIProvider, database_url: str) -> str:
-        payload = json.dumps([
+        settings = [
             database_url, self.bot.bot_id, self.bot.username.lower(), self.bot.owner_user_id, self.bot_credential,
             self.reader_api_id, self.reader_api_hash, self.reader_session, provider.model, provider.credential_tag(key),
-        ], separators=(",", ":")).encode()
+        ]
+        if self.private_invite is not None:
+            settings.append(self.private_invite)
+        payload = json.dumps(settings, separators=(",", ":")).encode()
         return hmac.digest(key, HEADER + b"credentials\0" + payload, "sha256").hex()
 
 
