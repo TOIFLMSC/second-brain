@@ -87,6 +87,18 @@ class Slot(BaseModel):
     version: int | None = None
 
 
+OmissionStage = Literal["no_eligible_proposal", "eligible_proposal_not_selected"]
+
+
+class OmissionReference(BaseModel):
+    event_id: UUID
+    source_id: UUID
+    revision_id: UUID
+    policy_ref: UUID
+    topic_id: int | None
+    stage: OmissionStage
+
+
 class ComparisonCard(BaseModel):
     id: UUID
     title: str
@@ -250,7 +262,7 @@ def neutral_corpus(events: dict[UUID, Event], start: datetime, cutoff: datetime)
 def freeze_slots(
     db: Session, workspace: UUID, snapshot: JournalSnapshot, events: dict[UUID, Event], cursor: BriefCursor,
     corpus: list[tuple[UUID, Publication]], start: datetime, now: datetime, project_first: bool,
-) -> list[Slot]:
+) -> tuple[list[Slot], set[UUID]]:
     admissible = {event_id: events[event_id] for event_id, _ in corpus}
     candidates = eligible_candidates(db, workspace, snapshot, None, admissible, cursor.as_of, now)
     feedback = load_feedback(db, workspace)
@@ -271,7 +283,7 @@ def freeze_slots(
         slots.append(Slot(id=uuid4(), arm=project_arm, event_id=card.event_id, source_id=content.source_id,
                           revision_id=content.revision_id, policy_ref=content.policy_ref, idea_id=card.idea_id,
                           version=card.version))
-    return sorted(slots, key=lambda slot: slot.arm)
+    return sorted(slots, key=lambda slot: slot.arm), {candidate.event_id for candidate in candidates}
 
 
 def stored_slots(db: Session, pair: PilotComparison, snapshot: JournalSnapshot, now: datetime) -> list[tuple[Slot, ComparisonCard]]:
@@ -353,13 +365,23 @@ def freeze_comparison(
     cursor = BriefCursor(workspace=workspace, day=day, timezone=timezone, project=None,
                          source_scope=source_scope, as_of=cutoff, seen={})
     first = bool(randbelow(2))
-    slots = freeze_slots(db, workspace, snapshot, events, cursor, corpus, start, now, first) if corpus else []
+    slots, eligible = freeze_slots(db, workspace, snapshot, events, cursor, corpus, start, now, first) if corpus else ([], set())
+    shown = {slot.event_id for slot in slots}
+    omission_refs = [
+        OmissionReference(
+            event_id=event_id, source_id=item.revision.source_id, revision_id=item.revision.id,
+            policy_ref=item.revision.policy_ref, topic_id=item.topic_id,
+            stage="eligible_proposal_not_selected" if event_id in eligible else "no_eligible_proposal",
+        ).model_dump(mode="json")
+        for event_id, item in corpus if event_id not in shown
+    ] if complete else None
     pair = PilotComparison(
         workspace_id=workspace, day=day, id=uuid4(), timezone=timezone, created_at=now, cutoff=cutoff,
         state="ready" if slots else "incomplete" if corpus or not complete else "quiet", project_first=first,
         coverage_complete=complete,
         corpus_digest=digest([source_scope, cursor.feedback_revision, [(str(event), str(item.revision.id)) for event, item in corpus]]),
         slots=[slot.model_dump(mode="json") for slot in slots],
+        omission_refs=omission_refs,
     )
     return pair, cursor.feedback_revision
 

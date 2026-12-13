@@ -41,9 +41,10 @@ def sweep_operational_records(db: Session, workspace_id: UUID, snapshot: Journal
         PilotBallot.workspace_id == workspace_id, ~operational_visible(snapshot, PilotBallot.recorded_at, now=now),
     )).close()
     db.execute(update(PilotComparison).where(
-        PilotComparison.workspace_id == workspace_id, func.jsonb_array_length(PilotComparison.slots) > 0,
+        PilotComparison.workspace_id == workspace_id,
+        or_(func.jsonb_array_length(PilotComparison.slots) > 0, PilotComparison.omission_refs.is_not(None)),
         ~operational_visible(snapshot, PilotComparison.created_at, now=now),
-    ).values(slots=[])).close()
+    ).values(slots=[], omission_refs=None)).close()
     db.execute(delete(PilotImportance).where(
         PilotImportance.workspace_id == workspace_id, ~operational_visible(snapshot, PilotImportance.recorded_at, now=now),
     )).close()

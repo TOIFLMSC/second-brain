@@ -20,6 +20,16 @@ Set `SECOND_BRAIN_COMPARISON_WEB_ORIGIN` for the regular personal bot poller onl
 
 The comparison excludes local-only captures and uses public sources already registered in the owner's workspace. A local fixture can exercise the entire Web path without an authorized Telegram session. Production comparisons have no sample data or simulated ratings.
 
+## Review omissions each week
+
+Apply the current database migrations before preparing the measured days. Choose the closing dates of the two seven-day windows when planning the pilot. At the end of each week, finish or explicitly skip the saved comparisons and request `GET /brief/comparisons/omissions/{end}` with an owner session. For example, `GET /brief/comparisons/omissions/2026-03-08` covers March 2–8.
+
+The sample contains at most ten distinct events from the frozen daily inputs. An event qualifies when it was omitted from both variants across the available weekly comparisons. The week end date seeds the ordering, which prioritizes distinct frozen sources and Telegram topics. The server checks current access and retention before returning each exact reference.
+
+Read the day states before interpreting the sample. `auditable` means the frozen input is available. `missing`, `incomplete_coverage`, `awaiting_review` and `unavailable` identify incomplete evidence for different reasons. The sample opens after the available reviews are rated or skipped. Covered days prepared before omission references were recorded appear as `unavailable` once the review is settled. Use the sample to diagnose the available inputs and use coverage to investigate what the reader may have missed.
+
+Open each sampled edition through `GET /evidence/{source_id}/{revision_id}`. In a private note, record the audit week, event ID, topic, whether the event was relevant, and the stage at which it was missed. `no_eligible_proposal` means the event reached the comparison input without a proposal that met its eligibility rules. `eligible_proposal_not_selected` means it reached the pool of eligible project proposals before selection. For a relevant miss, inspect coverage, preparation and feedback to distinguish the cause. Keep weekly omission notes with the private pilot record. The holdout field below records a separate search test.
+
 ## Observation record
 
 In **Сегодня**, open **Расписание обзора** to mark the upcoming review important or unimportant before its due time. Read the review date and release time together before choosing. This works while the review day is still open. After a schedule change, mark the new window separately. The comparison journal shows the selected day's delivery state and actual time when captured. A missing time from older runs remains unknown.

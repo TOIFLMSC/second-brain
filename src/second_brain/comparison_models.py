@@ -38,6 +38,7 @@ class PilotComparison(Base):
     project_first: Mapped[bool] = mapped_column(Boolean)
     corpus_digest: Mapped[str] = mapped_column(String(64))
     slots: Mapped[list[dict[str, str | int | None]]] = mapped_column(JSONB)
+    omission_refs: Mapped[list[dict[str, str | int | None]] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class PilotBallot(Base):
