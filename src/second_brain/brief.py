@@ -23,7 +23,14 @@ from second_brain.auth import (
     active_owner_session,
     lock_owner_session,
 )
-from second_brain.brief_events import BriefEvidence, Event, Publication, assemble_events
+from second_brain.brief_events import (
+    BriefEvidence,
+    Event,
+    Publication,
+    RevisionKey,
+    assemble_events,
+    event_graph,
+)
 from second_brain.brief_feedback_store import (
     FeedbackChoice,
     FeedbackState,
@@ -579,7 +586,8 @@ class EventLinkRequest(BaseModel):
     relation: Literal["republish", "supports", "challenges", "detached"]
 
 
-def would_chain_links(db: Session, workspace_id: UUID, body: EventLinkRequest) -> bool:
+def would_chain_links(db: Session, workspace_id: UUID, body: EventLinkRequest,
+                      detached: frozenset[RevisionKey]) -> bool:
     member = body.member_source_id, body.member_revision_id
     anchor = body.anchor_source_id, body.anchor_revision_id
     link = EventLink
@@ -590,7 +598,8 @@ def would_chain_links(db: Session, workspace_id: UUID, body: EventLinkRequest) -
         link.member_source_id, link.member_revision_id, link.recorded_at.desc(), link.id.desc(),
     ).subquery()
     return db.scalar(select(current.c.member_revision_id).where(
-        current.c.relation != "detached", or_(
+        current.c.relation != "detached",
+        tuple_(current.c.member_source_id, current.c.member_revision_id).not_in(detached), or_(
             tuple_(current.c.member_source_id, current.c.member_revision_id) == anchor,
             tuple_(current.c.anchor_source_id, current.c.anchor_revision_id) == member,
         ),
@@ -635,7 +644,9 @@ def link_event(body: EventLinkRequest, db: Db, identity: MutationIdentity, reque
             if body.relation != "detached":
                 if uses_telegram_action(db, workspace, [member, anchor]):
                     raise HTTPException(409, "Link original publications; imported replies and forwards carry their own provenance")
-                if would_chain_links(db, workspace, body):
+                scope = set(db.scalars(select(Source.id).where(Source.workspace_id == workspace)))
+                detached = event_graph(db, workspace, snapshot, scope, now, now).detached
+                if would_chain_links(db, workspace, body, detached):
                     raise HTTPException(409, "Link each edition directly to the primary evidence")
             db.add(EventLink(workspace_id=workspace, recorded_at=now, **body.model_dump()))
             db.commit()

@@ -68,17 +68,23 @@ export function Navigator({ children }: PropsWithChildren) {
       const current = new URLSearchParams(window.location.search).get("view") ?? "inbox";
       const next = new URLSearchParams(to).get("view");
       const entrance = current === "inbox" && (next === "idea" || next === "capture-detail");
+      const parents = history.state?.groupingDepth;
+      const groupingDepth = next === "grouping" && current === "today" ? 1
+        : next === "grouping" && current === "grouping" && typeof parents === "number" ? parents + 1 : undefined;
       history.replaceState({
         ...history.state, focus: document.activeElement?.id, scroll: window.scrollY,
       }, "");
-      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0 }, "", to);
+      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0, groupingDepth }, "", to);
     }
     setLocation(to);
     setRestoring(false);
     window.scrollTo(0, 0);
   };
   const back = (fallback: string, sourceView: string) => {
-    if (history.state?.from === sourceView) history.back();
+    const depth = history.state?.groupingDepth;
+    const current = new URLSearchParams(window.location.search).get("view");
+    if (current === "grouping" && sourceView === "today" && typeof depth === "number" && depth > 0) history.go(-depth);
+    else if (history.state?.from === sourceView) history.back();
     else go(fallback);
   };
 
