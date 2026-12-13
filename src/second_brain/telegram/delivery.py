@@ -19,7 +19,7 @@ from second_brain.auth import (
     active_owner_session,
     lock_owner_session,
 )
-from second_brain.capture_models import Revision
+from second_brain.capture_models import PilotSourceGrant, Revision
 from second_brain.db import Db
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.ideas import IdeaView, idea_proposals, idea_view, readable_content, settings_for
@@ -102,6 +102,8 @@ def eligible_proposal(
     if idea is None:
         return None
     lock_source(db, idea.workspace_id, idea.source_id)
+    if db.get(PilotSourceGrant, (idea.workspace_id, idea.source_id)) is not None:
+        return None
     latest = db.scalar(idea_proposals(idea).limit(1))
     if latest is None or latest.version != proposal.version:
         return None
@@ -171,6 +173,10 @@ def reserve_delivery(
     query = select(PersonalBotDelivery).where(
         PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == config.bot_id,
         PersonalBotDelivery.state == "queued",
+        ~select(Idea.id).join(PilotSourceGrant, (PilotSourceGrant.workspace_id == Idea.workspace_id)
+                             & (PilotSourceGrant.source_id == Idea.source_id)).where(
+            Idea.workspace_id == PersonalBotDelivery.workspace_id, Idea.id == PersonalBotDelivery.idea_id,
+        ).exists(),
     )
     if snapshot is not None:
         query = query.where(operational_visible(snapshot, PersonalBotDelivery.queued_at, now=now))

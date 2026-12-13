@@ -115,3 +115,15 @@ uv run --frozen python -m second_brain.pilot_import --confirm-network-read --sel
 ```
 
 The import rechecks the receipt before opening Telegram and again before committing the local captures. The listing in Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.
+
+## Analyze one approved edition
+
+After authorizing processing of the selected post in OpenAI, provide its approved numeric message ID. The command uses the latest retained edition and the one approved project snapshot. It masks detected credentials and links in the model input. The original source link and any verified quotations remain available locally while their evidence is current.
+
+```shell
+uv run --frozen python -m second_brain.pilot_analysis --confirm-network-analysis --message-id <approved-message-id> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The command reserves tokens before sending. A confirmed local denial releases the reservation and permits an explicit retry. An uncertain outcome keeps the reservation and the attempt becomes ineligible for another request for that edition and project revision. Inspect the provider's usage record before any recovery action. A response with verified evidence and a current edition creates one proposal in Inbox. An edit, including an edit that leaves the text unchanged, makes an older proposal ineligible.
+
+The attempt ledger survives process restarts on the same database history. An older restore can rewind the attempt ledger and daily token total. Keep the pilot stopped after restoring a live database until the operator reconciles external usage and uncertain attempts and confirms a fresh approved scope. Pilot proposals use local Web review. Personal Telegram delivery still requires its own pilot acceptance check.

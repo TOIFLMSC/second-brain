@@ -115,12 +115,13 @@ def manual_selection(db: Session, lease: Lease) -> bool:
 
 def store_grounded(
     db: Session, revision: Revision, drafts: tuple[GroundedProposal, ...],
-    runtime: AnalysisRuntime, result: ProviderResult, request: AnalysisInput, lease: Lease,
-    config: JournalConfig, observations: dict[str, int],
-) -> None:
-    linked_update = lease.stage == LINKED_ANALYSIS
-    native_pdf = lease.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX)
-    generation = lease.generation if lease.stage == OCR_ANALYSIS else 0
+    provider_name: str, result: ProviderResult, request: AnalysisInput,
+    config: JournalConfig, observations: dict[str, int], *, stage: str = "prepare", job_generation: int = 0,
+) -> tuple[Proposal, ...]:
+    linked_update = stage == LINKED_ANALYSIS
+    native_pdf = stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX)
+    generation = job_generation if stage == OCR_ANALYSIS else 0
+    published = []
     for candidate in drafts:
         document_ordinals = sorted({
             evidence.document for evidence in candidate.fragments if evidence.document is not None
@@ -211,7 +212,7 @@ def store_grounded(
                 if revisit is not None and revisit.state == "constraint_active"
                 else "Новые данные требуют сверки с условием возврата."
             )
-        write_proposal(
+        proposal, _ = write_proposal(
             db, idea, version, revision_id=revision.id, policy_ref=revision.policy_ref,
             source_order=revision.source_order,
             text=ProposalText(
@@ -221,7 +222,7 @@ def store_grounded(
                 missing,
                 counterargument=None if reference_only else draft.counterargument,
                 uncertainty=None if reference_only else draft.uncertainty,
-                analysis_provider=runtime.provider.name, analysis_model=result.model, analysis_schema=SCHEMA_VERSION,
+                analysis_provider=provider_name, analysis_model=result.model, analysis_schema=SCHEMA_VERSION,
                 media_input=analysis_use(request) == "media_derived",
                 ocr_generation=published_ocr_generation,
                 revisit_state=revisit.state if revisit is not None else None,
@@ -254,6 +255,8 @@ def store_grounded(
             ocr_version=evidence.ocr.version if evidence.ocr else None,
             ocr_line=evidence.ocr.line if evidence.ocr else None,
         ) for index, evidence in enumerate(candidate.fragments, 1))
+        published.append(proposal)
+    return tuple(published)
 
 
 def analyze_lease(
@@ -554,7 +557,10 @@ def analyze_lease(
             return
         settled = settle_linked_batch(db, lease, evidence, pending, linked_batch) if linked_update else complete(db, lease)
         if settled:
-            store_grounded(db, revision, drafts, runtime, result, request, lease, config, observations)
+            store_grounded(
+                db, revision, drafts, runtime.provider.name, result, request, config, observations,
+                stage=lease.stage, job_generation=lease.generation,
+            )
 
 
 def settle_linked_batch(db: Session, lease: Lease, evidence: EvidenceRef, pending: set[str], reviewed: set[str]) -> bool:

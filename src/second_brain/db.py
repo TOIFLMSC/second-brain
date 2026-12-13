@@ -120,6 +120,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "linked_rechecks": "SELECT, INSERT, UPDATE (next_due, lease_key, lease_until, last_checked_at, outcome)",
         "analysis_budget": "SELECT, INSERT, UPDATE (total, background)",
+        "pilot_analysis_attempts": "SELECT, INSERT, UPDATE (attempt_id, state, proposal_id)",
         "decisions": "SELECT, INSERT",
         "decision_details": "SELECT, INSERT",
         "manual_capture_bindings": "SELECT, INSERT",

@@ -437,6 +437,10 @@ def inbox_candidates(
     proposal_evidence = aliased(Revision)
     capture_evidence = aliased(Revision)
     later_evidence = aliased(Revision)
+    pilot_proposal = select(PilotSourceGrant.source_id).where(
+        PilotSourceGrant.workspace_id == proposal_evidence.workspace_id,
+        PilotSourceGrant.source_id == proposal_evidence.source_id,
+    ).correlate(proposal_evidence).exists()
     ideas_query = (
         select(
             Idea.id.label("id"), Idea.source_id, Idea.project_id, Idea.document_id, Proposal.version,
@@ -471,7 +475,8 @@ def inbox_candidates(
         .where(Idea.workspace_id == workspace_id,
                tuple_(proposal_evidence.source_id, proposal_evidence.document_id).not_in(snapshot.document_denials),
                or_(ProposalContent.analysis_provider.is_(None), and_(
-                   Project.confirmed_revision == Idea.project_revision, ~material_change_after(proposal_evidence),
+                   Project.confirmed_revision == Idea.project_revision,
+                   ~material_change_after(proposal_evidence, exact=pilot_proposal),
                    ~ocr_superseded(ProposalContent),
                    ~obsolete_linked_documents(ProposalContent),
                )))

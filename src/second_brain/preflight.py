@@ -238,6 +238,20 @@ def inspect_database(
                     AND NOT has_any_column_privilege(rolname, 'public.capture_grants', 'INSERT,UPDATE')
                     AND NOT has_table_privilege(rolname, 'public.capture_sources', 'DELETE,TRUNCATE')
                     AND NOT has_any_column_privilege(rolname, 'public.capture_sources', 'INSERT,UPDATE')
+                    AND has_table_privilege(rolname, 'public.pilot_analysis_attempts', 'SELECT')
+                    AND has_table_privilege(rolname, 'public.pilot_analysis_attempts', 'INSERT')
+                    AND NOT has_table_privilege(rolname, 'public.pilot_analysis_attempts', 'UPDATE,DELETE,TRUNCATE')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY['attempt_id', 'state', 'proposal_id']) AS expected(name)
+                        WHERE NOT has_column_privilege(rolname, 'public.pilot_analysis_attempts', expected.name, 'UPDATE')
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'workspace_id', 'source_id', 'policy_ref', 'document_digest', 'source_order',
+                            'project_id', 'project_revision', 'approval_digest'
+                        ]) AS fixed(name)
+                        WHERE has_column_privilege(rolname, 'public.pilot_analysis_attempts', fixed.name, 'UPDATE')
+                    )
                     AND NOT EXISTS (
                         SELECT 1 FROM unnest(ARRAY[
                             'public.retention_approval_receipts', 'public.retention_sweep_receipts',

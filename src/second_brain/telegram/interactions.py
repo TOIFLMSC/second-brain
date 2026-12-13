@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.analysis.ocr_store import snapshots
-from second_brain.capture_models import Capture, ManualCaptureBinding, Revision
+from second_brain.capture_models import Capture, ManualCaptureBinding, PilotSourceGrant, Revision
 from second_brain.captures import PERSONAL_INPUT_HOST
 from second_brain.db import Project, ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
@@ -124,6 +124,8 @@ def load_context(
     if idea is None:
         return None
     lock_source(db, idea.workspace_id, idea.source_id)
+    if db.get(PilotSourceGrant, (idea.workspace_id, idea.source_id)) is not None:
+        return None
     journal, snapshot = checked_journal(db, config, idea.workspace_id)
     original = None
     if version != delivery.version:
@@ -621,7 +623,10 @@ def send_history(
     if action is None:
         return
     idea = db.get(Idea, (workspace_id, target.idea_id)) if target is not None else None
-    if target is not None and (idea is None or not lock_delivery_sources(db, delivery, idea.source_id)):
+    if target is not None and (
+        idea is None or not lock_delivery_sources(db, delivery, idea.source_id)
+        or db.get(PilotSourceGrant, (workspace_id, idea.source_id)) is not None
+    ):
         return
     context = load_context(db, config, delivery, effect.version)
     if context is None:

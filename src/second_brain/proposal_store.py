@@ -8,7 +8,7 @@ from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.ocr_models import OCRSnapshot
-from second_brain.capture_models import Job, RetiredJobStage, Revision
+from second_brain.capture_models import Job, PilotSourceGrant, RetiredJobStage, Revision
 from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
@@ -39,22 +39,23 @@ class ProposalText:
     media_input: bool = False
 
 
-def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:
+def material_change_after(revision: type[Revision], *, exact: bool | ColumnElement[bool] = False) -> ColumnElement[bool]:
     later = aliased(Revision)
-    known_change = select(later.id).where(
+    newer = select(later.id).where(
         later.workspace_id == revision.workspace_id, later.source_id == revision.source_id,
         later.document_id == revision.document_id, later.source_order > revision.source_order,
-        or_(later.digest != revision.digest, later.policy_ref != revision.policy_ref),
-    ).correlate(revision).exists()
-    return or_(known_change, positions_after(
+    )
+    if exact is not True:
+        newer = newer.where(or_(exact, later.digest != revision.digest, later.policy_ref != revision.policy_ref))
+    return or_(newer.correlate(revision).exists(), positions_after(
         revision.workspace_id, revision.source_id, revision.document_id, revision.source_order,
     ))
 
 
-def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_id: UUID) -> bool:
+def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_id: UUID, *, exact: bool = False) -> bool:
     return db.scalar(select(Revision.id).where(
         Revision.workspace_id == workspace_id, Revision.source_id == source_id, Revision.id == revision_id,
-        ~material_change_after(Revision),
+        ~material_change_after(Revision, exact=exact),
     )) is not None
 
 
@@ -107,9 +108,10 @@ def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent)
     if content.analysis_provider is None:
         return True
     project = db.get(Project, (idea.workspace_id, idea.project_id))
+    pilot = db.get(PilotSourceGrant, (content.workspace_id, content.source_id)) is not None
     return (
         project is not None and project.confirmed_revision == idea.project_revision
-        and current_evidence(db, idea.workspace_id, content.source_id, content.revision_id)
+        and current_evidence(db, idea.workspace_id, content.source_id, content.revision_id, exact=pilot)
         and db.scalar(select(ProposalContent.version).where(
             ProposalContent.workspace_id == content.workspace_id,
             ProposalContent.idea_id == content.idea_id,
