@@ -23,7 +23,7 @@ jobs:
 
   backend:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       db:
         image: postgres:17.12-bookworm
