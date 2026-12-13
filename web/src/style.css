@@ -29,7 +29,7 @@ button { cursor: pointer; }
 .masthead { background: var(--surface); border-bottom: 1px solid var(--rule); }
 .masthead-inner {
   max-width: 1440px; margin: auto; padding: 0 42px; min-height: 65px;
-  display: grid; grid-template-columns: minmax(170px, 1fr) max-content minmax(170px, 1fr);
+  display: grid; grid-template-columns: minmax(145px, 1fr) minmax(0, max-content) minmax(0, 1fr);
   align-items: center; gap: 20px;
 }
 .brand { color: var(--ink); font-family: Georgia, serif; font-size: 1.45rem; font-weight: bold; text-decoration: none; }
@@ -93,6 +93,28 @@ h3 { font-size: 1rem; }
 .source summary { cursor: pointer; color: var(--accent); font-weight: 650; min-height: 36px; padding-block: 6px; }
 .source blockquote { margin: 12px 0; }
 .source a { overflow-wrap: anywhere; }
+.brief-filters {
+  display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 24rem) auto;
+  max-width: 46rem; align-items: end; margin-bottom: 16px;
+}
+.brief-filters > .meta { margin: 0 0 10px; white-space: nowrap; }
+.brief-coverage { border-block: 1px solid var(--rule); padding: 8px 0; }
+.brief-coverage summary, .brief-sources summary { cursor: pointer; min-height: 44px; padding: 9px 0; font-weight: 650; }
+.brief-coverage summary > .meta { display: inline-block; margin: 0 0 0 10px; font-weight: 400; }
+.brief-coverage ul { margin: 5px 0 12px; padding-left: 1.4rem; overflow-wrap: anywhere; }
+.brief-coverage li + li { margin-top: 6px; }
+.brief-desk { border-top: 0; }
+.brief-card .lede { margin-top: 10px; }
+.brief-sources { margin-top: 18px; }
+.brief-sources ul { list-style: none; margin: 5px 0; padding: 0; }
+.brief-sources li { border-top: 1px solid var(--rule); padding-top: 4px; }
+.brief-sources .source-link, .brief-evidence .source-link { min-height: 44px; }
+.brief-evidence h2, .brief-evidence blockquote { overflow-wrap: anywhere; }
+.brief-evidence blockquote { margin: 13px 0; border-left: 2px solid #879c7c; padding-left: 12px; }
+@media (max-width: 760px) {
+  .brief-filters { grid-template-columns: minmax(0, 1fr); gap: 9px; }
+  .brief-filters > .meta { margin: 0; }
+}
 .source-link, .record-link { display: inline-flex; min-height: 32px; align-items: center; overflow-wrap: anywhere; }
 .origin { overflow-wrap: anywhere; }
 .preserve-lines { white-space: pre-wrap; overflow-wrap: anywhere; }

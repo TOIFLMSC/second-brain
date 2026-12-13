@@ -2,14 +2,14 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC
+from datetime import UTC, datetime
 from time import monotonic
 
 from telethon import errors, functions, types
 
 from second_brain.policy import AccessMode
 from second_brain.telegram.album import MAX_ALBUM_MEMBERS, AlbumProbe
-from second_brain.telegram.coverage import VerifiedRange
+from second_brain.telegram.coverage import VerifiedRange, VerifiedSnapshot
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
 from second_brain.telegram.mtproto_events import channel_id, decode_difference, decode_message
 from second_brain.telegram.normalize import (
@@ -220,11 +220,14 @@ class MtprotoDirectory:
         verified = observed = after
         updates: list[Update] = []
         has_more = False
+        snapshot = None
         try:
             for _ in range(MAX_PAGES):
+                requested_at = datetime.now(UTC)
                 response = await self.call(functions.updates.GetChannelDifferenceRequest(
                     address, types.ChannelMessagesFilterEmpty(), pts=verified, limit=PAGE_SIZE, force=False,
                 ))
+                received_at = datetime.now(UTC)
                 page = decode_difference(response, peer, verified, mode)
                 if not page.usable:
                     raise DirectoryError("unavailable")
@@ -232,6 +235,8 @@ class MtprotoDirectory:
                 observed = max(observed, page.observed)
                 verified = page.verified
                 if page.final:
+                    if verified == observed and requested_at <= received_at:
+                        snapshot = VerifiedSnapshot(requested_at, received_at, verified)
                     break
             else:
                 has_more = True
@@ -248,4 +253,4 @@ class MtprotoDirectory:
             raise
         proof = VerifiedRange(after, verified) if verified > after else None
         return ReadBatch(actual, generation, tuple(updates), verified=proof, observed_through=observed,
-                         track_transport=True, requested_after=after, has_more=has_more)
+                         track_transport=True, requested_after=after, has_more=has_more, snapshot=snapshot)

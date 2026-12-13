@@ -180,6 +180,7 @@ class Revision(Base):
     mode: Mapped[str] = mapped_column(String(16))
     origin: Mapped[str] = mapped_column(String(2048))
     local_only: Mapped[bool] = mapped_column(server_default=false())
+    telegram_topic_id: Mapped[int | None] = mapped_column(BigInteger)
     body: Mapped[str | None] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
 

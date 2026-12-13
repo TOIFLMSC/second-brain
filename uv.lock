@@ -641,6 +641,7 @@ dependencies = [
     { name = "pypdfium2" },
     { name = "sqlalchemy" },
     { name = "telethon" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "uvicorn" },
 ]
 
@@ -663,6 +664,7 @@ requires-dist = [
     { name = "pypdfium2", specifier = "==5.14.0" },
     { name = "sqlalchemy", specifier = ">=2.0,<2.1" },
     { name = "telethon", specifier = "==1.46.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2026.6" },
     { name = "uvicorn", specifier = ">=0.35,<1" },
 ]
 

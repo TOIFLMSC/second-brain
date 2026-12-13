@@ -9,10 +9,11 @@ from sqlalchemy import and_, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from second_brain.brief_models import TelegramVerifiedWindow
 from second_brain.capture_models import Capture, Cursor, Document, PendingAlbumMember
 from second_brain.captures import Envelope, capture, digest
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
-from second_brain.retention_access import positions_after
+from second_brain.retention_access import operational_expired, positions_after
 from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
 from second_brain.revocation_models import PublicationDeletionReceipt
 from second_brain.revoke import (
@@ -29,7 +30,7 @@ from second_brain.telegram.album_store import (
     remember_grouped_action,
     saturated_albums,
 )
-from second_brain.telegram.coverage import Coverage, VerifiedRange
+from second_brain.telegram.coverage import Coverage, VerifiedRange, VerifiedSnapshot
 from second_brain.telegram.models import TelegramAlbumPart, TelegramBinding, TelegramObservation
 from second_brain.telegram.normalize import (
     EventKind,
@@ -63,6 +64,7 @@ class ReadBatch:
     deletions_only: bool = False
     has_more: bool = False
     album_probe: AlbumProbe | None = None
+    snapshot: VerifiedSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,37 @@ class ReadResult:
     accepted: int = 0
     repeats: int = 0
     stopped: str | None = None
+
+
+def remember_verified_window(
+    db: Session, binding: TelegramBinding, batch: ReadBatch, coverage: Coverage, snapshot: JournalSnapshot, now: datetime,
+) -> None:
+    proof = batch.snapshot
+    after = batch.requested_after
+    if (
+        proof is None or not batch.track_transport or after is None
+        or batch.has_more or batch.album_probe is not None
+        or coverage.gap is not None or proof.position != coverage.through
+        or proof.position < after or proof.received_at > now
+    ):
+        return
+    key = binding.workspace_id, binding.source_id, binding.generation
+    window = db.get(TelegramVerifiedWindow, key)
+    if window is None:
+        # A first snapshot proves its position, but cannot date the older starting cursor.
+        db.add(TelegramVerifiedWindow(
+            workspace_id=key[0], source_id=key[1], generation=key[2], policy_ref=binding.policy_ref,
+            covered_from=proof.received_at, covered_until=proof.received_at, confirmed_pts=proof.position,
+        ))
+    elif operational_expired(snapshot, window.covered_from, now=now):
+        window.covered_from = window.covered_until = proof.received_at
+        window.confirmed_pts = proof.position
+    elif (
+        window.policy_ref == binding.policy_ref and window.confirmed_pts <= after
+        and window.covered_until <= proof.requested_at
+    ):
+        window.covered_until = proof.requested_at
+        window.confirmed_pts = proof.position
 
 
 def original_bindings(db: Session, workspace_id: UUID, batch: ReadBatch) -> dict[int, UUID]:
@@ -234,6 +267,7 @@ def remember_observation(
     *,
     duplicate: bool,
     provenance: str,
+    now: datetime,
 ) -> None:
     observation = db.get(TelegramObservation, (scope.workspace_id, scope.source_id, capture_id))
     origin_peer = changes.original.peer_id if changes.original else None
@@ -248,6 +282,7 @@ def remember_observation(
             observation.original_message_id = origin_message
             if observation.original_capture_id is None and original is not None:
                 observation.original_capture_id = original.id
+                observation.original_linked_at = now
         return
     if duplicate:
         # A4 and its observation were written together. A missing observation may have been purged.
@@ -261,6 +296,7 @@ def remember_observation(
             original_message_id=origin_message if original_source_id else None,
             original_source_id=original_source_id,
             original_capture_id=original.id if original else None,
+            original_linked_at=now if original else None,
             reply_to_message_id=reply_to,
         ).on_conflict_do_nothing(
             index_elements=["workspace_id", "source_id", "capture_id"]
@@ -504,7 +540,7 @@ def read_batch(
                 operation="analyze" if item.mode is AccessMode.ANALYZE else "reference",
                 note=SecretStr(item.text) if item.text is not None else None,
             ),
-            config, source_kind="telegram", delivery_provenance=provenance,
+            config, source_kind="telegram", telegram_topic_id=item.topic_id, delivery_provenance=provenance,
             photos=(item.photo,) if item.photo is not None else (),
             pdfs=(item.pdf,) if item.pdf is not None else (),
         )
@@ -518,7 +554,7 @@ def read_batch(
             original_source_id, original = read_original(db, config, workspace_id, originals, item.original)
             remember_observation(
                 db, item, scope, result.capture_id, original_source_id, original,
-                duplicate=duplicate, provenance=provenance,
+                duplicate=duplicate, provenance=provenance, now=now,
             )
             if item.grouped_id is not None:
                 receipt = db.get(Capture, (workspace_id, source_id, result.capture_id))
@@ -547,4 +583,6 @@ def read_batch(
     cursor.unsettled_albums = unsettled or None
     if cursor.album_attempts:
         cursor.album_attempts = {group: key for group, key in cursor.album_attempts.items() if group in unsettled} or None
+    if not unsettled:
+        remember_verified_window(db, binding, batch, coverage, snapshot, now)
     return ReadResult(coverage, accepted, repeats)

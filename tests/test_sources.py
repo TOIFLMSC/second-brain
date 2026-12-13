@@ -172,6 +172,30 @@ def test_reader_bridge_only_fetches_a_registered_scope_with_a_current_grant(capt
         assert client.get(f"/sources/{source['id']}/preview", headers=headers).json()["items"][0]["body"] is None
 
 
+def test_manual_reconciliation_observes_fresh_remote_pts(capture_context, sources, monkeypatch):
+    _, _, adapter = sources
+    adapter.options = replace(OPTIONS, start_after=70)
+    source = register(sources)
+    grant(capture_context, source["id"], "reference")
+    observed = 72
+
+    def reconcile(rule, peer, generation, after, *, mode):
+        assert after == 70
+        return ReadBatch(
+            peer, generation, (), observed_through=observed, track_transport=True, requested_after=after,
+        )
+
+    monkeypatch.setattr(adapter, "reconcile", reconcile)
+    for remote, observed, highest in ((80, 72, "80"), (75, 82, "82"), (74, 74, "82")):
+        adapter.options = replace(OPTIONS, start_after=remote)
+        response = change(sources, source, "coverage")
+        assert response.status_code == 200, response.text
+        coverage = response.json()["coverage"]
+        assert coverage["through"] == "70"
+        assert coverage["highest_seen"] == highest
+        assert coverage["gap_after"] == "70" and coverage["gap_through"] == highest
+
+
 def test_transport_advances_past_an_unsettled_album(capture_context, sources, monkeypatch):
     client, _, adapter = sources
     adapter.options = replace(OPTIONS, start_after=70)

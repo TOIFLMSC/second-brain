@@ -589,6 +589,8 @@ def reconcile_binding(
         reason = access_reason(rule, kind, replace(found, peer=batch.peer)) or "peer_mismatch"
         apply_access_check(db, settings, workspace_id, source_id, generation, previous, reason)
         raise HTTPException(409, "Check public access before reconciling this source")
+    if receive is None and found.start_after is not None and 0 < found.start_after <= 2**31 - 1:
+        batch = replace(batch, observed_through=max(found.start_after, batch.observed_through or 0))
     try:
         outcome = read_batch(
             db, workspace_id, source_id, settings.revocations,

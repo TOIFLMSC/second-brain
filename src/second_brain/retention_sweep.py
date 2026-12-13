@@ -27,6 +27,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.brief_models import TelegramVerifiedWindow
 from second_brain.capture_models import (
     Capture,
     Document,
@@ -306,6 +307,10 @@ def sweep_source(db: Session, source: Source, snapshot: JournalSnapshot, *, now:
     derived = expired_revisions(source, snapshot, "derived", now)
     media_derived = expired_revisions(source, snapshot, "media_derived", now)
     workspace_id, source_id = source.workspace_id, source.id
+    db.execute(delete(TelegramVerifiedWindow).where(
+        TelegramVerifiedWindow.workspace_id == workspace_id, TelegramVerifiedWindow.source_id == source_id,
+        ~operational_visible(snapshot, TelegramVerifiedWindow.covered_from, now=now),
+    )).close()
     retire_proposals(db, source, derived, media)
     retired_jobs = (
         Job.workspace_id == workspace_id, Job.source_id == source_id,

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
-import type { AnchorHTMLAttributes, PropsWithChildren } from "react";
+import type { ComponentPropsWithRef, PropsWithChildren } from "react";
 import { withQuery } from "./api";
 
 type Values = Record<string, string | number | undefined | null>;
@@ -10,6 +10,7 @@ export function locationFor(view: string, values: Values = {}) {
 
 type Navigation = {
   location: string;
+  restoring: boolean;
   back: (fallback: string, sourceView: string) => void;
   go: (to: string, replace?: boolean) => void;
 };
@@ -44,7 +45,12 @@ export function Navigator({ children }: PropsWithChildren) {
       const ready = current === "inbox" ? ".inbox-list [data-page-ready], .login"
         : "[data-page-ready], .login";
       if (!target && !document.querySelector(ready)) return;
-      if (target) target.focus({ preventScroll: true });
+      if (target) {
+        for (let details = target.closest("details"); details; details = details.parentElement?.closest("details") ?? null) {
+          details.open = true;
+        }
+        target.focus({ preventScroll: true });
+      }
       else focusMain();
       window.scrollTo(0, typeof scroll === "number" ? scroll : 0);
       setRestoring(false);
@@ -76,7 +82,7 @@ export function Navigator({ children }: PropsWithChildren) {
     else go(fallback);
   };
 
-  return <NavigationContext.Provider value={{ location, back, go }}>{children}</NavigationContext.Provider>;
+  return <NavigationContext.Provider value={{ location, restoring, back, go }}>{children}</NavigationContext.Provider>;
 }
 
 export function useNavigation() {
@@ -92,7 +98,7 @@ export function usePageFocus() {
 
 export function Link({
   href = "", onClick, ...rest
-}: AnchorHTMLAttributes<HTMLAnchorElement>) {
+}: ComponentPropsWithRef<"a">) {
   const { go } = useNavigation();
   return <a {...rest} href={href} onClick={(event) => {
     onClick?.(event);

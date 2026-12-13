@@ -1,0 +1,11 @@
+# Daily brief
+
+Use **Сегодня** in Web to choose a calendar day and a confirmed project. Open a finding to see the proposed check, the reason it is timely and its evidence. An evidence link identifies the edition in the brief, and the original publication opens separately. The proposal link opens the exact version from the card.
+
+With an owner session, `GET /brief?day=2026-03-08&timezone=Europe%2FMoscow` returns the cards, source coverage and the observation cutoff. `timezone` accepts an IANA zone. The calendar day runs between the two local midnights. Use `project_id` or repeat `source_id` to narrow the view. If a smaller `limit` yields `next_cursor`, pass it back with the same filters and session. The reading cutoff is pinned across pages and access is checked again. The brief presents up to three events and up to two per project.
+
+Forwarded copies from feeds count as republications when the exact original is available. Copies selected in a collection and their independent comments have separate counts. Sources with a reference grant can contribute a link without a quote. Revoking or expiring an edition changes the evidence and can remove a card.
+
+The owner can classify two analyzed editions through `POST /brief/links`, with the session CSRF header. Supply an action UUID in `id`, the `member_source_id`, `member_revision_id`, `anchor_source_id`, `anchor_revision_id` and a `relation` of `republish`, `supports`, `challenges` or `detached`. Link original publications directly to primary evidence. Imported comments and forwards carry their own provenance. Retrying the same action returns its receipt. A new `detached` action separates a member. When the latest anchor is no longer available, a superseded action cannot restore the relationship.
+
+Coverage describes allowed Telegram sources. A full day requires a recent, uninterrupted, actively verified interval that spans both midnights under the current source generation. Reconciliation can confirm a period with zero new publications. An open gap, unsettled album, pause, expired proof or unavailable source prevents full coverage. The operations retention window limits how long coverage remains visible. A brief may still have cards from retained evidence when coverage is incomplete.

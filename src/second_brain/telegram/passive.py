@@ -34,6 +34,7 @@ from second_brain.telegram.reader import CoverageChanged, ReadBatch, read_batch
 
 logger = logging.getLogger(__name__)
 REFRESH_SECONDS = 30
+COVERAGE_CHECK_SECONDS = 15 * 60
 MAX_ENVELOPES = 256
 
 
@@ -135,7 +136,7 @@ class PushBatch:
 
 def read_target(
     db: Session, settings: Settings, adapter: SourceDirectory, target: Target,
-    pushed: PushBatch | None,
+    pushed: PushBatch | None, *, verify_quiet: bool = False,
 ) -> bool:
     album_retry = False
 
@@ -164,7 +165,7 @@ def read_target(
             return None
         hinted_through = pushed.gap_through if pushed is not None else None
         remote = max(found.start_after or after, hinted_through or after)
-        if remote <= after:
+        if remote <= after and not verify_quiet:
             return None
         batch = adapter.reconcile(rule, found.peer, target.generation, after, mode=mode)
         has_more = batch.has_more
@@ -287,6 +288,7 @@ class PassiveReader:
             with self.factory() as db:
                 return read_target(
                     db, self.settings, adapter, target, PushBatch(updates) if updates is not None else None,
+                    verify_quiet=updates is None,
                 )
         except HTTPException as exc:
             return exc.status_code in (409, 503)
@@ -309,6 +311,7 @@ class PassiveReader:
         current: set[Target] = set()
         retry: set[Target] = set()
         refresh_at = 0.0
+        coverage_at = 0.0
         retry_deletions_at = 0.0
         while not self.stopping:
             self.wake.clear()
@@ -328,7 +331,13 @@ class PassiveReader:
                     for target in selected:
                         routes[target.peer.id].append(target)
                     self.routes = {peer: tuple(targets) for peer, targets in routes.items()}
-                    recover = selected if recover_all or not self.routes_available else (selected - current) | (selected & retry)
+                    check_coverage = monotonic() >= coverage_at
+                    if check_coverage:
+                        coverage_at = monotonic() + COVERAGE_CHECK_SECONDS
+                    recover = (
+                        selected if recover_all or check_coverage or not self.routes_available
+                        else (selected - current) | (selected & retry)
+                    )
                     self.routes_available = True
                     current = selected
                     retry.clear()
