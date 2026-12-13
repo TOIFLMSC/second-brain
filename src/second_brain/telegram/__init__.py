@@ -1,0 +1,1 @@
+"""Telegram source ingestion boundaries."""
