@@ -10,6 +10,7 @@ import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
 import { AddSource, Sources } from "./Sources";
 import { Today } from "./Today";
+import { BriefFeedbackHistory } from "./BriefFeedback";
 import { BriefSchedule } from "./BriefSchedule";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
@@ -62,6 +63,7 @@ function App() {
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
     : view === "schedule" ? "telegram"
+    : view === "feedback-history" ? "today"
     : ["sources", "source", "source-add"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
@@ -131,6 +133,9 @@ function App() {
         {view === "journal" && <DecisionJournal key={location} query={query} />}
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {view === "today" && <Today key={location} query={query} />}
+        {view === "feedback-history" && <BriefFeedbackHistory key={location} home={locationFor("today", {
+          day: query.get("day"), project: query.get("project"),
+        })} />}
         {view === "schedule" && <BriefSchedule key={location} query={query} />}
         {(view === "sources" || view === "source") && <Sources key={location} id={view === "source" ? id : ""} />}
         {view === "source-add" && <AddSource key={location} />}

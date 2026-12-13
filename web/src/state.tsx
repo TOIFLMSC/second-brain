@@ -24,13 +24,13 @@ export function useClient() {
 
 type Load<T> = { state: "loading" } | { state: "ready"; data: T } | { state: "error"; error: unknown };
 
-export function useLoad<T>(path: string) {
+export function useLoad<T>(path: string, keepPrevious = false) {
   const { expire } = useClient();
   const [revision, retry] = useState(0);
   const [result, setResult] = useState<Load<T>>({ state: "loading" });
   useEffect(() => {
     const controller = new AbortController();
-    setResult({ state: "loading" });
+    if (!keepPrevious) setResult({ state: "loading" });
     request<T>(path, { signal: controller.signal }).then(
       (data) => { if (!controller.signal.aborted) setResult({ state: "ready", data }); },
       (error: unknown) => {
@@ -40,7 +40,7 @@ export function useLoad<T>(path: string) {
       },
     );
     return () => controller.abort();
-  }, [path, revision, expire]);
+  }, [path, revision, expire, keepPrevious]);
   return { ...result, retry: () => retry((value) => value + 1) };
 }
 

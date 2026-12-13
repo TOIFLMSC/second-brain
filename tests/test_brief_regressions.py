@@ -24,9 +24,13 @@ def test_unchanged_edition_preserves_proposal_but_return_after_change_does_not(d
     note = "Evidence for synthetic edition 1."
     same = send(decision_context, source_order=2, delivery_key="same", note=note)
     assert same.status_code == 201 and same.json()["status"] == "unchanged"
-    [current] = overview(decision_context)["cards"]
+    current_view = overview(decision_context)
+    [current] = current_view["cards"]
     assert current["proposal_id"] == original["proposal_id"] == proposal["proposal_id"]
     assert current["event_id"] == original["event_id"] and current["publication_count"] == 1
+    exact = overview(decision_context, idea_id=current["idea_id"], version=current["version"],
+                     selected_as_of=current_view["as_of"])["selected_card"]
+    assert exact == current
     assert send(decision_context, source_order=3, delivery_key="changed", note="Different").status_code == 201
     assert send(decision_context, source_order=4, delivery_key="back", note=note).status_code == 201
     assert overview(decision_context)["cards"] == []

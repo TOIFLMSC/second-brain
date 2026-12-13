@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.redaction import redacted
 from second_brain.brief import BriefCursor, BriefView, build_brief, day_bounds
+from second_brain.brief_feedback_store import feedback_sequence
 from second_brain.brief_models import BriefRun, BriefSchedule
 from second_brain.brief_schedule import lock_schedule, pairing_matches
 from second_brain.brief_windows import POLL_CONTINUITY, PollWindow, reserve_window
@@ -129,6 +130,8 @@ def _send_reserved_brief(
                 with db.no_autoflush:
                     if db.scalar(select(func.pg_backend_pid())) != backend:
                         raise RunUnavailable("The scheduled release transaction changed")
+                    if feedback_sequence(db, workspace) != view.feedback_revision:
+                        raise RunUnavailable("Feedback changed before the scheduled release")
                 instant = clock()
                 if (
                     not due_at <= instant <= due_at + POLL_CONTINUITY

@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { withQuery } from "./api";
 import type { Project } from "./api";
+import { BriefFeedback } from "./BriefFeedback";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad } from "./state";
 
@@ -27,6 +28,7 @@ type Evidence = {
   origin: string;
   role: keyof typeof evidenceLabel;
   excerpt: string | null;
+  returned_after_feedback: boolean;
 };
 
 type Card = {
@@ -52,9 +54,11 @@ type Coverage = {
 };
 
 type Brief = {
+  as_of: string;
   coverage_complete: boolean;
   coverage: Coverage[];
   cards: Card[];
+  selected_card: Card | null;
 };
 
 function evidenceId(row: Evidence) {
@@ -91,6 +95,11 @@ export function Today({ query }: { query: URLSearchParams }) {
   const day = query.get("day") || today;
   const project = query.get("project");
   const event = query.get("event");
+  const idea = query.get("idea");
+  const version = query.get("version");
+  const asOf = query.get("as_of");
+  const [heldCard, setHeldCard] = useState<Pick<Card, "idea_id" | "version"> | null>(null);
+  const focused = Boolean(event || idea);
   const source = query.get("source");
   const revision = query.get("revision");
   const returning = query.get("evidence") === "1";
@@ -100,23 +109,32 @@ export function Today({ query }: { query: URLSearchParams }) {
   const filters = { day, project };
   const home = locationFor("today", filters);
   const projects = useLoad<Project[]>("/projects");
-  const result = useLoad<Brief>(withQuery("/brief", { day, timezone, project_id: project }));
+  const result = useLoad<Brief>(withQuery("/brief", {
+    day, timezone, project_id: project, event_id: event,
+    idea_id: idea ?? heldCard?.idea_id, version: version ?? heldCard?.version, selected_as_of: asOf,
+  }), true);
   const current = result.state === "ready"
-    ? event ? result.data.cards.find((item) => item.event_id === event) : result.data.cards[0]
+    ? focused ? result.data.selected_card ?? undefined
+      : heldCard ? result.data.selected_card ?? result.data.cards.find((card) => card.idea_id === heldCard.idea_id && card.version === heldCard.version)
+      : result.data.cards[0]
     : undefined;
   const selected = current?.evidence.find((item) => item.source_id === source && item.revision_id === revision);
   const ready = result.state === "ready";
 
   useEffect(() => {
-    if (!ready || !event || restoreOnMount.current) return;
+    if (!ready || !focused || restoreOnMount.current) return;
     if (returning && evidenceLink.current) evidenceLink.current.focus({ preventScroll: true });
     else title.current?.focus({ preventScroll: true });
-  }, [ready, event, source, revision, returning]);
+  }, [ready, focused, source, revision, returning]);
 
-  const eventUrl = (id: string) => locationFor("today", { ...filters, event: id });
+  const cutoff = result.state === "ready" ? result.data.as_of : null;
+  const cardRoute = (item: Card, anchor = asOf ?? cutoff) => ({
+    ...filters, event: item.event_id, idea: item.idea_id, version: item.version,
+    as_of: anchor,
+  });
   if (source || revision) {
     const destination = current ? locationFor("today", {
-      ...filters, event: current.event_id, evidence: 1, returnSource: source, returnRevision: revision,
+      ...cardRoute(current), evidence: 1, returnSource: source, returnRevision: revision,
     }) : home;
     return <section className="stack brief-evidence" aria-labelledby="detail-title">
       {result.state === "loading" && <Page title="Основание карточки" />}
@@ -143,8 +161,12 @@ export function Today({ query }: { query: URLSearchParams }) {
   }
 
   return <section aria-labelledby="page-title">
-    <Page title="Сегодня" action={<Link className="source-link" id="brief-schedule-link"
-      href={locationFor("schedule", filters)}>Расписание обзора</Link>} />
+    <Page title="Сегодня" action={<div className="actions">
+      <Link className="source-link" id="brief-feedback-history-link" href={locationFor("feedback-history", filters)}>
+        История обратной связи
+      </Link>
+      <Link className="source-link" id="brief-schedule-link" href={locationFor("schedule", filters)}>Расписание обзора</Link>
+    </div>} />
     <div className="form brief-filters">
       <div className="field"><label htmlFor="brief-day">День обзора</label>
       <input id="brief-day" type="date" value={day} max={today}
@@ -166,20 +188,20 @@ export function Today({ query }: { query: URLSearchParams }) {
       error={result.error} retry={result.retry} />}
     {result.state === "ready" && <div data-page-ready>
       <CoverageStatus brief={result.data} />
-      {event && !current && <section className="state-box">
+      {focused && !current && <section className="state-box">
         <h2 id="detail-title" ref={title} tabIndex={-1}>Карточка недоступна</h2>
         <Link href={home} className="link-button secondary">К обзору</Link>
       </section>}
-      {!current && !event && <section className="state-box">
+      {!current && !focused && <section className="state-box">
         <h2>{result.data.coverage_complete ? "По проверенным источникам новых сигналов нет" : "Карточек пока нет"}</h2>
         {!result.data.coverage_complete && <p>Часть источников могла остаться непрочитанной.</p>}
       </section>}
-      {current && <div className={"split brief-desk" + (event ? " reading" : "")}>
+      {current && <div className={"split brief-desk" + (focused ? " reading" : "")}>
         <section className="inbox-list" aria-label="Находки дня">
           <ul className="items">
             {result.data.cards.map((item) => <li key={item.event_id}>
-              <Link id={"brief-event-" + item.event_id} className="item" href={eventUrl(item.event_id)}
-                aria-current={current.event_id === item.event_id ? "true" : undefined}>
+              <Link id={"brief-event-" + item.event_id} className="item" href={locationFor("today", cardRoute(item, cutoff))}
+                aria-current={current.idea_id === item.idea_id && current.version === item.version ? "true" : undefined}>
                 <span className="item-title">{item.title}</span>
                 <span className="item-meta">{item.project_name}</span>
               </Link>
@@ -211,19 +233,30 @@ export function Today({ query }: { query: URLSearchParams }) {
             <ul>{current.evidence.map((row) => {
               const exact = query.get("returnSource") === row.source_id && query.get("returnRevision") === row.revision_id;
               return <li key={evidenceId(row)}>
-                <span className="meta">{evidenceLabel[row.role]}</span>
+                <span className="meta">{evidenceLabel[row.role]}{row.returned_after_feedback && " · Новое основание"}</span>
                 <Link id={evidenceId(row)} ref={exact ? evidenceLink : undefined} className="source-link"
                   href={locationFor("today", {
-                    ...filters, event: current.event_id, source: row.source_id, revision: row.revision_id,
+                    ...cardRoute(current), source: row.source_id, revision: row.revision_id,
                   })}>{sourceName(row, result.data.coverage)}</Link>
               </li>;
             })}</ul>
           </details>
           <div className="case-actions">
             <Link className="link-button secondary" href={locationFor("idea", {
-              id: current.idea_id, version: current.version, from: "today", ...filters, event: current.event_id,
+              ...cardRoute(current), id: current.idea_id, from: "today",
             })}>Открыть предложение</Link>
           </div>
+          <BriefFeedback key={`${current.idea_id}/${current.version}`} idea={current.idea_id} version={current.version}
+            timezone={timezone} onOpen={() => { if (!focused) setHeldCard({ idea_id: current.idea_id, version: current.version }); }}
+            onClose={() => {
+              setHeldCard(null);
+              if (!focused && current.idea_id !== result.data.cards[0]?.idea_id) document.getElementById("page-title")?.focus();
+            }}
+            onChanged={result.retry} onUpdatedCard={(latestVersion) => {
+              const target = locationFor("today", { day: today, project, idea: current.idea_id, version: latestVersion });
+              if (target === window.location.search) result.retry();
+              else go(target);
+            }} />
         </article>
       </div>}
     </div>}

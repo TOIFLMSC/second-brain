@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     String,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -133,3 +134,35 @@ class BriefRestoreFence(Base):
 
     workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
     blocked_through: Mapped[date] = mapped_column(Date)
+
+
+class BriefFeedback(Base):
+    __tablename__ = "brief_feedback"
+    __table_args__ = (
+        CheckConstraint("sequence > 0 AND version > 0", name="brief_feedback_versions"),
+        CheckConstraint(
+            "action IN ('known', 'not_project', 'tried', 'later', 'feed', 'undo') "
+            "AND (action = 'undo') = (undo_id IS NOT NULL) "
+            "AND (action = 'later' OR return_at IS NULL)", name="brief_feedback_action",
+        ),
+        Index("uq_brief_feedback_sequence", "workspace_id", "sequence", unique=True),
+        Index("uq_brief_feedback_undo", "workspace_id", "undo_id", unique=True),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(12))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    event_id: Mapped[UUID]
+    idea_id: Mapped[UUID]
+    version: Mapped[int]
+    project_id: Mapped[UUID]
+    source_id: Mapped[UUID]
+    document_id: Mapped[UUID]
+    feed_id: Mapped[UUID]
+    basis: Mapped[list[str]] = mapped_column(JSONB)
+    check_digest: Mapped[str | None] = mapped_column(String(64))
+    undo_id: Mapped[UUID | None]
+    return_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
