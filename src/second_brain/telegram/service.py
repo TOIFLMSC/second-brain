@@ -10,7 +10,7 @@ from typing import Annotated
 from uuid import UUID
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,6 +27,14 @@ from second_brain.settings import Settings
 from second_brain.sources import reconcile_binding
 from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.bridge import KEY_HEADER, SOURCE, Bridge
+from second_brain.telegram.catalog import (
+    CatalogError,
+    CatalogPage,
+    CatalogRequest,
+    TelegramCatalog,
+    TopicsPage,
+    TopicsRequest,
+)
 from second_brain.telegram.directory import (
     MAX_TOPIC_ID,
     DirectoryError,
@@ -135,6 +143,7 @@ class ReconcileRequest(BaseModel):
 
 def build_reader(
     settings: Settings, bridge: Bridge, directory: SourceDirectory | None = None, *, passive: bool = False,
+    catalog: TelegramCatalog | None = None,
 ) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -161,6 +170,7 @@ def build_reader(
                 mtproto = MtprotoDirectory(rpc, user.id)
                 adapter = LoopDirectory(mtproto, asyncio.get_running_loop())
                 app.state.directory = adapter
+                app.state.catalog = TelegramCatalog(mtproto)
                 task = asyncio.create_task(background.run(adapter)) if background is not None else None
                 media = MtprotoMedia(mtproto, client)
                 media_tasks = []
@@ -195,6 +205,7 @@ def build_reader(
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.directory = directory
+    app.state.catalog = catalog
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
 
     def authenticate(key: Annotated[str, Header(alias=KEY_HEADER)] = "") -> None:
@@ -207,6 +218,12 @@ def build_reader(
             raise DirectoryError("unavailable")
         return adapter
 
+    def active_catalog() -> TelegramCatalog:
+        adapter: TelegramCatalog | None = app.state.catalog
+        if app.state.directory is None or adapter is None:
+            raise CatalogError(503, "telegram_session_unavailable")
+        return adapter
+
     @app.exception_handler(RequestValidationError)
     async def invalid_input(_: Request, __: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": "Invalid request"})
@@ -214,6 +231,13 @@ def build_reader(
     @app.exception_handler(DirectoryError)
     async def directory_error(_: Request, exc: DirectoryError) -> JSONResponse:
         return JSONResponse(status_code=503, content={"reason": exc.reason})
+
+    @app.exception_handler(CatalogError)
+    async def catalog_error(_: Request, exc: CatalogError) -> JSONResponse:
+        headers = {"Cache-Control": "no-store"}
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(exc.retry_after)
+        return JSONResponse(status_code=exc.status, content={"detail": exc.detail()}, headers=headers)
 
     @app.exception_handler(JournalUnavailable)
     async def revocation_unavailable(_: Request, __: JournalUnavailable) -> JSONResponse:
@@ -227,6 +251,16 @@ def build_reader(
             else adapter.resolve(body.username, topic_id=body.topic_id)
         )
         return JSONResponse(SOURCE.dump_python(found, mode="json"))
+
+    @app.post("/catalog", dependencies=[Depends(authenticate)])
+    async def catalog_page(body: CatalogRequest, response: Response) -> CatalogPage:
+        response.headers["Cache-Control"] = "no-store"
+        return await active_catalog().page(body)
+
+    @app.post("/catalog/topics", dependencies=[Depends(authenticate)])
+    async def topics_page(body: TopicsRequest, response: Response) -> TopicsPage:
+        response.headers["Cache-Control"] = "no-store"
+        return await active_catalog().topics(body)
 
     @app.post("/reconcile", dependencies=[Depends(authenticate)])
     def reconcile(body: ReconcileRequest) -> JSONResponse:

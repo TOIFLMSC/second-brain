@@ -30,6 +30,11 @@ MAX_PAGES = 4
 TRANSPORT_COOLDOWN_SECONDS = 60
 
 
+def public_usernames(channel: types.Channel) -> tuple[str, ...]:
+    primary = (channel.username,) if channel.username else ()
+    return (*primary, *(alias.username for alias in channel.usernames or () if alias.active))
+
+
 class MtprotoDirectory:
     def __init__(self, rpc: Rpc, account_id: int) -> None:
         self.rpc = rpc
@@ -75,9 +80,7 @@ class MtprotoDirectory:
         for channel in resolved.chats:
             if not isinstance(channel, types.Channel) or channel.id != resolved.peer.channel_id or channel.min:
                 continue
-            names = {alias.username.casefold() for alias in channel.usernames or () if alias.active}
-            if channel.username:
-                names.add(channel.username.casefold())
+            names = {name.casefold() for name in public_usernames(channel)}
             if canonical in names and bool(channel.broadcast) != bool(channel.megagroup) and not channel.monoforum:
                 return channel
         raise DirectoryError("not_public")

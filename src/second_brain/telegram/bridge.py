@@ -11,6 +11,13 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from second_brain.backup import read_key
+from second_brain.telegram.catalog import (
+    CatalogError,
+    CatalogPage,
+    CatalogRequest,
+    TopicsPage,
+    TopicsRequest,
+)
 from second_brain.telegram.directory import DirectoryError, ResolvedSource
 
 KEY_HEADER = "X-Second-Brain-Reader-Key"
@@ -74,6 +81,32 @@ class RemoteDirectory:
         except (httpx.HTTPError, TypeError, ValueError):
             pass
         raise DirectoryError("unavailable")
+
+    def catalog_page(self, body: CatalogRequest) -> CatalogPage:
+        return CatalogPage.model_validate(self.catalog_post("/catalog", body.model_dump(exclude_none=True)))
+
+    def catalog_topics(self, body: TopicsRequest) -> TopicsPage:
+        return TopicsPage.model_validate(self.catalog_post("/catalog/topics", body.model_dump(exclude_none=True)))
+
+    def catalog_post(self, endpoint: str, payload: dict[str, object]) -> dict[str, Any]:
+        try:
+            status, result = self.post(endpoint, payload)
+        except (httpx.HTTPError, TypeError, ValueError):
+            raise CatalogError(503, "telegram_session_unavailable") from None
+        if status == 200:
+            return result
+        detail = result.get("detail")
+        if status == 429 and isinstance(detail, dict):
+            retry = detail.get("retry_after")
+            if type(retry) is int and retry > 0:
+                raise CatalogError(429, "telegram_rate_limited", retry_after=retry)
+        if status == 409:
+            raise CatalogError(409, "stale_catalog_cursor")
+        if status == 404 and isinstance(detail, dict) and detail.get("code") == "telegram_catalog_source_unavailable":
+            raise CatalogError(404, "telegram_catalog_source_unavailable")
+        if isinstance(detail, dict) and detail.get("code") == "telegram_session_unavailable":
+            raise CatalogError(503, "telegram_session_unavailable")
+        raise CatalogError(503, "telegram_catalog_unavailable")
 
     def reconcile_registered(self, workspace_id: UUID, source_id: UUID, generation: int) -> dict[str, Any]:
         try:
