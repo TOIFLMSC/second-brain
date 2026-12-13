@@ -2,13 +2,24 @@
 
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property
+from hashlib import sha256
+from itertools import pairwise
 from json import dumps, loads
 from pathlib import Path
 from uuid import UUID, uuid4
+
+from second_brain.retention_policy import (
+    RemovalKey,
+    RemovalReceipt,
+    RetentionApproval,
+    RetentionConflict,
+    RetentionRules,
+)
 
 
 class JournalUnavailable(RuntimeError):
@@ -56,6 +67,36 @@ class JournalSnapshot:
     deletions: tuple[PublicationDeletion, ...] = ()
     document_denials: frozenset[tuple[UUID, UUID]] = frozenset()
     album_denials: frozenset[tuple[str, int, int]] = frozenset()
+    retention: tuple[RetentionApproval, ...] = ()
+    removals: tuple[RemovalReceipt, ...] = ()
+
+    @cached_property
+    def removed(self) -> frozenset[RemovalKey]:
+        return frozenset(receipt.key for receipt in self.removals)
+
+    @cached_property
+    def observation_ages(self) -> dict[RemovalKey, datetime]:
+        return {
+            entry.key: entry.observed_at for entry in self.removals
+            if entry.key.kind in ("observation", "album_observation")
+        }
+
+    @cached_property
+    def removal_bounds(self) -> dict[tuple[UUID, str, str], int]:
+        bounds: dict[tuple[UUID, str, str], int] = {}
+        for receipt in self.removals:
+            key = receipt.key
+            identity = key.source_id, key.kind, key.digest
+            bounds[identity] = max(bounds.get(identity, 0), key.position)
+        return bounds
+
+    def removals_digest(self, epoch: int) -> str:
+        rows = [
+            (entry.epoch, entry.receipt_id.hex, entry.key.source_id.hex, entry.key.kind, entry.key.digest,
+             entry.key.position, entry.observed_at.isoformat())
+            for entry in self.removals if entry.epoch <= epoch
+        ]
+        return sha256(dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -132,6 +173,10 @@ class Journal:
         entries = "SELECT epoch, receipt_id FROM tombstones"
         if self._has_deletions(conn):
             entries += " UNION ALL SELECT epoch, receipt_id FROM publication_deletions"
+        if self._has_retention(conn):
+            entries += " UNION ALL SELECT epoch, receipt_id FROM retention_approvals"
+        if self._has_removals(conn):
+            entries += " UNION ALL SELECT epoch, receipt_id FROM retention_removals"
         count, epochs, receipts, newest = conn.execute(
             f"SELECT COUNT(*), COUNT(DISTINCT epoch), COUNT(DISTINCT receipt_id), MAX(epoch) FROM ({entries})"
         ).fetchone()
@@ -154,7 +199,9 @@ class Journal:
                     "SELECT peer_kind, peer_id, message_id, grouped_ids, receipt_id, epoch, revoked_at, standalone "
                     "FROM publication_deletions ORDER BY epoch"
                 )) if self._has_deletions(conn) else ()
-                return JournalSnapshot(epoch, entries, deletions=deletions)
+                retention = self._retention_approvals(conn)
+                removals = self._retention_removals(conn)
+                return JournalSnapshot(epoch, entries, deletions=deletions, retention=retention, removals=removals)
         except (sqlite3.Error, ValueError, TypeError):
             raise JournalUnavailable("Revocation journal could not be read") from None
 
@@ -216,6 +263,137 @@ class Journal:
     @staticmethod
     def _has_deletions(conn: sqlite3.Connection) -> bool:
         return conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'publication_deletions'").fetchone() is not None
+
+    @staticmethod
+    def _has_retention(conn: sqlite3.Connection) -> bool:
+        return conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retention_approvals'").fetchone() is not None
+
+    @classmethod
+    def _retention_approvals(cls, conn: sqlite3.Connection) -> tuple[RetentionApproval, ...]:
+        if not cls._has_retention(conn):
+            return ()
+        approvals = tuple(
+            RetentionApproval(UUID(receipt), epoch, version, datetime.fromisoformat(when), RetentionRules.model_validate_json(rules))
+            for receipt, epoch, version, when, rules in conn.execute(
+                "SELECT receipt_id, epoch, version, approved_at, rules FROM retention_approvals ORDER BY epoch",
+            )
+        )
+        if any(entry.version != index for index, entry in enumerate(approvals, 1)) or any(
+            current.approved_at > next_entry.approved_at for current, next_entry in pairwise(approvals)
+        ):
+            raise JournalUnavailable("Retention approvals are out of sequence")
+        return approvals
+
+    def approve_retention(
+        self, rules: RetentionRules, *, expected_version: int, now: datetime | None = None,
+    ) -> RetentionApproval:
+        if expected_version < 0 or (now is not None and now.utcoffset() is None):
+            raise ValueError("A version and a timezone-aware approval time are required")
+        try:
+            with closing(self._connect(writable=True)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now(UTC) if now is None else now
+                epoch = self._epoch(conn)
+                if not self._has_retention(conn):
+                    conn.execute("""
+                        CREATE TABLE retention_approvals (
+                            epoch INTEGER PRIMARY KEY CHECK (epoch > 0),
+                            receipt_id TEXT NOT NULL UNIQUE,
+                            version INTEGER NOT NULL UNIQUE CHECK (version > 0),
+                            approved_at TEXT NOT NULL,
+                            rules TEXT NOT NULL
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER retention_no_update BEFORE UPDATE ON retention_approvals
+                        BEGIN SELECT RAISE(ABORT, 'retention approvals are immutable'); END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER retention_no_delete BEFORE DELETE ON retention_approvals
+                        BEGIN SELECT RAISE(ABORT, 'retention approvals are immutable'); END
+                    """)
+                approvals = self._retention_approvals(conn)
+                latest = approvals[-1] if approvals else None
+                version = latest.version if latest is not None else 0
+                if latest is not None and rules == latest.rules and expected_version in (version, version - 1):
+                    return latest
+                if expected_version != version or (latest is not None and now < latest.approved_at):
+                    raise RetentionConflict("Retention approval requires the current version and time")
+                entry = RetentionApproval(uuid4(), epoch + 1, version + 1, now.astimezone(UTC), rules)
+                conn.execute(
+                    "INSERT INTO retention_approvals VALUES (?, ?, ?, ?, ?)",
+                    (entry.epoch, entry.receipt_id.hex, entry.version, entry.approved_at.isoformat(), rules.model_dump_json()),
+                )
+                conn.execute("UPDATE identity SET epoch = ? WHERE singleton = 1", (entry.epoch,))
+                return entry
+        except RetentionConflict:
+            raise
+        except (sqlite3.Error, ValueError, TypeError):
+            raise JournalUnavailable("Revocation journal could not record the retention approval") from None
+
+    @staticmethod
+    def _has_removals(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'retention_removals'",
+        ).fetchone() is not None
+
+    @classmethod
+    def _retention_removals(cls, conn: sqlite3.Connection) -> tuple[RemovalReceipt, ...]:
+        if not cls._has_removals(conn):
+            return ()
+        return tuple(
+            RemovalReceipt(
+                RemovalKey(UUID(source), kind, digest, position), UUID(receipt), epoch, datetime.fromisoformat(observed),
+            )
+            for epoch, receipt, source, kind, digest, position, observed in conn.execute(
+                "SELECT epoch, receipt_id, source_id, kind, resource_digest, position, observed_at "
+                "FROM retention_removals ORDER BY epoch",
+            )
+        )
+
+    def record_removals(self, removals: Mapping[RemovalKey, datetime], *, minimum_epoch: int) -> None:
+        if not removals:
+            return
+        try:
+            with closing(self._connect(writable=True)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                epoch = self._epoch(conn)
+                if epoch < minimum_epoch:
+                    raise JournalUnavailable("Revocation journal is older than the expected epoch")
+                if not self._has_removals(conn):
+                    conn.execute("""
+                        CREATE TABLE retention_removals (
+                            epoch INTEGER PRIMARY KEY CHECK (epoch > 0),
+                            receipt_id TEXT NOT NULL UNIQUE,
+                            source_id TEXT NOT NULL,
+                            kind TEXT NOT NULL,
+                            resource_digest TEXT NOT NULL,
+                            position INTEGER NOT NULL,
+                            observed_at TEXT NOT NULL,
+                            UNIQUE (source_id, kind, resource_digest, position)
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER removal_no_update BEFORE UPDATE ON retention_removals
+                        BEGIN SELECT RAISE(ABORT, 'retention removals are immutable'); END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER removal_no_delete BEFORE DELETE ON retention_removals
+                        BEGIN SELECT RAISE(ABORT, 'retention removals are immutable'); END
+                    """)
+                for key, observed in removals.items():
+                    if observed.utcoffset() is None:
+                        raise ValueError("A timezone-aware observation time is required")
+                    result = conn.execute(
+                        "INSERT INTO retention_removals VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT (source_id, kind, resource_digest, position) DO NOTHING",
+                        (epoch + 1, uuid4().hex, key.source_id.hex, key.kind, key.digest,
+                         key.position, observed.astimezone(UTC).isoformat()),
+                    )
+                    epoch += result.rowcount
+                conn.execute("UPDATE identity SET epoch = ? WHERE singleton = 1", (epoch,))
+        except (sqlite3.Error, ValueError, TypeError):
+            raise JournalUnavailable("Revocation journal could not record retention removals") from None
 
     def record_publication(
         self, peer_kind: str, peer_id: int, message_id: int, grouped_ids: tuple[int, ...], *,

@@ -87,6 +87,7 @@ class TelegramAlbumPart(Base):
     document_id: Mapped[UUID]
     position: Mapped[int] = mapped_column(BigInteger)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.clock_timestamp())
     intent: Mapped[str] = mapped_column(String(16))
     mode: Mapped[str] = mapped_column(String(16))
     body: Mapped[str | None] = mapped_column(Text)

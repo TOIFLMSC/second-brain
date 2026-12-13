@@ -12,6 +12,7 @@ from second_brain.analysis.fetch import DocumentFetcher, PdfPageSpan
 from second_brain.analysis.linked import RecheckStatus, linked_observations, record_recheck
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.analysis.pdf_ocr import PdfOcrPage
 from second_brain.analysis.processor import can_analyze
 from second_brain.analysis.revisit import RevisitState
@@ -34,8 +35,9 @@ from second_brain.proposal_store import (
     eligible_revision,
     write_proposal,
 )
+from second_brain.retention_access import proposal_retained
 from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import can_publish, checked_journal
+from second_brain.revoke import can_publish, checked_journal, evidence_available
 from second_brain.settings import Settings
 from second_brain.source_access import lock_source
 
@@ -174,9 +176,12 @@ def readable_content(
         CaptureScope(idea.workspace_id, idea.source_id, metadata.policy_ref),
         metadata.revision_id,
     )
-    if not can_publish(db, config, [reference], AccessMode.ANALYZE):
+    _, snapshot = checked_journal(db, config, idea.workspace_id)
+    now = datetime.now(UTC)
+    if not evidence_available(db, snapshot, [reference], AccessMode.ANALYZE, now=now):
         return None
-    return db.get(ProposalContent, key)
+    content = db.get(ProposalContent, key)
+    return content if content is not None and proposal_retained(db, snapshot, content, now=now) else None
 
 
 def proposal_fragments(db: Session, content: ProposalContent) -> list[FragmentView]:
@@ -355,8 +360,10 @@ def recheck_documents(
             if active_owner_session(db, identity.token_digest).workspace_id != identity.workspace_id:
                 raise HTTPException(401, "Owner session required")
             revision = db.get(Revision, (scope.workspace_id, scope.source_id, ref.revision_id))
+            fresh_content = readable_content(db, config, idea, version)
             return (
-                revision is not None and eligible_revision(db, revision)
+                fresh_content is not None and fresh_content.revision_id == ref.revision_id
+                and revision is not None and eligible_revision(db, revision)
                 and db.scalar(idea_proposals(idea).with_only_columns(Proposal.version).limit(1)) == version
             )
 
@@ -364,9 +371,13 @@ def recheck_documents(
             with factory.begin() as db:
                 return recheck_allowed(db)
 
+        def pdf_allowed() -> bool:
+            with factory.begin() as db:
+                return can_analyze(db, config, ref, use="media_derived")
+
         observed = {item.requested_url: item for item in fetcher.collect_urls(
             (document.requested_url for document in documents if fetcher.supports(document.media_type)), still_readable,
-            source_id=ref.scope.source_id,
+            source_id=ref.scope.source_id, pdf_allowed=pdf_allowed,
         )}
         with factory.begin() as db:
             if not recheck_allowed(db):
@@ -374,6 +385,10 @@ def recheck_documents(
             current = linked_observations(db, ref)
             if baseline != {url: row.generation for url, row in current.items()}:
                 raise HTTPException(409, "Document observations changed during recheck")
+            if any(item.media_type == PDF_TYPE for item in observed.values()) and not can_analyze(
+                db, config, ref, use="media_derived",
+            ):
+                observed = {url: item for url, item in observed.items() if item.media_type != PDF_TYPE}
             checks = record_recheck(db, ref, documents, observed, current, background=False)
         response.headers["Cache-Control"] = "no-store"
         return [DocumentCheck(ordinal=ordinal, status=status) for ordinal, status in checks.items()]
@@ -410,6 +425,7 @@ def publish_synthetic_proposal(
         config,
         [EvidenceRef(CaptureScope(workspace_id, source_id, capture.policy_ref), capture.revision_id)],
         AccessMode.ANALYZE,
+        use="derived",
     ):
         raise HTTPException(404, "Capture unavailable")
 

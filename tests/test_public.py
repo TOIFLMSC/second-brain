@@ -41,7 +41,7 @@ class PublicCheckTest(unittest.TestCase):
         self.assertEqual(self.check().returncode, 0)
 
     def test_index_checks_staged_content(self):
-        for path in ["reader.session-journal", "reader.sessionbackup", "recovery.sbk"]:
+        for path in ["reader.session-journal", "reader.sessionbackup", "recovery.sbk", "recovery.sbp"]:
             with self.subTest(path=path):
                 self.stage(path)
                 result = self.check()
@@ -57,6 +57,12 @@ class PublicCheckTest(unittest.TestCase):
 
     def test_sealed_session_is_blocked_by_its_header(self):
         self.stage("telegram.dat", "second-brain/telegram-session/v1\0synthetic")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("possible secret", result.stdout)
+
+    def test_restore_proof_is_blocked_even_with_another_extension(self):
+        self.stage("proof.dat", "second-brain/restore-proof/v1\0synthetic")
         result = self.check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("possible secret", result.stdout)

@@ -6,11 +6,14 @@ import re
 import struct
 import subprocess
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine, select, text
@@ -18,6 +21,7 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.orm import Session
 
 from second_brain.db import Owner
+from second_brain.restore_proof import RestoreProof, write_restore_proof
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import checked_journal
 from second_brain.settings import local_database_url
@@ -69,6 +73,7 @@ class Manifest:
     journal_id: UUID
     epoch: int
     database: str
+    created_at: datetime | None = None
 
 
 def create_key(path: Path) -> None:
@@ -87,12 +92,15 @@ def read_key(path: Path) -> bytes:
 
 
 def seal(key: bytes, manifest: Manifest, dump: bytes) -> bytes:
+    if manifest.created_at is not None and manifest.created_at.utcoffset() is None:
+        raise BackupError("Backup creation time must have a time zone")
     header = json.dumps(
         {
             "workspace_id": manifest.workspace_id.hex,
             "journal_id": manifest.journal_id.hex,
             "epoch": manifest.epoch,
             "database": manifest.database,
+            "created_at": manifest.created_at.astimezone(UTC).isoformat() if manifest.created_at is not None else None,
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -122,10 +130,12 @@ def unseal(key: bytes, artifact: bytes) -> tuple[Manifest, bytes]:
         database = header["database"]
         if type(epoch) is not int or epoch < 0 or not isinstance(database, str) or not database:
             raise ValueError("Invalid manifest")
-        manifest = Manifest(
-            UUID(hex=header["workspace_id"]), UUID(hex=header["journal_id"]), epoch, database
-        )
-    except (InvalidTag, TypeError, ValueError, KeyError, AttributeError, struct.error):
+        timestamp = header.get("created_at")
+        created_at = datetime.fromisoformat(timestamp) if timestamp is not None else None
+        if created_at is not None and created_at.utcoffset() is None:
+            raise ValueError("Invalid backup creation time")
+        manifest = Manifest(UUID(hex=header["workspace_id"]), UUID(hex=header["journal_id"]), epoch, database, created_at)
+    except (InvalidTag, TypeError, ValueError, KeyError, AttributeError, RecursionError, struct.error):
         raise BackupError("Backup authentication or metadata validation failed") from None
     return manifest, payload[end:]
 
@@ -196,6 +206,7 @@ def write_backup(
             if workspace_id is None:
                 raise BackupError("Configure the local owner before backing up")
             journal, snapshot = checked_journal(db, config, workspace_id)
+        created_at = datetime.now(UTC)
         dump = pg_execute(
             url,
             "pg_dump",
@@ -209,7 +220,7 @@ def write_backup(
         )
         if not dump.startswith(b"PGDMP"):
             raise BackupError("Unexpected PostgreSQL backup format")
-        manifest = Manifest(workspace_id, journal.journal_id, snapshot.epoch, url.database or "")
+        manifest = Manifest(workspace_id, journal.journal_id, snapshot.epoch, url.database or "", created_at)
         artifact = seal(key, manifest, dump)
         with os.fdopen(
             os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
@@ -260,11 +271,17 @@ def restore_backup(
     *,
     minimum_epoch: int,
     bin_dir: Path | None = None,
+    proof_file: Path | None = None,
 ) -> int:
     from second_brain.restore import replay
 
     url = backup_url(target)
-    manifest, dump = unseal(key, source.read_bytes())
+    if proof_file is not None and (proof_file.exists() or proof_file.is_symlink() or not proof_file.parent.is_dir()):
+        raise BackupError("Choose a new proof file in an existing directory")
+    artifact = source.read_bytes()
+    archive_digest = sha256(artifact).hexdigest() if proof_file is not None else None
+    manifest, dump = unseal(key, artifact)
+    del artifact
     if (
         not url.database
         or not url.database.endswith("_restore")
@@ -322,7 +339,15 @@ def restore_backup(
             with Session(bind=control) as db:
                 epoch = replay(db, journal, minimum_epoch=expected)
                 db.flush()
+            heads = MigrationContext.configure(control).get_current_heads() if proof_file is not None else ()
             control.commit()
+            if proof_file is not None and archive_digest is not None:
+                if len(heads) != 1:
+                    raise BackupError("The restored database has no unique migration head")
+                write_restore_proof(proof_file, key, RestoreProof(
+                    workspace_id=manifest.workspace_id, journal_id=manifest.journal_id, archive_digest=archive_digest,
+                    epoch=epoch, schema_revision=heads[0], completed_at=datetime.now(UTC),
+                ))
             return epoch
     finally:
         engine.dispose()

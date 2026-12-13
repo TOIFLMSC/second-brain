@@ -2,7 +2,10 @@
 
 import json
 import os
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import asdict, dataclass
+from hmac import digest as keyed_digest
 from itertools import groupby
 from typing import Protocol
 from uuid import UUID
@@ -37,6 +40,10 @@ Reply in the language of the confirmed project question."""
 
 class ProviderUnavailable(RuntimeError):
     """The provider could not complete one request."""
+
+
+class SubmissionDenied(RuntimeError):
+    """The request was rejected locally before the provider transport starts."""
 
 
 @dataclass(frozen=True)
@@ -85,8 +92,8 @@ class AnalysisRuntime:
             return None
         if name != "openai":
             raise ValueError("Invalid analysis provider")
-        key = os.environ.get("OPENAI_API_KEY", "")
-        model = os.environ.get("SECOND_BRAIN_OPENAI_MODEL", "")
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        model = os.environ.get("SECOND_BRAIN_OPENAI_MODEL", "").strip()
         limit = int(os.environ.get("SECOND_BRAIN_ANALYSIS_DAILY_TOKEN_LIMIT", "0"))
         raw_sources = os.environ.get("SECOND_BRAIN_HOSTED_ANALYSIS_SOURCES", "")
         sources = frozenset(UUID(value.strip()) for value in raw_sources.split(",") if value.strip())
@@ -110,6 +117,9 @@ class OpenAIProvider:
         self._key = key
         self.model = model
         self.transport = transport
+
+    def credential_tag(self, key: bytes) -> str:
+        return keyed_digest(key, b"second-brain/pilot/openai\0" + self._key.encode(), "sha256").hex()
 
     def payload(self, request: AnalysisInput) -> bytes:
         fragments: list[dict[str, int | str]] = []
@@ -159,23 +169,38 @@ class OpenAIProvider:
         # Reserve a conservative character encoding estimate plus model output and framing.
         return len(self.payload(request)) + MAX_OUTPUT_TOKENS + 1024
 
-    def analyze(self, request: AnalysisInput) -> ProviderResult:
-        payload = self.payload(request)
+    def analyze(
+        self, request: AnalysisInput, *, permit: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> ProviderResult:
+        submitted = False
         try:
+            payload = self.payload(request)
             with httpx.Client(
                 timeout=httpx.Timeout(15, connect=3), follow_redirects=False, trust_env=False, transport=self.transport,
-            ) as client, client.stream(
-                "POST", ENDPOINT, content=payload,
-                headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
-            ) as response:
-                if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
-                    raise AnalysisInvalid("Provider rejected the analysis request")
-                response.raise_for_status()
-                received = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(received) + len(chunk) > MAX_RESPONSE_BYTES:
-                        raise AnalysisInvalid("Provider response too large")
-                    received.extend(chunk)
+            ) as client:
+                outbound = client.build_request(
+                    "POST", ENDPOINT, content=payload,
+                    headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
+                )
+                # The permit covers submission up to response headers. Reading the
+                # response body must not hold the source and journal locks.
+                with permit() if permit is not None else nullcontext():
+                    submitted = True
+                    try:
+                        response = client.send(outbound, stream=True)
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                        if permit is not None:
+                            raise SubmissionDenied("connection_unavailable") from None
+                        raise
+                with closing(response):
+                    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+                        raise AnalysisInvalid("Provider rejected the analysis request")
+                    response.raise_for_status()
+                    received = bytearray()
+                    for chunk in response.iter_bytes():
+                        if len(received) + len(chunk) > MAX_RESPONSE_BYTES:
+                            raise AnalysisInvalid("Provider response too large")
+                        received.extend(chunk)
             envelope = json.loads(received)
             if not isinstance(envelope, dict):
                 raise AnalysisInvalid("Invalid provider response")
@@ -205,6 +230,12 @@ class OpenAIProvider:
             actual_model.encode()
             return ProviderResult(parsed, actual_model, tokens if type(tokens) is int and 0 < tokens <= 2**31 - 1 else None)
         except httpx.HTTPError:
+            if permit is not None and not submitted:
+                raise SubmissionDenied("submission_unavailable") from None
             raise ProviderUnavailable("Analysis provider unavailable") from None
-        except (ValueError, RecursionError, KeyError, TypeError):
+        except (ValueError, RecursionError, KeyError, TypeError) as error:
+            if permit is not None and not submitted:
+                raise SubmissionDenied("analysis_invalid") from None
+            if isinstance(error, AnalysisInvalid):
+                raise
             raise AnalysisInvalid("Invalid provider response") from None

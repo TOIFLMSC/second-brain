@@ -7,7 +7,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update as update_rows
 from sqlalchemy.orm import Session, sessionmaker
-from telethon import errors, functions, types
+from telethon import TelegramClient, errors, functions, types
+from telethon.client import downloads
+from telethon.sessions import StringSession
 from test_album_verification import channel_messages
 from test_analysis import QUOTE, seed_projects, stored_idea
 from test_mtproto_adapter import resolved
@@ -26,9 +28,10 @@ from second_brain.telegram.directory import DirectoryError, ResolvedSource
 from second_brain.telegram.models import TelegramBinding, TelegramCapturePhoto
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.mtproto_events import decode_message
-from second_brain.telegram.mtproto_media import MtprotoMedia
+from second_brain.telegram.mtproto_media import MediaUnavailable, MtprotoMedia
 from second_brain.telegram.normalize import EventKind, PeerKind, PhotoReference, Role, SourceRule
 from second_brain.telegram.photo_reader import TelegramPhotoReader
+from second_brain.telegram.scoped_client import ScopedTelegramClient, media_request_guard
 
 
 class FixtureStream:
@@ -50,6 +53,25 @@ class FixtureStream:
 
     async def close(self):
         self.closed = True
+
+
+def test_attachment_expiry_stops_before_pulling_the_next_chunk():
+    stream = FixtureStream([b"first", b"second"])
+
+    class DownloadClient:
+        def iter_download(self, *args, **kwargs):
+            return stream
+
+    async def allowed():
+        return stream.yielded == 0
+
+    async def unexpected_rpc(_):
+        pytest.fail("Unexpected metadata request")
+
+    media = MtprotoMedia(MtprotoDirectory(unexpected_rpc, 17), DownloadClient())
+    with pytest.raises(MediaUnavailable, match="photo_grant_changed"):
+        asyncio.run(media.download_media(object(), 11, 2, "photo", allowed))
+    assert stream.yielded == 1 and stream.closed
 
 
 class FixtureMTProto:
@@ -322,16 +344,44 @@ def test_photo_scope_requires_current_collection_owner_and_topic(failure):
         return types.contacts.ResolvedPeer(types.PeerChannel(peer.id), [found], [])
 
     class Directory(MtprotoDirectory):
-        async def describe(self, channel, username):
+        async def describe(self, channel, username, *, before_rpc=None):
             return ResolvedSource(peer, "Synthetic collection", (Role.COLLECTION,), owner_id=self.account_id)
 
     directory = Directory(rpc, 99 if failure == "different_owner" else 17)
     adapter = MtprotoMedia(directory, FixtureMTProto({}, bytearray()))
     rule = SourceRule(peer.id, peer.username, Role.COLLECTION, observed.occurred_at,
                       topic_id=41, owner_id=17)
+
+    async def allowed():
+        return True
+
     with pytest.raises(DirectoryError, match="scope_unavailable"):
-        asyncio.run(adapter.current_photo(rule, peer, PhotoReference(101, 7001, None, None)))
+        asyncio.run(adapter.current_photo(rule, peer, PhotoReference(101, 7001, None, None), allowed))
     assert len(calls) == 1
+
+
+def test_native_file_retry_checks_access_before_resending(monkeypatch):
+    calls = []
+
+    async def transport(self, sender, request, **kwargs):
+        assert isinstance(request, functions.upload.GetFileRequest)
+        calls.append(request)
+        raise errors.TimedOutError(request, "synthetic timeout")
+
+    async def allowed():
+        return not calls
+
+    monkeypatch.setattr(TelegramClient, "_call", transport)
+    monkeypatch.setattr(downloads, "TIMED_OUT_SLEEP", 0)
+    session = StringSession()
+    session.set_dc(2, "127.0.0.1", 443)
+    client = ScopedTelegramClient(session, 1, "synthetic")
+    adapter = MtprotoMedia(None, client)
+    location = types.InputDocumentFileLocation(101, 2, b"sample", "")
+    with pytest.raises(MediaUnavailable, match="pdf_grant_changed"):
+        asyncio.run(adapter.download_media(location, 2, 2, "pdf", allowed))
+    assert len(calls) == 1
+    assert media_request_guard.get() is None
 
 
 @pytest.mark.parametrize("error", [

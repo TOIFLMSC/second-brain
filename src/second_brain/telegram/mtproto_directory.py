@@ -105,13 +105,17 @@ class MtprotoDirectory:
         channel = await self.channel(username)
         return await self.describe(channel, username)
 
-    async def describe(self, channel: types.Channel, username: str) -> ResolvedSource:
+    async def describe(
+        self, channel: types.Channel, username: str, *, before_rpc: Callable[[], Awaitable[None]] | None = None,
+    ) -> ResolvedSource:
         peer = self.peer(username, channel)
         roles = self.roles(channel)
         topics: tuple[Choice, ...] = ()
         start = None
         if roles:
             address = self.input_channel(channel)
+            if before_rpc is not None:
+                await before_rpc()
             current = await self.call(functions.channels.GetFullChannelRequest(address))
             if isinstance(current, types.messages.ChatFull) and isinstance(current.full_chat, types.ChannelFull):
                 if current.full_chat.id != peer.id:
@@ -121,6 +125,8 @@ class MtprotoDirectory:
             if start is None:
                 raise DirectoryError("unavailable")
             if channel.forum and Role.COLLECTION in roles:
+                if before_rpc is not None:
+                    await before_rpc()
                 result = await self.call(functions.messages.GetForumTopicsRequest(
                     types.InputPeerChannel(address.channel_id, address.access_hash), None, 0, 0, 100,
                 ))

@@ -206,7 +206,9 @@ def normalized_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-async def read_response_body(response: httpx.Response, *, allow_pdf: bool) -> tuple[str, bytearray] | None:
+async def read_response_body(
+    response: httpx.Response, *, allow_pdf: bool, allowed: Callable[[], bool], pdf_allowed: Callable[[], bool] | None,
+) -> tuple[str, bytearray] | None:
     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     length = response.headers.get("content-length")
@@ -217,7 +219,15 @@ async def read_response_body(response: httpx.Response, *, allow_pdf: bool) -> tu
     if length is not None and (not length.isdecimal() or int(length) > limit):
         return None
     body = bytearray()
-    async for chunk in response.aiter_raw():
+    chunks = response.aiter_raw()
+    while True:
+        if not allowed():
+            raise FetchStopped
+        if is_pdf and pdf_allowed is not None and not pdf_allowed():
+            return None
+        chunk = await anext(chunks, None)
+        if chunk is None:
+            break
         if len(body) + len(chunk) > limit:
             return None
         body.extend(chunk)
@@ -354,8 +364,9 @@ class DocumentFetcher:
 
     def collect_urls(
         self, candidates: Iterable[str], allowed: Callable[[], bool], *, source_id: UUID | None = None,
+        pdf_allowed: Callable[[], bool] | None = None,
     ) -> tuple[FetchedDocument, ...]:
-        return asyncio.run(self._collect(self._approved_urls(candidates), allowed, self.scanner(source_id)))
+        return asyncio.run(self._collect(self._approved_urls(candidates), allowed, self.scanner(source_id), pdf_allowed))
 
     def _approved_urls(self, candidates: Iterable[str]) -> tuple[str, ...]:
         urls = dict.fromkeys(url for value in candidates if (url := canonical_url(value, self.hosts)) is not None)
@@ -363,6 +374,7 @@ class DocumentFetcher:
 
     async def _collect(
         self, urls: tuple[str, ...], allowed: Callable[[], bool], scanner: AsyncOcrEngine | None,
+        pdf_allowed: Callable[[], bool] | None = None,
     ) -> tuple[FetchedDocument, ...]:
         found = []
         deadline = asyncio.get_running_loop().time() + FETCH_SECONDS + (SCAN_SECONDS if scanner is not None else 0)
@@ -371,7 +383,7 @@ class DocumentFetcher:
             async with asyncio.timeout_at(deadline):
                 for url in urls:
                     try:
-                        document = await self._fetch(url, allowed, deadline, scanner, network)
+                        document = await self._fetch(url, allowed, deadline, scanner, network, pdf_allowed)
                     except TimeoutError:
                         raise
                     except (httpx.HTTPError, OSError, ValueError):
@@ -388,6 +400,7 @@ class DocumentFetcher:
         self, requested: str, allowed: Callable[[], bool], deadline: float,
         scanner: AsyncOcrEngine | None = None,
         network: NetworkBudget | None = None,
+        pdf_allowed: Callable[[], bool] | None = None,
     ) -> FetchedDocument | None:
         loop = asyncio.get_running_loop()
         budget = network if network is not None else NetworkBudget(FETCH_SECONDS)
@@ -397,13 +410,16 @@ class DocumentFetcher:
         network_deadline = min(deadline, started + budget.remaining)
         try:
             async with asyncio.timeout_at(network_deadline):
-                downloaded = await self._download(requested, allowed, network_deadline)
+                downloaded = await self._download(requested, allowed, network_deadline, pdf_allowed)
         finally:
             budget.remaining -= loop.time() - started
         if downloaded is None:
             return None
         final_url, media_type, body = downloaded
-        payload = await read_document(media_type, body, allowed=allowed, scanner=scanner)
+        def parsing_allowed() -> bool:
+            return allowed() and (media_type != PDF_TYPE or pdf_allowed is None or pdf_allowed())
+
+        payload = await read_document(media_type, body, allowed=parsing_allowed, scanner=scanner)
         if payload is None:
             return None
         return FetchedDocument(
@@ -413,6 +429,7 @@ class DocumentFetcher:
 
     async def _download(
         self, requested: str, allowed: Callable[[], bool], deadline: float,
+        pdf_allowed: Callable[[], bool] | None,
     ) -> tuple[str, str, bytearray] | None:
         url = requested
         loop = asyncio.get_running_loop()
@@ -452,7 +469,9 @@ class DocumentFetcher:
                         continue
                     if response.status_code != 200:
                         return None
-                    body = await read_response_body(response, allow_pdf=self.allow_pdf)
+                    body = await read_response_body(
+                        response, allow_pdf=self.allow_pdf, allowed=allowed, pdf_allowed=pdf_allowed,
+                    )
                     return (str(endpoint), *body) if body is not None else None
                 finally:
                     await response.aclose()

@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
+from second_brain.capture_models import PilotSourceGrant
 from second_brain.db import Project, ProjectSnapshot
 from second_brain.decision_models import Decision, Idea
 from second_brain.decisions import receipt_rows
@@ -30,7 +31,12 @@ def resolve_project(db: Session, workspace_id: UUID, name: str) -> UUID | None:
 
 
 def locked_receipts(db: Session, anchor: Idea, project_id: UUID | None) -> Select[tuple[Decision, Idea]]:
-    receipts = receipt_rows(anchor.workspace_id).where(Idea.project_id == project_id)
+    receipts = receipt_rows(anchor.workspace_id).where(
+        Idea.project_id == project_id,
+        ~select(PilotSourceGrant.source_id).where(
+            PilotSourceGrant.workspace_id == Idea.workspace_id, PilotSourceGrant.source_id == Idea.source_id,
+        ).exists(),
+    )
     if project_id is None:
         lock_source(db, anchor.workspace_id, anchor.source_id)
         return receipts

@@ -1,0 +1,153 @@
+# Prepare the one-source pilot
+
+The local preflight reads the proposed pilot selection, the runtime database, the revocation journal and authenticated recovery artifacts. It emits a JSON report with check names and states. The checks run locally. Telegram and OpenAI calls belong to the separately approved live check.
+
+## Select the source and recipient
+
+Keep the selection file under `.local`. Populate it from the actual workspace, the registered Telegram binding, its grant and the confirmed personal bot pairing. Below is a synthetic example. Use an exact decimal integer for `peer_id`.
+
+```json
+{
+  "workspace_id": "00000000-0000-4000-8000-000000000001",
+  "source_id": "00000000-0000-4000-8000-000000000002",
+  "policy_ref": "00000000-0000-4000-8000-000000000003",
+  "generation": 1,
+  "peer_id": 87210,
+  "bot_id": 87211,
+  "owner_user_id": 87212,
+  "chat_id": 87212,
+  "link_id": "00000000-0000-4000-8000-000000000004"
+}
+```
+
+The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. Record the permitted AI use and the evidence of consent for the exact posts and context. Telegram's content terms describe exceptions based on explicit, informed and continued consent from the relevant users. Public access alone supplies neither that consent nor permission on behalf of an author whose material was reposted. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
+
+The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
+
+## Record retention approval
+
+Agree on a duration for Telegram text, manual captures, media, derived analysis and operational metadata. The policy JSON requires the five positive integer fields `telegram_text_seconds`, `manual_capture_seconds`, `media_seconds`, `derived_seconds` and `operational_seconds`. There are no default durations. Keep the approved file under `.local`.
+
+```shell
+uv run --frozen python -m second_brain.retention approve --policy-file .local/pilot-retention.json --expected-version 0
+```
+
+Use the local migration database account and the configured revocation journal. Version zero creates the first approval. To replace it, provide the currently approved version. A shorter duration takes effect for existing material. A longer duration applies to new observations. Replays of the same source revision keep its first observation time across grants.
+
+Preflight checks that the current approval receipt is present in PostgreSQL and agrees with the independent journal.
+
+Run one cleanup pass at startup using the local maintenance account. Run the same command with `--interval-seconds` to repeat the pass in a separate process. The first pass starts immediately. Choose the interval as part of the pilot policy and stop the repeating process with Ctrl+C.
+
+```shell
+uv run --frozen python -m second_brain.retention sweep
+uv run --frozen python -m second_brain.retention sweep --interval-seconds <approved-interval>
+```
+
+Each pass uses the current approved policy. It defers a busy source to a later pass and reports aggregate counts. It removes expired material and dependent evidence, then preserves opaque replay markers so older imports cannot recreate it. Independent decision receipts and delivery state remain available according to their existing access rules. An album edition keeps the earliest observation time of its included members. For earlier albums whose member observation times were unavailable, migration uses the earliest recorded observation of their document.
+
+A complete pass records the policy version and its start and completion times. A deferred source does not produce this record. The restricted runtime role can read the record. Preflight checks the recorded pass against the current approved policy and the interval in the private approval.
+
+The operational lifetime starts at creation for tasks, invitations, and drafts. Retrying a failed task or continuing a draft keeps that start time. Cleanup removes expired records and closes an expired waiting delivery. While the underlying revision remains, a record of each retired task stage prevents replay and keeps the generation number for a newly observed OCR or linked change. A delivery receipt keeps its original identifier and outcome to prevent a second send after an uncertain acknowledgment. Telegram update receipts expire according to the policy. Their hashed replay keys remain through the bot's two-day replay window. Daily token counters stay active through the end of their UTC day. Linked rechecks keep their schedule and discard expired diagnostic results.
+
+The restore procedure reapplies approvals and cleanup before the restored database becomes available. The B4 gate still requires the approved live configuration and its acceptance checks.
+
+## Record the approved configuration
+
+Save the owner's explicit approval as `.local/pilot-approval.json` in owner-controlled storage. The approval requires the following fields.
+
+| Fields | Record |
+| --- | --- |
+| `selection`, `journal_id` | The exact selection object above and the independent journal ID |
+| `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`, plus `grant_starts_at` and `grant_expires_at` from its active grant. Use JSON `null` for an absent topic or owner |
+| `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
+| `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.projects.project_digest` calculates its digest from the stored name, question, goal and constraints |
+| `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
+| `encrypted_storage_reference` | A reference to the operator's verification of encryption for the local data, session artifacts and recovery storage |
+| `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
+| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time |
+
+The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling and the cryptographic recovery evidence. The billing controls and storage encryption outside the backup format remain the operator's evidence.
+
+## Record the exact-post grant
+
+Use a new denied binding. Stop existing readers before upgrading and keep the live integration stopped while preparing the grant. After recording explicit processing consent and checking the selected project, apply the approval using the maintenance database account.
+
+```shell
+uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json --approval .local/pilot-approval.json
+```
+
+This command runs locally and records the allowed message IDs, project snapshot and expiry. It keeps the ordinary registry grant at `deny`. The restricted peer is excluded from manual coverage and passive reading, including other registrations of that peer. The exact-post capture path leaves coverage untouched and prepares captured evidence locally until the pilot runner verifies live dispatch. Repeating the same active approval returns the existing result. A different approval or a changed binding requires a new decision before the scope can be used.
+
+Use original text posts published within the binding's `since` window. The point reader checks the reader account, public peer, ownership and current permission before requesting the exact message IDs. It retains the text and original link. For an edit, its Telegram timestamp determines the edition regardless of channel coverage. The storage transaction repeats the approval checks and rolls back if the journal advances. Run `uv run --frozen pytest tests/test_pilot_intake.py tests/test_pilot_grant.py` for the emulated Telegram reads and local capture. Live startup and outbound model verification are separate gates.
+
+## Prove recovery and run the check
+
+Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore.
+
+```shell
+uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch> --proof-file .local/restore.sbp
+```
+
+The proof is encrypted under a key derived from the backup key. It records the digest of the archive actually restored, its workspace, the journal epoch replayed, and the recovered migration revision. The check compares it against the current runtime database and journal. The authenticated archive creation time must be within the last day. Older-format archives still restore, and a new archive is needed for a fresh pilot check.
+
+```shell
+uv run --frozen python -m second_brain.preflight --profile pilot --stage local --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key
+```
+
+A zero exit code with `--stage local` means the offline checks passed. The report shows `local_ready: true` and keeps `ready: false` while `live_endpoint_verification` is pending.
+
+## Verify the approved endpoints
+
+Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and public source ownership through MTProto, checks the bot identity and its stored private-chat pairing, and submits one synthetic request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+```shell
+uv run --frozen python -m second_brain.pilot_probe --confirm-network-check --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The probe writes an encrypted receipt to a fresh local path with the approval, recovery artifact, journal epoch, and credentials bound to it. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration and authenticated backup are current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms readiness. The pilot run records card delivery separately.
+
+## Import the approved posts
+
+After the owner authorizes reading those posts and the live preflight passes, use the same local files and receipt for the exact-post import.
+
+```shell
+uv run --frozen python -m second_brain.pilot_import --confirm-network-read --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The import rechecks the receipt before opening Telegram and again before committing the local captures. The listing in Inbox shows each retained original link and its local preparation status. A failed check rolls back the batch. The output contains aggregate counts. Run the existing pilot intake and grant tests with a disposable PostgreSQL database to exercise this route with an emulated session.
+
+## Analyze one approved edition
+
+After authorizing processing of the selected post in OpenAI, provide its approved numeric message ID. The command uses the latest retained edition and the one approved project snapshot. It masks detected credentials and links in the model input. The original source link and any verified quotations remain available locally while their evidence is current.
+
+```shell
+uv run --frozen python -m second_brain.pilot_analysis --confirm-network-analysis --message-id <approved-message-id> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The command reserves tokens before sending. A confirmed local denial releases the reservation and permits an explicit retry. An uncertain outcome keeps the reservation and the attempt becomes ineligible for another request for that edition and project revision. Inspect the provider's usage record before any recovery action. A response with verified evidence and a current edition creates one proposal in Inbox. An edit, including an edit that leaves the text unchanged, makes an older proposal ineligible.
+
+The attempt ledger survives process restarts on the same database history. An older restore can rewind the attempt ledger and daily token total. Keep the pilot stopped after restoring a live database until the operator reconciles external usage and uncertain attempts and confirms a fresh approved scope.
+
+## Send one approved card to the paired chat
+
+After the owner authorizes the delivery, use the same message ID and the proposal UUID printed by the analysis command. The command checks the exact source edition, the current approval and the private-chat pairing. It sends a protected message with the proposal title and a code. The card's copy button copies the code. The printed code can also be entered manually. Open **Решения** in Second Brain and use the field **Причина решения или код** to open the corresponding edition or decision. [Telegram CopyTextButton](https://core.telegram.org/bots/api#copytextbutton)
+
+```shell
+uv run --frozen python -m second_brain.pilot_delivery --confirm-network-delivery --message-id <approved-message-id> --proposal-id <published-proposal-uuid> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The attempt is recorded before Telegram is contacted. A valid reply for the paired private chat confirms the send. If Telegram's reply is missing or invalid, check the paired chat for the recorded code. Repeating the same authorized command returns the saved state without sending another message. A confirmed local denial before sending records the stopped attempt. The card offers **Отклонить** when the proposal has enough evidence. The decision can also be recorded in Web.
+
+Keep the pilot stopped after restoring an earlier database copy until you have reconciled any deliveries that occurred after the backup as well as model usage. A code follows the original edition and can stop working after expiry, revocation, or a change to the pairing. Run `uv run --frozen pytest tests/test_pilot_delivery.py tests/test_personal_delivery.py` to verify the dedicated route and the general bot queue with a disposable PostgreSQL database and an emulated transport.
+
+## Record a refusal and revisit it
+
+After the owner authorizes polling the dedicated pilot bot for decisions, stop its ordinary worker and use the same local approval and proof. Both polling modes use the same exclusive lock. Pilot mode reads the bot's update stream and processes only actions on approved personal cards. Use the dedicated bot for the pilot so other workflows do not depend on these updates.
+
+```shell
+uv run --frozen python -m second_brain.pilot_bot --confirm-network-actions --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+Add `--once` to process one update batch. In the paired private chat, choose **Отклонить**, reply to each confirmed invitation, and review the reason and return condition before saving. Keep the card code for opening the exact refusal in Web. A repeated confirmation returns the existing result. If the bot cannot confirm an invitation or does not continue, use the code in Web. A new edit makes the old decision buttons unavailable for changes.
+
+Keep the approved grant and retention window valid through the follow-up. For the real seven-day check, record when the first refusal was saved and refresh the recovery archive and endpoint proof before reading the new edition. A late observation of an edit made before the refusal does not establish that the return condition was met. Run `uv run --frozen pytest tests/test_pilot_actions.py` to exercise the exact reply and callback bindings, refusal, replay, and the virtual-week check locally.

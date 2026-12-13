@@ -1,10 +1,13 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from hashlib import sha256
+from json import dumps
 from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
@@ -59,6 +62,18 @@ class SnapshotView(BaseModel):
     @field_serializer("confirmed_at")
     def format_confirmed_at(self, value: datetime) -> datetime:
         return value.astimezone(UTC)
+
+
+def active_confirmed_snapshots(db: Session, workspace_id: UUID) -> Sequence[ProjectSnapshot]:
+    return db.scalars(select(ProjectSnapshot).join(Project, and_(
+        Project.workspace_id == ProjectSnapshot.workspace_id, Project.id == ProjectSnapshot.project_id,
+        Project.confirmed_revision == ProjectSnapshot.revision,
+    )).where(Project.workspace_id == workspace_id, Project.archived_at.is_(None)).order_by(Project.id)).all()
+
+
+def project_digest(snapshot: ProjectSnapshot) -> str:
+    fields = [snapshot.name, snapshot.question, snapshot.goal, snapshot.constraints]
+    return sha256(dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 @router.get("")

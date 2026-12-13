@@ -24,6 +24,32 @@ def fixture_text(text, media_type="text/plain"):
                           stream=FixtureStream([text.encode("utf-8")]))
 
 
+@pytest.mark.parametrize("media_allowed", [False, True])
+def test_linked_pdf_rechecks_before_each_body_pull(media_allowed):
+    pulled = []
+    closed = []
+
+    class ObservedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for block in (b"first block", b"second block"):
+                pulled.append(block)
+                yield block
+
+        async def aclose(self):
+            closed.append(True)
+
+    def serve(_):
+        return httpx.Response(200, headers={"Content-Type": "application/pdf"}, stream=ObservedStream())
+
+    reader = DocumentFetcher(HOSTS, resolver=public_dns, transport=httpx.MockTransport(serve), allow_pdf=True)
+    assert reader.collect_urls(
+        ("https://docs.example.test/report",), lambda: True,
+        pdf_allowed=lambda: media_allowed and not pulled,
+    ) == ()
+    assert pulled == ([b"first block"] if media_allowed else [])
+    assert closed
+
+
 async def public_dns(host):
     return (ADDRESS,)
 

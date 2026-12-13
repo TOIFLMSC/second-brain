@@ -1,11 +1,46 @@
+from dataclasses import dataclass
 from uuid import UUID, uuid5
 
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Grant, Source
+from second_brain.capture_models import Grant, PilotSourceGrant, Source
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant
 from second_brain.telegram.models import TelegramBinding
+
+
+@dataclass(frozen=True)
+class PilotIntake:
+    message_id: int
+    approval_digest: str
+
+
+def pilot_restriction(db: Session, binding: TelegramBinding) -> PilotSourceGrant | None:
+    return db.scalar(select(PilotSourceGrant).where(
+        PilotSourceGrant.workspace_id == binding.workspace_id,
+        or_(PilotSourceGrant.source_id == binding.source_id,
+            (PilotSourceGrant.peer_kind == binding.peer_kind) & (PilotSourceGrant.peer_id == binding.peer_id)),
+    ))
+
+
+def load_telegram_intake_grant(
+    db: Session, scope: CaptureScope, *, pilot: PilotIntake | None = None, project_id: UUID | None = None,
+) -> SourceGrant | None:
+    """Keep pilot permissions out of the ordinary Telegram intake path."""
+    binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
+    if binding is None or binding.paused or binding.policy_ref != scope.policy_ref:
+        return None
+    restricted = pilot_restriction(db, binding)
+    if restricted is None and pilot is None:
+        return load_grant(db, scope, source_kind="telegram")
+    if restricted is None or pilot is None or (
+        restricted.source_id != scope.source_id or restricted.policy_ref != scope.policy_ref
+        or restricted.generation != binding.generation or restricted.project_id != project_id
+        or (restricted.peer_kind, restricted.peer_id) != (binding.peer_kind, binding.peer_id)
+        or restricted.approval_digest != pilot.approval_digest or pilot.message_id not in restricted.message_ids
+    ):
+        return None
+    return load_grant(db, scope, source_kind="telegram")
 
 
 def lock_source(db: Session, workspace_id: UUID, source_id: UUID) -> None:
@@ -56,12 +91,18 @@ def load_grant(
     )
     if grant is None:
         return None
+    pilot = db.get(PilotSourceGrant, (scope.workspace_id, scope.source_id)) if source.kind == "telegram" else None
+    mode, expires_at = AccessMode(grant.mode), grant.expires_at
+    if pilot is not None and pilot.policy_ref == scope.policy_ref:
+        if mode is not AccessMode.DENY:
+            return None
+        mode, expires_at = AccessMode.ANALYZE, min(expires_at, pilot.expires_at)
     return SourceGrant(
         scope,
         source.is_public,
         source.enabled,
-        AccessMode(grant.mode),
+        mode,
         grant.starts_at,
-        grant.expires_at,
+        expires_at,
         grant.revoked_at,
     )

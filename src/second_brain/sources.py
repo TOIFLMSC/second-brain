@@ -18,11 +18,13 @@ from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import AlbumAttempt, Capture, Cursor, Grant, Revision, Source
 from second_brain.db import Db
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
+from second_brain.retention_access import positions_after, retention_observed, retention_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import (
     load_grant,
+    load_telegram_intake_grant,
     lock_source,
     lock_telegram_peer,
     telegram_scope_id,
@@ -527,7 +529,7 @@ def reconcile_binding(
     rule, kind, previous = current_rule(binding), binding.peer_kind, binding.blocked_reason
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
     if rule.paused or previous is not None or permitted_mode(
-        scope, load_grant(db, scope), datetime.now(UTC),
+        scope, load_telegram_intake_grant(db, scope), datetime.now(UTC),
     ) is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     db.rollback()
@@ -542,7 +544,7 @@ def reconcile_binding(
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     binding = editable(db, workspace_id, source_id, generation, snapshot)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
     if binding.paused or binding.blocked_reason is not None or mode is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
@@ -617,7 +619,7 @@ def confirm_registered_albums(
     binding = editable(db, workspace_id, source.id, source.generation, snapshot)
     rule = current_rule(binding)
     scope = CaptureScope(workspace_id, source.id, binding.policy_ref)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
     cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
     if rule.paused or mode is AccessMode.DENY or cursor is None or cursor.generation != source.generation:
         db.rollback()
@@ -644,7 +646,7 @@ def confirm_registered_albums(
         _, snapshot = checked_journal(db, settings.revocations, workspace_id)
         current = editable(db, workspace_id, source.id, source.generation, snapshot)
         cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
-        mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+        mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
         if current.paused or mode is AccessMode.DENY or cursor is None:
             db.rollback()
             break
@@ -701,12 +703,14 @@ def preview_source(
     _, snapshot = checked_journal(db, config(request).revocations, workspace_id)
     binding = binding_for(db, workspace_id, source_id)
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    now = datetime.now(UTC)
+    mode = permitted_mode(scope, load_grant(db, scope), now)
     if mode is AccessMode.DENY or is_revoked(snapshot, source_id):
         raise HTTPException(404, "Source preview unavailable")
     body = Revision.body if mode is AccessMode.ANALYZE else literal(None)
     ranked = select(
-        Revision.id, Revision.origin, body.label("body"), Revision.observed_at,
+        Revision.id, Revision.origin, body.label("body"), Revision.observed_at, Revision.document_id, Revision.source_order,
+        retention_observed(snapshot, Revision).label("retention_start"),
         func.row_number().over(
             partition_by=Revision.document_id, order_by=(Revision.source_order.desc(), Revision.id),
         ).label("position"),
@@ -715,8 +719,13 @@ def preview_source(
         Revision.policy_ref == scope.policy_ref,
         tuple_(Revision.source_id, Revision.document_id).not_in(snapshot.document_denials),
     ).subquery()
-    rows = db.execute(select(ranked).where(ranked.c.position == 1)
-        .order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20))
+    rows = db.execute(
+        select(ranked).where(
+            ranked.c.position == 1,
+            ~positions_after(workspace_id, source_id, ranked.c.document_id, ranked.c.source_order),
+            retention_visible(snapshot, ranked.c.retention_start, literal("telegram"), now=now, use="material"),
+        ).order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20)
+    )
     response.headers["Cache-Control"] = "no-store"
     return Preview(items=[PreviewItem(
         revision_id=row.id, origin=row.origin, body=row.body, observed_at=row.observed_at.astimezone(UTC),

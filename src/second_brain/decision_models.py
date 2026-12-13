@@ -5,6 +5,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     String,
@@ -52,6 +53,29 @@ class Proposal(Base):
     id: Mapped[UUID]
     source_order: Mapped[int] = mapped_column(BigInteger)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PilotAnalysisAttempt(Base):
+    __tablename__ = "pilot_analysis_attempts"
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "proposal_id"], ["proposals.workspace_id", "proposals.id"]),
+        CheckConstraint(
+            "state IN ('unknown', 'retryable', 'published', 'empty', 'discarded') "
+            "AND (state = 'published') = (proposal_id IS NOT NULL)", name="pilot_analysis_attempt_state",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    policy_ref: Mapped[UUID] = mapped_column(primary_key=True)
+    document_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_order: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    project_id: Mapped[UUID] = mapped_column(primary_key=True)
+    project_revision: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    approval_digest: Mapped[str] = mapped_column(String(64))
+    attempt_id: Mapped[UUID]
+    state: Mapped[str] = mapped_column(String(16))
+    proposal_id: Mapped[UUID | None]
 
 
 class ProposalContent(Base):
@@ -103,6 +127,7 @@ class ProposalContent(Base):
     workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
     idea_id: Mapped[UUID] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True)
+    media_input: Mapped[bool | None]
     source_id: Mapped[UUID]
     revision_id: Mapped[UUID]
     policy_ref: Mapped[UUID]

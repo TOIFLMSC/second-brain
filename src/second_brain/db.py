@@ -78,6 +78,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
     namespace = quote(schema)
     connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA {namespace} TO {principal}")
     for table, allowed in {
+        "alembic_version": "SELECT",
         "owners": "SELECT, INSERT",
         "owner_sessions": "SELECT, INSERT, DELETE",
         "projects": (
@@ -87,20 +88,27 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "project_snapshots": "SELECT, INSERT",
         "capture_sources": "SELECT",
         "capture_grants": "SELECT",
+        "pilot_source_grants": "SELECT",
         "capture_cursors": (
             "SELECT, UPDATE (confirmed_through, checked_at, has_gap, highest_seen, "
             "verified_later, generation, unsettled_albums, initial_after, transport_through, album_attempts)"
         ),
         "capture_documents": "SELECT, INSERT",
         "capture_revisions": "SELECT, INSERT",
+        "capture_retired_positions": "SELECT",
+        "capture_retired_deliveries": "SELECT",
+        "capture_retired_job_stages": "SELECT",
         "capture_ocr_snapshots": "SELECT, INSERT",
         "captures": "SELECT, INSERT",
         "capture_jobs": (
             "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
-            "lease_key, last_error, generation)"
+            "lease_key, last_error, generation, created_at)"
         ),
         "revocation_receipts": "SELECT",
         "publication_deletion_receipts": "SELECT",
+        "retention_approval_receipts": "SELECT",
+        "retention_sweep_receipts": "SELECT",
+        "retention_maintenance_passes": "SELECT",
         "ideas": "SELECT, INSERT",
         "proposals": "SELECT, INSERT",
         "proposal_contents": "SELECT, INSERT",
@@ -112,6 +120,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "linked_rechecks": "SELECT, INSERT, UPDATE (next_due, lease_key, lease_until, last_checked_at, outcome)",
         "analysis_budget": "SELECT, INSERT, UPDATE (total, background)",
+        "pilot_analysis_attempts": "SELECT, INSERT, UPDATE (attempt_id, state, proposal_id)",
         "decisions": "SELECT, INSERT",
         "decision_details": "SELECT, INSERT",
         "manual_capture_bindings": "SELECT, INSERT",
@@ -123,7 +132,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "original_peer_id, original_message_id)"
         ),
         "telegram_album_parts": (
-            "SELECT, INSERT, UPDATE (position, occurred_at, mode, body, photo_id, photo_edited_at, "
+            "SELECT, INSERT, UPDATE (position, occurred_at, observed_at, mode, body, photo_id, photo_edited_at, "
             "pdf_document_id, pdf_edited_at, pdf_size)"
         ),
         "telegram_capture_photos": "SELECT, INSERT",
@@ -131,6 +140,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "telegram_pdf_snapshots": "SELECT, INSERT",
         "personal_bot_links": "SELECT, INSERT, UPDATE (challenge_digest, session_digest, expires_at, user_id, chat_id), DELETE",
         "personal_bot_updates": "SELECT, INSERT, DELETE",
+        "personal_bot_update_fences": "SELECT, INSERT, DELETE",
         "personal_bot_deliveries": "SELECT, INSERT, UPDATE (state, attempted_at, message_id, observed_card_message_id)",
         "personal_bot_poll_health": "SELECT, INSERT, UPDATE (last_success, gap_after, gap_until)",
         "personal_bot_actions": "SELECT, INSERT, UPDATE (prompt_message_id, expires_at), DELETE",

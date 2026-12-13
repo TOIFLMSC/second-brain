@@ -8,7 +8,7 @@ from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.ocr_models import OCRSnapshot
-from second_brain.capture_models import Job, Revision
+from second_brain.capture_models import Job, PilotSourceGrant, RetiredJobStage, Revision
 from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
@@ -18,6 +18,7 @@ from second_brain.decision_models import (
     ProposalDocument,
     ProposalFragment,
 )
+from second_brain.retention_access import positions_after
 
 
 @dataclass(frozen=True)
@@ -35,21 +36,26 @@ class ProposalText:
     revisit_state: str | None = None
     previous_decision_id: UUID | None = None
     return_proof_ordinal: int | None = None
+    media_input: bool = False
 
 
-def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:
+def material_change_after(revision: type[Revision], *, exact: bool | ColumnElement[bool] = False) -> ColumnElement[bool]:
     later = aliased(Revision)
-    return select(later.id).where(
+    newer = select(later.id).where(
         later.workspace_id == revision.workspace_id, later.source_id == revision.source_id,
         later.document_id == revision.document_id, later.source_order > revision.source_order,
-        or_(later.digest != revision.digest, later.policy_ref != revision.policy_ref),
-    ).correlate(revision).exists()
+    )
+    if exact is not True:
+        newer = newer.where(or_(exact, later.digest != revision.digest, later.policy_ref != revision.policy_ref))
+    return or_(newer.correlate(revision).exists(), positions_after(
+        revision.workspace_id, revision.source_id, revision.document_id, revision.source_order,
+    ))
 
 
-def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_id: UUID) -> bool:
+def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_id: UUID, *, exact: bool = False) -> bool:
     return db.scalar(select(Revision.id).where(
         Revision.workspace_id == workspace_id, Revision.source_id == source_id, Revision.id == revision_id,
-        ~material_change_after(Revision),
+        ~material_change_after(Revision, exact=exact),
     )) is not None
 
 
@@ -57,14 +63,15 @@ def eligible_revision(db: Session, revision: Revision) -> bool:
     if not current_evidence(db, revision.workspace_id, revision.source_id, revision.id):
         return False
     # An out-of-order duplicate can have another prepare job even with identical text.
-    return db.scalar(select(Job.id).join(Revision, and_(
-        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
-        Revision.id == Job.revision_id, Revision.policy_ref == Job.policy_ref,
-    )).where(
-        Job.workspace_id == revision.workspace_id, Job.source_id == revision.source_id,
-        Job.stage == "prepare", Revision.document_id == revision.document_id,
-        Revision.source_order > revision.source_order,
-    ).limit(1)) is None
+    successor = select(Revision.id).where(
+        Revision.workspace_id == revision.workspace_id, Revision.source_id == revision.source_id,
+        Revision.document_id == revision.document_id, Revision.source_order > revision.source_order,
+    )
+    stages = [select(stage.revision_id).where(
+        stage.workspace_id == Revision.workspace_id, stage.source_id == Revision.source_id,
+        stage.revision_id == Revision.id, stage.stage == "prepare",
+    ).correlate(Revision).exists() for stage in (Job, RetiredJobStage)]
+    return db.scalar(successor.where(or_(*stages)).limit(1)) is None
 
 
 def ocr_superseded(content: type[ProposalContent]) -> ColumnElement[bool]:
@@ -101,9 +108,10 @@ def current_grounded_proposal(db: Session, idea: Idea, content: ProposalContent)
     if content.analysis_provider is None:
         return True
     project = db.get(Project, (idea.workspace_id, idea.project_id))
+    pilot = db.get(PilotSourceGrant, (content.workspace_id, content.source_id)) is not None
     return (
         project is not None and project.confirmed_revision == idea.project_revision
-        and current_evidence(db, idea.workspace_id, content.source_id, content.revision_id)
+        and current_evidence(db, idea.workspace_id, content.source_id, content.revision_id, exact=pilot)
         and db.scalar(select(ProposalContent.version).where(
             ProposalContent.workspace_id == content.workspace_id,
             ProposalContent.idea_id == content.idea_id,

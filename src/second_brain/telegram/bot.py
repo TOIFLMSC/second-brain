@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ from second_brain.telegram.bot_models import (
     PersonalBotDraft,
     PersonalBotLink,
     PersonalBotUpdate,
+    PersonalBotUpdateFence,
 )
 
 LINK_WINDOW = timedelta(minutes=10)
@@ -123,11 +124,15 @@ class UnlinkRequest(LinkRequest):
     action: Literal["cancel", "unlink"]
 
 
-def lock_link(db: Session, workspace_id: UUID, config: BotConfig) -> PersonalBotLink | None:
+def lock_bot(db: Session, workspace_id: UUID, bot_id: int) -> None:
     db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"second-brain:personal-bot:{workspace_id}:{config.bot_id}"},
+        {"key": f"second-brain:personal-bot:{workspace_id}:{bot_id}"},
     ).close()
+
+
+def lock_link(db: Session, workspace_id: UUID, config: BotConfig) -> PersonalBotLink | None:
+    lock_bot(db, workspace_id, config.bot_id)
     return db.get(PersonalBotLink, (workspace_id, config.bot_id), populate_existing=True, with_for_update=True)
 
 
@@ -150,16 +155,38 @@ def link_view(
     )
 
 
+def update_seen(db: Session, workspace_id: UUID, bot_id: int, update_id: int, now: datetime) -> bool:
+    saved = db.get(PersonalBotUpdateFence, (workspace_id, bot_id, digest(str(update_id))))
+    if saved is not None and saved.replay_until > now:
+        return True
+    receipt = db.get(PersonalBotUpdate, (workspace_id, bot_id, update_id))
+    return receipt is not None and receipt.received_at > now - UPDATE_HISTORY
+
+
 def mark_update(db: Session, workspace_id: UUID, config: BotConfig, update: BotUpdate, now: datetime) -> bool:
+    db.execute(delete(PersonalBotUpdateFence).where(
+        PersonalBotUpdateFence.workspace_id == workspace_id, PersonalBotUpdateFence.bot_id == config.bot_id,
+        PersonalBotUpdateFence.replay_until <= now,
+    )).close()
     db.execute(delete(PersonalBotUpdate).where(
         PersonalBotUpdate.workspace_id == workspace_id,
         PersonalBotUpdate.bot_id == config.bot_id,
         PersonalBotUpdate.received_at <= now - UPDATE_HISTORY,
-    ))
-    saved = db.scalar(insert(PersonalBotUpdate).values(
+    )).close()
+    saved = db.scalar(insert(PersonalBotUpdateFence).values(
+        workspace_id=workspace_id, bot_id=config.bot_id,
+        update_digest=digest(str(update.update_id)),
+        replay_until=func.coalesce(select(PersonalBotUpdate.received_at).where(
+            PersonalBotUpdate.workspace_id == workspace_id, PersonalBotUpdate.bot_id == config.bot_id,
+            PersonalBotUpdate.update_id == update.update_id,
+        ).scalar_subquery(), now) + UPDATE_HISTORY,
+    ).on_conflict_do_nothing().returning(PersonalBotUpdateFence.update_digest))
+    if saved is None:
+        return False
+    receipt = db.scalar(insert(PersonalBotUpdate).values(
         workspace_id=workspace_id, bot_id=config.bot_id, update_id=update.update_id, received_at=now,
     ).on_conflict_do_nothing().returning(PersonalBotUpdate.update_id))
-    return saved is not None
+    return receipt is not None
 
 
 def receive_start(

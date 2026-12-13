@@ -2,7 +2,7 @@
 
 import re
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
 
@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.analysis.ocr_store import snapshots
-from second_brain.capture_models import Capture, ManualCaptureBinding, Revision
+from second_brain.capture_models import Capture, ManualCaptureBinding, PilotSourceGrant, Revision
 from second_brain.captures import PERSONAL_INPUT_HOST
 from second_brain.db import Project, ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
@@ -35,8 +35,14 @@ from second_brain.inbox import (
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project
 from second_brain.proposal_store import current_evidence
-from second_brain.revocation_journal import Journal, JournalConfig, JournalUnavailable
-from second_brain.revoke import checked_journal
+from second_brain.retention_access import operational_deadline
+from second_brain.revocation_journal import (
+    Journal,
+    JournalConfig,
+    JournalSnapshot,
+    JournalUnavailable,
+)
+from second_brain.revoke import checked_journal, evidence_available, proposal_available
 from second_brain.source_access import load_grant, lock_source
 from second_brain.telegram.bot import (
     UPDATE_HISTORY,
@@ -76,18 +82,12 @@ class CardContext:
     proposal: Proposal
     content: ProposalContent
     journal: Journal
-    epoch: int
-    original_scope: CaptureScope | None = None
+    snapshot: JournalSnapshot
+    original: ProposalContent | None = None
 
     @property
-    def scope(self) -> CaptureScope:
-        return CaptureScope(self.idea.workspace_id, self.content.source_id, self.content.policy_ref)
-
-    @property
-    def scopes(self) -> tuple[CaptureScope, ...]:
-        if self.original_scope is not None and self.original_scope != self.scope:
-            return (self.scope, self.original_scope)
-        return (self.scope,)
+    def epoch(self) -> int:
+        return self.snapshot.epoch
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,8 @@ class Effect:
     prompt_action: UUID | None = None
     input_request: UUID | None = None
     project_query: str | None = None
+    valid_until: datetime | None = None
+    started_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -122,18 +124,19 @@ def load_context(
     if idea is None:
         return None
     lock_source(db, idea.workspace_id, idea.source_id)
+    if db.get(PilotSourceGrant, (idea.workspace_id, idea.source_id)) is not None:
+        return None
     journal, snapshot = checked_journal(db, config, idea.workspace_id)
-    original_scope = None
+    original = None
     if version != delivery.version:
         original = readable_content(db, config, idea, delivery.version)
         if original is None:
             return None
-        original_scope = CaptureScope(idea.workspace_id, original.source_id, original.policy_ref)
     proposal = db.get(Proposal, (idea.workspace_id, idea.id, version))
     content = readable_content(db, config, idea, version) if proposal else None
     if proposal is None or content is None:
         return None
-    return CardContext(idea, proposal, content, journal, snapshot.epoch, original_scope)
+    return CardContext(idea, proposal, content, journal, snapshot, original)
 
 
 def pin_guard(
@@ -142,12 +145,16 @@ def pin_guard(
     db.flush()
     stack.enter_context(context.journal.guard_epoch(context.epoch))
     now = datetime.now(UTC)
-    if expires_at <= now or not grants_available(db, (*context.scopes, *additional_scopes), now):
+    if expires_at <= now or not context_available(db, context, now, *additional_scopes):
         raise JournalUnavailable("Source grant expired before this action")
 
 
-def grants_available(db: Session, scopes: tuple[CaptureScope, ...], now: datetime) -> bool:
-    return all(not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in scopes)
+def context_available(db: Session, context: CardContext, now: datetime, *scopes: CaptureScope) -> bool:
+    return (
+        proposal_available(db, context.snapshot, context.content, now=now)
+        and (context.original is None or proposal_available(db, context.snapshot, context.original, now=now))
+        and all(not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in scopes)
+    )
 
 
 def action_matches_message(callback: BotCallback, action: PersonalBotAction, delivery: PersonalBotDelivery) -> bool:
@@ -168,6 +175,23 @@ def action_matches_message(callback: BotCallback, action: PersonalBotAction, del
 
 def draft_for(db: Session, delivery: PersonalBotDelivery) -> PersonalBotDraft | None:
     return db.scalar(select(PersonalBotDraft).where(PersonalBotDraft.delivery_id == delivery.id))
+
+
+def expires_with_policy(context: CardContext, record: PersonalBotAction | PersonalBotDraft) -> datetime:
+    return operational_deadline(context.snapshot, record.created_at, record.expires_at)
+
+
+def bound_effect(interaction: Interaction, valid_until: datetime, started_at: datetime) -> Interaction:
+    if interaction.effect is None:
+        return interaction
+    return replace(interaction, effect=replace(interaction.effect, valid_until=valid_until, started_at=started_at))
+
+
+def effect_expired(context: CardContext, effect: Effect, now: datetime) -> bool:
+    deadline = effect.valid_until
+    if deadline is not None and effect.started_at is not None:
+        deadline = operational_deadline(context.snapshot, effect.started_at, deadline)
+    return deadline is not None and deadline <= now
 
 
 def step_to(draft: PersonalBotDraft, stage: str, now: datetime) -> None:
@@ -227,13 +251,14 @@ def receive_callback(
     if context is None:
         return Interaction(answer=NEUTRAL)
     now = datetime.now(UTC)
-    if action.expires_at <= now:
+    action_until = expires_with_policy(context, action)
+    if action_until <= now:
         return Interaction(answer="Срок кнопки истёк. Откройте свежую карточку в Web.")
     if action.draft_id is None and action.kind not in MENU_ACTIONS and delivery.message_id is None:
         delivery.observed_card_message_id = message.message_id
 
     if action.kind in ("basis", "more"):
-        return Interaction(Effect(delivery.id, action.version, action.kind))
+        return bound_effect(Interaction(Effect(delivery.id, action.version, action.kind)), action_until, action.created_at)
     if action.kind == "history_current":
         return Interaction(Effect(delivery.id, action.version, "history_result", prompt_action=action.id))
     if action.kind in ("personal_input", "history_query"):
@@ -245,27 +270,27 @@ def receive_callback(
     if action.kind in ("decline", "confirm"):
         resolved = existing_receipt(db, delivery, action.version, draft)
         if resolved is not None:
-            return resolved
+            return bound_effect(resolved, action_until, action.created_at)
     if action.kind in ("decline", "rebase", "confirm") and context.content.missing_evidence is not None:
         return Interaction(answer="Недостаточно данных. Проверьте основание в Web.")
     if action.kind == "decline":
-        if draft is not None and draft.expires_at <= now:
+        if draft is not None and expires_with_policy(context, draft) <= now:
             db.delete(draft)
             db.flush()
             draft = None
         if draft is None:
             draft = PersonalBotDraft(
                 id=uuid4(), delivery_id=delivery.id, workspace_id=workspace_id, idea_id=context.idea.id,
-                version=delivery.version, stage="reason", step=0, expires_at=now + DRAFT_ACTION_TTL,
+                version=delivery.version, stage="reason", step=0, expires_at=now + DRAFT_ACTION_TTL, created_at=now,
             )
             db.add(draft)
         latest = latest_version(db, context.idea)
         step_to(draft, "compare" if draft.version != latest else draft.stage, now)
-        pin_guard(db, stack, context, min(action.expires_at, draft.expires_at))
-        return Interaction(draft_effect(delivery, draft))
+        pin_guard(db, stack, context, min(action_until, expires_with_policy(context, draft)))
+        return bound_effect(Interaction(draft_effect(delivery, draft)), action_until, action.created_at)
 
     if (
-        draft is None or draft.id != action.draft_id or draft.step != action.step or draft.expires_at <= now
+        draft is None or draft.id != action.draft_id or draft.step != action.step or expires_with_policy(context, draft) <= now
         or (action.kind != "rebase" and draft.version != action.version)
     ):
         return Interaction(answer="Шаг устарел. Откройте карточку снова.")
@@ -276,18 +301,18 @@ def receive_callback(
     if resolved is not None:
         if draft.version != action.version and action.kind == "rebase":
             db.delete(draft)
-        return resolved
+        return bound_effect(resolved, action_until, action.created_at)
     latest = latest_version(db, context.idea)
     if action.kind == "rebase" and action.version == latest and draft.stage == "compare":
         draft.version = latest
         resumed = "review" if draft.return_condition else "condition" if draft.reason or draft.constraint_index is not None else "reason"
         step_to(draft, resumed, now)
-        pin_guard(db, stack, context, min(action.expires_at, draft.expires_at))
-        return Interaction(draft_effect(delivery, draft))
+        pin_guard(db, stack, context, min(action_until, expires_with_policy(context, draft)))
+        return bound_effect(Interaction(draft_effect(delivery, draft)), action_until, action.created_at)
     if latest != draft.version:
         step_to(draft, "compare", now)
-        pin_guard(db, stack, context, min(action.expires_at, draft.expires_at))
-        return Interaction(draft_effect(delivery, draft))
+        pin_guard(db, stack, context, min(action_until, expires_with_policy(context, draft)))
+        return bound_effect(Interaction(draft_effect(delivery, draft)), action_until, action.created_at)
 
     if action.kind == "choose" and draft.stage == "reason" and action.choice is not None:
         snapshot_constraint(db, context.idea, action.choice)
@@ -310,12 +335,12 @@ def receive_callback(
         )
         record_decline(db, config, workspace_id, body)
         db.delete(draft)
-        pin_guard(db, stack, context, min(action.expires_at, draft.expires_at))
-        return Interaction(Effect(delivery.id, action.version, "receipt"))
+        pin_guard(db, stack, context, min(action_until, expires_with_policy(context, draft)))
+        return bound_effect(Interaction(Effect(delivery.id, action.version, "receipt")), action_until, action.created_at)
     else:
         return Interaction(answer=NEUTRAL)
-    pin_guard(db, stack, context, min(action.expires_at, draft.expires_at))
-    return Interaction(draft_effect(delivery, draft))
+    pin_guard(db, stack, context, min(action_until, expires_with_policy(context, draft)))
+    return bound_effect(Interaction(draft_effect(delivery, draft)), action_until, action.created_at)
 
 
 def reply_link(
@@ -356,11 +381,12 @@ def receive_draft_text(
     if context is None:
         return Interaction()
     now = datetime.now(UTC)
-    if draft.expires_at <= now:
+    original_deadline = expires_with_policy(context, draft)
+    if original_deadline <= now:
         return Interaction()
     resolved = existing_receipt(db, delivery, draft.version, draft)
     if resolved is not None:
-        return resolved
+        return bound_effect(resolved, original_deadline, draft.created_at)
     try:
         value = DESCRIPTION.validate_python(message.text)
     except ValidationError:
@@ -375,7 +401,6 @@ def receive_draft_text(
         return Interaction()
     if draft.version != latest_version(db, context.idea):
         next_stage = "compare"
-    original_deadline = draft.expires_at
     step_to(draft, next_stage, now)
     pin_guard(db, stack, context, original_deadline)
     return Interaction(draft_effect(delivery, draft))
@@ -458,7 +483,7 @@ def receive_prompt_reply(
     if not lock_delivery_sources(db, delivery, scope.source_id):
         return Interaction()
     context = load_context(db, config, delivery, action.version)
-    if context is None:
+    if context is None or expires_with_policy(context, action) <= datetime.now(UTC):
         return Interaction()
     body = ManualCapture(
         request_id=request_id,
@@ -467,7 +492,7 @@ def receive_prompt_reply(
         note=SecretStr(note), project_id=context.idea.project_id,
     )
     save_manual_capture(db, config, workspace_id, body, scope, local_only=True)
-    pin_guard(db, stack, context, action.expires_at, scope)
+    pin_guard(db, stack, context, expires_with_policy(context, action), scope)
     return Interaction(Effect(
         delivery.id, action.version, "input_receipt", prompt_action=action.id, input_request=request_id,
     ))
@@ -572,7 +597,7 @@ def prepare_history(
     project_id = anchor.project_id if effect.project_query is None else resolve_project(db, workspace_id, effect.project_query)
     candidates = locked_receipts(db, anchor, project_id)
     context = load_context(db, config, delivery, effect.version)
-    if context is None:
+    if context is None or expires_with_policy(context, action) <= datetime.now(UTC):
         return None
     for decision, idea in db.execute(candidates).yield_per(32):
         found = read_receipt(db, config, decision, idea)
@@ -582,8 +607,9 @@ def prepare_history(
         if content is None:
             return None
         code = receipt_code(db, delivery, idea.id, decision.version)
-        scope = CaptureScope(workspace_id, content.source_id, content.policy_ref)
-        pin_guard(db, stack, context, action.expires_at, scope)
+        pin_guard(db, stack, context, expires_with_policy(context, action))
+        if not proposal_available(db, context.snapshot, content, now=datetime.now(UTC)):
+            raise JournalUnavailable("Decision evidence expired before this action")
         return HistoryTarget(idea.id, decision.version, code) if code is not None else None
     return None
 
@@ -597,12 +623,15 @@ def send_history(
     if action is None:
         return
     idea = db.get(Idea, (workspace_id, target.idea_id)) if target is not None else None
-    if target is not None and (idea is None or not lock_delivery_sources(db, delivery, idea.source_id)):
+    if target is not None and (
+        idea is None or not lock_delivery_sources(db, delivery, idea.source_id)
+        or db.get(PilotSourceGrant, (workspace_id, idea.source_id)) is not None
+    ):
         return
     context = load_context(db, config, delivery, effect.version)
     if context is None:
         return
-    scopes = context.scopes
+    content = None
     body = "Решений по запросу нет\nПроверьте название проекта или измените запрос."
     if target is not None and idea is not None:
         decision = db.get(Decision, (workspace_id, idea.id, target.version))
@@ -615,7 +644,6 @@ def send_history(
         content = db.get(ProposalContent, (workspace_id, idea.id, target.version))
         if found.evidence_status != "available" or found.reason is None or found.return_condition is None or content is None:
             return
-        scopes += (CaptureScope(workspace_id, content.source_id, content.policy_ref),)
         reason = found.reason if len(found.reason) <= 600 else f"{found.reason[:599]}…"
         condition = found.return_condition if len(found.return_condition) <= 600 else f"{found.return_condition[:599]}…"
         body = (
@@ -624,7 +652,11 @@ def send_history(
         )
     with context.journal.guard_epoch(context.epoch):
         now = datetime.now(UTC)
-        if action.expires_at > now and grants_available(db, scopes, now):
+        if not context_available(db, context, now):
+            return
+        if content is not None and not proposal_available(db, context.snapshot, content, now=now):
+            return
+        if expires_with_policy(context, action) > datetime.now(UTC):
             send_card(chat_id, body, None)
 
 
@@ -655,15 +687,13 @@ def send_input_receipt(
     origin = f"https://{PERSONAL_INPUT_HOST}/{effect.input_request}/{effect.prompt_action}"
     if revision is None or not revision.local_only or revision.origin != origin:
         return
-    snapshot = context.journal.snapshot(minimum_epoch=context.epoch)
-    if snapshot.epoch != context.epoch:
-        return
-    view = capture_view(db, snapshot, row)
+    view = capture_view(db, context.snapshot, row)
     if view is None or view[0].title is None:
         return
     status = INPUT_STATUS.get(view[0].status, "Запись сохранена.")
+    ref = EvidenceRef(scope, row.revision_id)
     line_count = db.scalar(
-        snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1)
+        snapshots(ref).where(OCRSnapshot.version == 1)
         .with_only_columns(func.jsonb_array_length(OCRSnapshot.lines))
     )
     body = f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web."
@@ -673,7 +703,11 @@ def send_input_receipt(
         where = f" в проекте «{project.name}»" if project is not None else ""
         body = f"Снимок принят\n{status}\nКвитанция {row.id}\nВо «Входящих» в Web откройте «{view[0].title}»{where}."
     with context.journal.guard_epoch(context.epoch):
-        if grants_available(db, (*context.scopes, scope), datetime.now(UTC)):
+        now = datetime.now(UTC)
+        if context_available(db, context, now) and evidence_available(
+            db, context.snapshot, [ref], AccessMode.ANALYZE, now=now,
+            use="media_derived" if line_count is not None else "material",
+        ):
             send_card(chat_id, body, None)
 
 
@@ -717,17 +751,27 @@ def deliver_effect(
             chat_id, delivery, context, draft = resolved
             if context.epoch != prepared_epoch:
                 return
-            scopes = set(context.scopes)
+            comparison = None
             if compare_version is not None:
                 if latest_version(db, context.idea) != compare_version:
                     return
                 comparison = load_context(db, config, delivery, compare_version)
                 if comparison is None or comparison.epoch != prepared_epoch:
                     return
-                scopes.update(comparison.scopes)
+            prompt_action = db.get(PersonalBotAction, effect.prompt_action) if effect.prompt_action is not None else None
             for body, markup, prompt in prepared:
                 with context.journal.guard_epoch(context.epoch):
-                    if any(admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied for scope in scopes):
+                    now = datetime.now(UTC)
+                    if not context_available(db, context, now) or (
+                        comparison is not None and not context_available(db, comparison, now)
+                    ):
+                        return
+                    now = datetime.now(UTC)
+                    if (
+                        effect_expired(context, effect, now)
+                        or draft is not None and expires_with_policy(context, draft) <= now
+                        or prompt_action is not None and expires_with_policy(context, prompt_action) <= now
+                    ):
                         return
                     message_id = send_card(chat_id, body, markup)
                 if prompt and draft is not None:
@@ -756,18 +800,20 @@ def effect_context(
         return None
     chat_id, delivery = linked
     context = load_context(db, config, delivery, effect.version)
-    if context is None:
+    now = datetime.now(UTC)
+    if context is None or effect_expired(context, effect, now):
         return None
     draft = draft_for(db, delivery) if effect.draft_id else None
     if effect.draft_id and (
-        draft is None or draft.id != effect.draft_id or draft.step != effect.step or draft.expires_at <= datetime.now(UTC)
+        draft is None or draft.id != effect.draft_id or draft.step != effect.step or expires_with_policy(context, draft) <= now
     ):
         return None
     if effect.prompt_action is not None:
         prompt_kind = PROMPT_EFFECTS.get(effect.kind)
         action = available_prompt(db, delivery, effect, prompt_kind or "personal_input")
         if (
-            action is None or (prompt_kind is not None and action.prompt_message_id is not None)
+            action is None or expires_with_policy(context, action) <= now
+            or (prompt_kind is not None and action.prompt_message_id is not None)
         ):
             return None
     if draft is not None and db.get(Decision, (workspace_id, delivery.idea_id, draft.version)) is not None:

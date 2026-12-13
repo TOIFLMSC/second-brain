@@ -13,14 +13,22 @@ from pydantic import (
     SecretStr,
     ValidationError,
 )
-from sqlalchemy import and_, func, literal, or_, select, text, tuple_, union_all, update
+from sqlalchemy import and_, case, func, literal, or_, select, text, tuple_, union_all, update
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.ocr import OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.analysis.ocr_store import snapshots
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import Capture, Grant, Job, ManualCaptureBinding, Revision, Source
+from second_brain.capture_models import (
+    Capture,
+    Grant,
+    Job,
+    ManualCaptureBinding,
+    PilotSourceGrant,
+    Revision,
+    Source,
+)
 from second_brain.captures import Envelope, Receipt, capture
 from second_brain.db import Db, Project
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
@@ -33,6 +41,14 @@ from second_brain.proposal_store import (
     material_change_after,
     obsolete_linked_documents,
     ocr_superseded,
+)
+from second_brain.retention_access import (
+    evidence_retained,
+    operational_visible,
+    positions_after,
+    proposal_uses_media,
+    retention_observed,
+    retention_visible,
 )
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
@@ -102,17 +118,22 @@ def decode_cursor(value: str) -> Cursor:
 def active_grants(workspace_id: UUID, snapshot: JournalSnapshot):
     """Find candidates efficiently. The current policy is checked again after locking."""
     now = datetime.now(UTC)
+    pilot = and_(Grant.mode == "deny", Source.kind == "telegram", PilotSourceGrant.expires_at > now)
     return (
-        select(Grant.source_id, Grant.id, Grant.mode, Source.kind)
+        select(Grant.source_id, Grant.id, case((pilot, "analyze"), else_=Grant.mode).label("mode"), Source.kind)
         .select_from(Grant)
         .join(Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id))
         .outerjoin(TelegramBinding, and_(
             TelegramBinding.workspace_id == Source.workspace_id,
             TelegramBinding.source_id == Source.id,
         ))
+        .outerjoin(PilotSourceGrant, and_(
+            PilotSourceGrant.workspace_id == Grant.workspace_id, PilotSourceGrant.source_id == Grant.source_id,
+            PilotSourceGrant.policy_ref == Grant.id,
+        ))
         .where(
             Grant.workspace_id == workspace_id,
-            Grant.mode.in_(("reference", "analyze")),
+            or_(Grant.mode.in_(("reference", "analyze")), pilot),
             Grant.revoked_at.is_(None),
             Grant.starts_at <= now,
             Grant.expires_at > now,
@@ -215,7 +236,10 @@ def capture_view(
     scope = CaptureScope(row.workspace_id, row.source_id, row.policy_ref)
     grant = load_grant(db, scope)
     now = datetime.now(UTC)
-    if admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
+    ref = EvidenceRef(scope, row.revision_id)
+    if admit(scope, AccessMode.REFERENCE, grant, now=now).denied or not evidence_retained(
+        db, snapshot, ref, "material", now=now,
+    ):
         return None
     evidence = db.execute(
         select(Revision.mode, Revision.origin, Revision.digest, Revision.local_only).where(
@@ -255,6 +279,7 @@ def capture_view(
                 Job.source_id == row.source_id,
                 Job.policy_ref == row.policy_ref,
                 Job.stage.in_(PREPARATION_STAGES),
+                operational_visible(snapshot, Job.created_at, now=now),
                 Revision.document_id == row.document_id,
                 Revision.source_order <= row.source_order,
                 Revision.digest == evidence.digest,
@@ -274,13 +299,15 @@ def capture_view(
                     Revision.id == row.revision_id,
                 )
             )
-            if evidence.local_only:
-                original = db.scalar(snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1))
+            if evidence.local_only and evidence_retained(db, snapshot, ref, "media_derived", now=now):
+                original = db.scalar(snapshots(ref).where(OCRSnapshot.version == 1))
                 if original is not None:
                     lines = [OCRLine.model_validate(line) for line in original.lines]
                     photo_ocr = [PhotoOCRLine(text=line.text, needs_review=line.state == "needs_review") for line in lines]
                     project = db.get(Project, (row.workspace_id, row.project_id)) if row.project_id is not None else None
                     photo_project_name = project.name if project is not None else None
+    pilot = db.get(PilotSourceGrant, (row.workspace_id, row.source_id)) if evidence.local_only else None
+    origin = evidence.origin if not evidence.local_only or pilot is not None and pilot.policy_ref == row.policy_ref else None
     return CaptureDetail(
         id=row.id,
         kind="capture",
@@ -288,7 +315,7 @@ def capture_view(
         revision_id=row.revision_id,
         status=status,
         title=row.title if analyze else None,
-        origin=None if evidence.local_only else evidence.origin,
+        origin=origin,
         note=note,
         photo_ocr=photo_ocr,
         photo_project_name=photo_project_name,
@@ -400,6 +427,7 @@ def inbox_candidates(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot,
     project_id: UUID | None, cursor: Cursor | None, limit: int,
 ):
+    now = datetime.now(UTC)
     grants = active_grants(workspace_id, snapshot).cte("active_inbox_grants")
     versions = (
         select(Proposal.idea_id, func.max(Proposal.version).label("version"))
@@ -409,7 +437,11 @@ def inbox_candidates(
     proposal_evidence = aliased(Revision)
     capture_evidence = aliased(Revision)
     later_evidence = aliased(Revision)
-    visible_ideas = (
+    pilot_proposal = select(PilotSourceGrant.source_id).where(
+        PilotSourceGrant.workspace_id == proposal_evidence.workspace_id,
+        PilotSourceGrant.source_id == proposal_evidence.source_id,
+    ).correlate(proposal_evidence).exists()
+    ideas_query = (
         select(
             Idea.id.label("id"), Idea.source_id, Idea.project_id, Idea.document_id, Proposal.version,
             Proposal.published_at.label("observed_at"), ProposalContent.revision_id,
@@ -443,17 +475,26 @@ def inbox_candidates(
         .where(Idea.workspace_id == workspace_id,
                tuple_(proposal_evidence.source_id, proposal_evidence.document_id).not_in(snapshot.document_denials),
                or_(ProposalContent.analysis_provider.is_(None), and_(
-                   Project.confirmed_revision == Idea.project_revision, ~material_change_after(proposal_evidence),
+                   Project.confirmed_revision == Idea.project_revision,
+                   ~material_change_after(proposal_evidence, exact=pilot_proposal),
                    ~ocr_superseded(ProposalContent),
                    ~obsolete_linked_documents(ProposalContent),
                )))
-    ).cte("visible_inbox_ideas")
+    )
+    if snapshot.retention:
+        observed = retention_observed(snapshot, proposal_evidence)
+        ideas_query = ideas_query.where(
+            retention_visible(snapshot, observed, grants.c.kind, now=now, use="derived"),
+            or_(~proposal_uses_media(), retention_visible(snapshot, observed, grants.c.kind, now=now, use="media")),
+        )
+    visible_ideas = ideas_query.cte("visible_inbox_ideas")
     latest = (
         select(
             Capture.id, Capture.source_id, Capture.project_id, Capture.policy_ref,
             Capture.revision_id, Capture.observed_at, Capture.document_id, Capture.status,
             Capture.source_order,
             Capture.title.is_not(None).label("has_title"), capture_evidence.digest,
+            retention_observed(snapshot, capture_evidence).label("retention_start"),
             func.row_number().over(
                 partition_by=(Capture.source_id, Capture.document_id, Capture.project_id),
                 order_by=(Capture.source_order.desc(), Capture.observed_at.desc(), Capture.id.desc()),
@@ -470,6 +511,7 @@ def inbox_candidates(
     scheduled = select(Job.id).where(
         Job.workspace_id == workspace_id, Job.source_id == latest.c.source_id,
         Job.revision_id == latest.c.revision_id, Job.stage.in_(PREPARATION_STAGES),
+        operational_visible(snapshot, Job.created_at, now=now),
     ).correlate(latest).exists()
     changed_after_proposal = select(later_evidence.id).where(
         later_evidence.workspace_id == workspace_id,
@@ -491,7 +533,11 @@ def inbox_candidates(
         .join(grants, and_(
             grants.c.source_id == latest.c.source_id, grants.c.id == latest.c.policy_ref,
         ))
-        .where(latest.c.position == 1, ~select(visible_ideas.c.id).where(
+        .where(
+            latest.c.position == 1,
+            ~positions_after(workspace_id, latest.c.source_id, latest.c.document_id, latest.c.source_order),
+            retention_visible(snapshot, latest.c.retention_start, grants.c.kind, now=now, use="material"),
+            ~select(visible_ideas.c.id).where(
             visible_ideas.c.source_id == latest.c.source_id,
             or_(
                 visible_ideas.c.revision_id == latest.c.revision_id,

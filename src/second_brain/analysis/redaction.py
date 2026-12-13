@@ -16,9 +16,9 @@ PRIVATE_TEXT = re.compile(
 )
 
 
-def _mask(match: re.Match[str]) -> str:
-    return "".join("\n" if char == "\n" else "~" for char in match.group())
-
-
 def redacted(value: str) -> str:
-    return PRIVATE_TEXT.sub(_mask, LINKS.sub(_mask, value))
+    masked = list(value)
+    for pattern in (LINKS, PRIVATE_TEXT):
+        for match in pattern.finditer(value):
+            masked[match.start():match.end()] = ["\n" if char == "\n" else "~" for char in match.group()]
+    return "".join(masked)

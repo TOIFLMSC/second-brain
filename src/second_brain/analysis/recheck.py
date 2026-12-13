@@ -25,8 +25,9 @@ from second_brain.db import Owner
 from second_brain.decision_models import LinkedRecheck, ProposalContent, ProposalDocument
 from second_brain.policy import CaptureScope, EvidenceRef
 from second_brain.proposal_store import eligible_revision, material_change_after
+from second_brain.retention_access import proposal_uses_media, retention_observed, retention_visible
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot, JournalUnavailable
-from second_brain.revoke import checked_journal
+from second_brain.revoke import checked_journal, proposal_available
 from second_brain.source_access import try_lock_source
 from second_brain.telegram.models import TelegramBinding
 
@@ -76,6 +77,7 @@ def claim_recheck(
     keys = (ProposalContent.source_id, ProposalContent.revision_id, ProposalContent.policy_ref,
             ProposalDocument.requested_url)
     due = func.coalesce(LinkedRecheck.next_due, func.min(ProposalDocument.fetched_at) + runtime.interval)
+    observed = retention_observed(snapshot, Revision)
     candidates = db.execute(current_linked_citations().with_only_columns(*keys).join(Revision, and_(
         Revision.workspace_id == ProposalContent.workspace_id, Revision.source_id == ProposalContent.source_id,
         Revision.id == ProposalContent.revision_id, Revision.policy_ref == ProposalContent.policy_ref,
@@ -98,6 +100,8 @@ def claim_recheck(
         tuple_(Revision.source_id, Revision.document_id).not_in(snapshot.document_denials),
         Source.enabled, Source.is_public, Grant.mode == "analyze", Grant.revoked_at.is_(None),
         Grant.starts_at <= now, Grant.expires_at > now, ~material_change_after(Revision),
+        retention_visible(snapshot, observed, Source.kind, now=now, use="derived"),
+        or_(~proposal_uses_media(), retention_visible(snapshot, observed, Source.kind, now=now, use="media")),
         or_(Source.kind != "telegram", and_(
             TelegramBinding.policy_ref == Revision.policy_ref, TelegramBinding.paused.is_(False),
             TelegramBinding.blocked_reason.is_(None),
@@ -160,6 +164,10 @@ def allowed_citation(
         .limit(1))
     if citation is None:
         return None
+    _, snapshot = checked_journal(db, config, scope.workspace_id)
+    content = db.get(ProposalContent, (scope.workspace_id, citation.idea_id, citation.version))
+    if content is None or not proposal_available(db, snapshot, content, now=datetime.now(UTC)):
+        return None
     return citation, binding.generation if binding is not None else 0
 
 
@@ -193,8 +201,13 @@ def recheck_lease(
             return (checked is not None and checked[1] == binding_generation
                     and citation_key(checked[0]) == initial_citation)
 
-    observed = runtime.fetcher.collect_urls((lease.requested_url,), still_allowed,
-                                           source_id=lease.evidence.scope.source_id)
+    def pdf_allowed() -> bool:
+        with factory.begin() as db:
+            return can_analyze(db, config, lease.evidence, use="media_derived")
+
+    observed = runtime.fetcher.collect_urls(
+        (lease.requested_url,), still_allowed, source_id=lease.evidence.scope.source_id, pdf_allowed=pdf_allowed,
+    )
     with factory.begin() as db:
         checked = allowed_citation(db, config, lease)
         if checked is None or checked[1] != binding_generation:
@@ -206,6 +219,9 @@ def recheck_lease(
             finish_recheck(db, lease, "conflict", min(runtime.interval, RETRY_DELAY))
             return
         if not observed:
+            finish_recheck(db, lease, "unavailable", min(runtime.interval, RETRY_DELAY))
+            return
+        if observed[0].media_type == PDF_TYPE and not can_analyze(db, config, lease.evidence, use="media_derived"):
             finish_recheck(db, lease, "unavailable", min(runtime.interval, RETRY_DELAY))
             return
         citation = checked[0]
