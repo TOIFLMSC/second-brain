@@ -12,6 +12,7 @@ from second_brain.telegram.bot_models import (
 Markup = dict[str, object]
 CARD_ACTION_TTL = timedelta(days=7)
 DRAFT_ACTION_TTL = timedelta(minutes=30)
+PILOT_DECLINE = "pilot_decline"
 
 
 def action_button(

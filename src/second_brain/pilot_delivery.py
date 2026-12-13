@@ -41,9 +41,9 @@ from second_brain.retention_policy import expired
 from second_brain.revocation_journal import JournalUnavailable
 from second_brain.revoke import proposal_available
 from second_brain.telegram.bot import lock_link
-from second_brain.telegram.bot_models import PersonalBotDelivery, PersonalBotLink
+from second_brain.telegram.bot_models import PersonalBotAction, PersonalBotDelivery, PersonalBotLink
 from second_brain.telegram.bot_poll import send_proposal_card
-from second_brain.telegram.buttons import Markup
+from second_brain.telegram.buttons import PILOT_DECLINE, Markup, action_button
 from second_brain.telegram.delivery import (
     BotSendUnknown,
     confirmed,
@@ -51,7 +51,7 @@ from second_brain.telegram.delivery import (
     saved_delivery,
 )
 
-type SendPilotCard = Callable[[int, str, Markup, Callable[[], None]], int]
+type SendPilotCard = Callable[[int, str, Markup | None, Callable[[], None]], int]
 
 
 @dataclass(frozen=True)
@@ -128,7 +128,9 @@ def deliver_approved_card(
         if db.get(Decision, (card.proposal.workspace_id, card.proposal.idea_id, card.proposal.version)) is not None:
             raise ProbeUnavailable("The selected proposal already has a decision")
         guard.enter_context(card.target.journal.guard_epoch(card.target.snapshot.epoch))
-        reserved = create_delivery(db, card.proposal, card.link, now=datetime.now(UTC), attempted=True)
+        now = datetime.now(UTC)
+        reserved = create_delivery(db, card.proposal, card.link, now=now, attempted=True)
+        decline = action_button(db, reserved, PILOT_DECLINE, "Отклонить", now) if card.content.missing_evidence is None else None
         delivery_id, code = reserved.id, reserved.code
 
     sending_started = False
@@ -146,7 +148,10 @@ def deliver_approved_card(
             if redacted(card.content.title) != card.content.title:
                 raise ProbeUnavailable("The card title contains protected text")
             text = card_message(card.content.title, code)
-            markup: Markup = {"inline_keyboard": [[{"text": "Скопировать код", "copy_text": {"text": code}}]]}
+            keyboard: list[list[dict[str, object]]] = [[{"text": "Скопировать код", "copy_text": {"text": code}}]]
+            if decline is not None:
+                keyboard.append([dict(decline)])
+            markup: Markup = {"inline_keyboard": keyboard}
             target = card.target
             observed = db.scalar(select(retention_observed(target.snapshot, Revision)).where(
                 Revision.workspace_id == target.revision.workspace_id,
@@ -183,6 +188,11 @@ def deliver_approved_card(
                 if not sending_started or type(sent_id) is not int or not 0 < sent_id < 2**63:
                     raise BotSendUnknown("Could not confirm Telegram card delivery")
             row.state, row.message_id = "sent", sent_id
+            if decline is not None:
+                action = db.get(PersonalBotAction, UUID(hex=decline["callback_data"]))
+                if action is None:
+                    raise ProbeUnavailable("The reserved action changed")
+                action.prompt_message_id = sent_id
     except BotSendUnknown:
         return DeliveryOutcome("unknown", code)
     except (ProbeUnavailable, JournalUnavailable, HTTPException, OSError, ValueError):
@@ -235,14 +245,14 @@ def main() -> None:
                     verify_connection()
                     require_endpoint(local, credentials, inputs, args.endpoint_proof)
 
-                async def post(chat_id: int, text: str, markup: Markup, before_body: Callable[[], None]) -> int:
+                async def post(chat_id: int, text: str, markup: Markup | None, before_body: Callable[[], None]) -> int:
                     async with httpx.AsyncClient(
                         base_url=f"https://api.telegram.org/bot{credentials.bot_credential}/",
                         trust_env=False, follow_redirects=False,
                     ) as client:
                         return await send_proposal_card(client, chat_id, text, markup, before_body=before_body)
 
-                def send(chat_id: int, text: str, markup: Markup, before_body: Callable[[], None]) -> int:
+                def send(chat_id: int, text: str, markup: Markup | None, before_body: Callable[[], None]) -> int:
                     return asyncio.run(post(chat_id, text, markup, before_body))
 
                 outcome = deliver_approved_card(local, sessionmaker(engine), args.message_id, args.proposal_id, require, send)

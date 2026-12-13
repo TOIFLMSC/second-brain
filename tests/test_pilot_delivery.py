@@ -24,6 +24,7 @@ from second_brain.pilot_delivery import deliver_approved_card
 from second_brain.pilot_probe import ProbeUnavailable
 from second_brain.telegram.bot_models import PersonalBotAction, PersonalBotDelivery, PersonalBotLink
 from second_brain.telegram.bot_poll import send_proposal_card
+from second_brain.telegram.buttons import PILOT_DECLINE
 from second_brain.telegram.delivery import dispatch_next
 from second_brain.telegram.pilot_intake import store_approved_posts
 
@@ -68,9 +69,12 @@ def test_pilot_delivery_transfers_one_code_and_web_opens_original_decision(captu
                 "Synthetic finding", saved.code,
                 "В Second Brain откройте «Решения». Введите код в поле «Причина решения или код» и нажмите «Найти».",
             ]
-            assert payload["reply_markup"] == {
-                "inline_keyboard": [[{"text": "Скопировать код", "copy_text": {"text": saved.code}}]],
-            }
+            action = witness.scalars(select(PersonalBotAction)).one()
+            assert action.kind == PILOT_DECLINE and action.prompt_message_id is None
+            assert payload["reply_markup"]["inline_keyboard"] == [
+                [{"text": "Скопировать код", "copy_text": {"text": saved.code}}],
+                [{"text": "Отклонить", "callback_data": action.id.hex}],
+            ]
         return httpx.Response(200, json={
             "ok": True, "result": {"message_id": 149, "chat": {"type": "private", "id": chat_id}},
         })
@@ -84,7 +88,8 @@ def test_pilot_delivery_transfers_one_code_and_web_opens_original_decision(captu
     with factory() as db:
         saved = db.scalars(select(PersonalBotDelivery)).one()
         assert saved.state == "sent" and saved.message_id == 149
-        assert not db.scalars(select(PersonalBotAction.id)).all()
+        action = db.scalars(select(PersonalBotAction)).one()
+        assert action.kind == PILOT_DECLINE and action.prompt_message_id == 149
     lookup = client.get("/owner/telegram/card-code", params={"code": outcome.code.lower()})
     assert lookup.status_code == 200 and lookup.json()["version"] == 1
     original = client.get(f"/ideas/{lookup.json()['idea_id']}", params={"version": 1})

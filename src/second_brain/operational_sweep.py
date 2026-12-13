@@ -79,7 +79,7 @@ def sweep_bot_actions(
     db.scalars(deliveries.order_by(PersonalBotDelivery.id).with_for_update()).all()
     drafts = select(PersonalBotDraft.id).where(
         PersonalBotDraft.delivery_id.in_(deliveries),
-        ~operational_visible(snapshot, PersonalBotDraft.created_at, now=now),
+        or_(PersonalBotDraft.expires_at <= now, ~operational_visible(snapshot, PersonalBotDraft.created_at, now=now)),
     )
     db.execute(delete(PersonalBotAction).where(
         PersonalBotAction.delivery_id.in_(deliveries),

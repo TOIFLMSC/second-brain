@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.analysis.extract import AnalysisInput, EvidenceFragment, GroundedProposal
 from second_brain.analysis.ocr_models import OCRSnapshot
-from second_brain.capture_models import RetiredPosition, Revision, Source
+from second_brain.capture_models import PilotSourceGrant, RetiredPosition, Revision, Source
 from second_brain.db import ProjectSnapshot
 from second_brain.decision_models import (
     Decision,
@@ -84,6 +84,11 @@ def source_span(
     else:
         if revision.observed_at <= since:
             return None
+        if revision.local_only and db.get(PilotSourceGrant, (revision.workspace_id, revision.source_id)) is not None:
+            # Point reads use 1 for the original and the Telegram edit timestamp for later editions.
+            reported = revision.occurred_at.timestamp() if revision.source_order == 1 else revision.source_order
+            if reported <= since.timestamp():
+                return None
         source = revision.body or ""
     return source, evidence.start, evidence.end
 

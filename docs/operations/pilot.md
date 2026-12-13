@@ -136,6 +136,18 @@ After the owner authorizes the delivery, use the same message ID and the proposa
 uv run --frozen python -m second_brain.pilot_delivery --confirm-network-delivery --message-id <approved-message-id> --proposal-id <published-proposal-uuid> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
 ```
 
-The attempt is recorded before Telegram is contacted. A valid reply for the paired private chat confirms the send. If Telegram's reply is missing or invalid, check the paired chat for the recorded code. Repeating the same authorized command returns the saved state without sending another message. A confirmed local denial before sending records the stopped attempt. Use Web to record a decision. Pilot-specific decision buttons and live acceptance are separate steps.
+The attempt is recorded before Telegram is contacted. A valid reply for the paired private chat confirms the send. If Telegram's reply is missing or invalid, check the paired chat for the recorded code. Repeating the same authorized command returns the saved state without sending another message. A confirmed local denial before sending records the stopped attempt. The card offers **Отклонить** when the proposal has enough evidence. The decision can also be recorded in Web.
 
 Keep the pilot stopped after restoring an earlier database copy until you have reconciled any deliveries that occurred after the backup as well as model usage. A code follows the original edition and can stop working after expiry, revocation, or a change to the pairing. Run `uv run --frozen pytest tests/test_pilot_delivery.py tests/test_personal_delivery.py` to verify the dedicated route and the general bot queue with a disposable PostgreSQL database and an emulated transport.
+
+## Record a refusal and revisit it
+
+After the owner authorizes polling the dedicated pilot bot for decisions, stop its ordinary worker and use the same local approval and proof. Both polling modes use the same exclusive lock. Pilot mode reads the bot's update stream and processes only actions on approved personal cards. Use the dedicated bot for the pilot so other workflows do not depend on these updates.
+
+```shell
+uv run --frozen python -m second_brain.pilot_bot --confirm-network-actions --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+Add `--once` to process one update batch. In the paired private chat, choose **Отклонить**, reply to each confirmed invitation, and review the reason and return condition before saving. Keep the card code for opening the exact refusal in Web. A repeated confirmation returns the existing result. If the bot cannot confirm an invitation or does not continue, use the code in Web. A new edit makes the old decision buttons unavailable for changes.
+
+Keep the approved grant and retention window valid through the follow-up. For the real seven-day check, record when the first refusal was saved and refresh the recovery archive and endpoint proof before reading the new edition. A late observation of an edit made before the refusal does not establish that the return condition was met. Run `uv run --frozen pytest tests/test_pilot_actions.py` to exercise the exact reply and callback bindings, refusal, replay, and the virtual-week check locally.

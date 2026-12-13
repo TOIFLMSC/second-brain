@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import Protocol
@@ -11,7 +12,8 @@ from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import Connection, create_engine, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.ocr import PreparedImage, Recognition, TesseractEngine
@@ -50,13 +52,21 @@ class BotTransport(Protocol):
     def answer_callback(self, callback_id: str, message: str | None) -> None: ...
 
 
+class PilotPollMode(Protocol):
+    def verify(self) -> None: ...
+
+    def handle(self, update: BotUpdate) -> None: ...
+
+
 class TelegramBotAPI:
-    def __init__(self, client: httpx.Client) -> None:
+    def __init__(self, client: httpx.Client, *, before_body: Callable[[], None] | None = None) -> None:
         self.client = client
+        self.before_body = before_body
 
     def call(self, method: str, payload: dict[str, object]) -> object:
         try:
-            response = self.client.post(method, json=payload)
+            request = self.client.build_request("POST", method, json=payload)
+            response = self.client.send(guarded_body(request, self.before_body))
             data = response.json()
         except (httpx.HTTPError, ValueError):
             raise BotTransportError("Telegram Bot API unavailable") from None
@@ -92,14 +102,27 @@ class TelegramBotAPI:
         self.call("answerCallbackQuery", payload)
 
 
-class CheckedCardBody(httpx.AsyncByteStream):
+class CheckedBody(httpx.SyncByteStream, httpx.AsyncByteStream):
     def __init__(self, content: bytes, require: Callable[[], None]) -> None:
         self.content = content
         self.require = require
 
+    def __iter__(self) -> Iterator[bytes]:
+        self.require()
+        yield self.content
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
         self.require()
         yield self.content
+
+
+def guarded_body(request: httpx.Request, before_body: Callable[[], None] | None) -> httpx.Request:
+    if before_body is None:
+        return request
+    return httpx.Request(
+        request.method, request.url, headers=request.headers, extensions=request.extensions,
+        stream=CheckedBody(request.content, before_body),
+    )
 
 
 async def send_proposal_card(
@@ -115,12 +138,7 @@ async def send_proposal_card(
     try:
         async with asyncio.timeout(CARD_SEND_SECONDS):
             request = client.build_request("POST", "sendMessage", json=payload)
-            if before_body is not None:
-                request = httpx.Request(
-                    request.method, request.url, headers=request.headers, extensions=request.extensions,
-                    stream=CheckedCardBody(request.content, before_body),
-                )
-            reply = await client.send(request)
+            reply = await client.send(guarded_body(request, before_body))
             data = reply.json()
     except (httpx.HTTPError, TimeoutError, ValueError):
         raise BotSendUnknown("Could not confirm Telegram card delivery") from None
@@ -141,7 +159,7 @@ class PersonalBotPoller:
     def __init__(
         self, factory: sessionmaker[Session], workspace_id: UUID, config: BotConfig, transport: BotTransport,
         *, journal: JournalConfig | None = None, send_card: SendCard | None = None,
-        download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None,
+        download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None, pilot: PilotPollMode | None = None,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
@@ -151,20 +169,31 @@ class PersonalBotPoller:
         self.send_card = send_card
         self.download = download
         self.recognize = recognize
+        self.pilot = pilot
         self.offset: int | None = None
         self.offset_until = 0.0
 
     def poll_once(self) -> None:
-        if self.send_card is not None:
+        if self.pilot is not None:
+            self.pilot.verify()
+        elif self.send_card is not None:
             dispatch_next(self.factory, self.journal, self.workspace_id, self.config, self.send_card)
         # A previously confirmed ID can be larger than the first ID after idle reset.
         batch = self.transport.updates(self.offset if monotonic() < self.offset_until else None)
         self.offset = None
         offset_until = monotonic() + OFFSET_WINDOW_SECONDS
+        if self.pilot is not None:
+            self.pilot.verify()
         with self.factory.begin() as db:
             record_poll_success(db, self.workspace_id, self.config, datetime.now(UTC))
-            cleanup_expired(db, self.workspace_id, self.config, datetime.now(UTC))
+            if self.pilot is None:
+                cleanup_expired(db, self.workspace_id, self.config, datetime.now(UTC))
         for update in sorted(batch, key=lambda event: event.update_id):
+            if self.pilot is not None:
+                self.pilot.handle(update)
+                self.offset = update.update_id + 1
+                self.offset_until = offset_until
+                continue
             if update.callback_query is not None or (update.message is not None and update.message.reply_to_message is not None):
                 if update.callback_query is None and update.message is not None and update.message.photo is not None:
                     result = process_photo_reply(
@@ -197,6 +226,27 @@ class PersonalBotPoller:
                     log.warning("Telegram pairing reply could not be confirmed")
 
 
+@contextmanager
+def locked_personal_poller(control: Connection, workspace_id: UUID, bot_id: int) -> Iterator[Callable[[], None]]:
+    lock_key = {"key": f"second-brain:personal-bot-poller:{workspace_id}:{bot_id}"}
+    if not control.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), lock_key):
+        raise BotTransportError("A personal bot worker already holds the polling lock")
+    backend = control.scalar(text("SELECT pg_backend_pid()"))
+    control.commit()
+
+    def verify() -> None:
+        if control.scalar(text("SELECT pg_backend_pid()")) != backend:
+            raise RuntimeError("The personal bot polling lock was lost")
+        control.commit()
+
+    try:
+        yield verify
+    finally:
+        with suppress(SQLAlchemyError):
+            control.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), lock_key).close()
+            control.commit()
+
+
 def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = Settings.from_env()
@@ -210,11 +260,7 @@ def main() -> None:
             workspace_id = control.scalar(select(Owner.workspace_id))
             if workspace_id is None:
                 raise SystemExit("Configure the Web owner before running the personal bot")
-            lock_key = f"second-brain:personal-bot-poller:{workspace_id}:{config.bot_id}"
-            if not control.scalar(text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), {"key": lock_key}):
-                raise SystemExit("A personal bot worker already holds the polling lock")
-            control.commit()
-            with httpx.Client(
+            with locked_personal_poller(control, workspace_id, config.bot_id) as verify, httpx.Client(
                 base_url=f"https://api.telegram.org/bot{bot_credential}/", timeout=httpx.Timeout(32, connect=5),
                 trust_env=False, follow_redirects=False,
             ) as client, asyncio.Runner() as runner:
@@ -244,8 +290,7 @@ def main() -> None:
                     )
                     while True:
                         # A lost connection ends this worker along with its session lock.
-                        control.execute(text("SELECT 1")).close()
-                        control.commit()
+                        verify()
                         try:
                             poller.poll_once()
                         except BotTransportError:
@@ -254,6 +299,8 @@ def main() -> None:
                 finally:
                     runner.run(sender.aclose())
                     runner.run(files.aclose())
+    except BotTransportError as error:
+        raise SystemExit(str(error)) from None
     finally:
         engine.dispose()
 
