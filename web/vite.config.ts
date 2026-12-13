@@ -6,7 +6,8 @@ if (api.protocol !== "http:" || api.hostname !== "127.0.0.1" || api.origin !== a
 }
 
 const proxy = {
-  "^/(session|owner|projects|inbox|ideas|decisions|evidence|testing|sources|captures|brief|rss)(/|\\?|$)": {
+  "^/api/ideas/": { target: api.origin, changeOrigin: true, rewrite: (path: string) => path.slice(4) },
+  "^/(session|owner|projects|inbox|decisions|handoffs|evidence|testing|sources|captures|brief|rss)(/|\\?|$)": {
     target: api.origin,
     changeOrigin: true,
   },

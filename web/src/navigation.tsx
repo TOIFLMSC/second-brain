@@ -8,6 +8,20 @@ export function locationFor(view: string, values: Values = {}) {
   return withQuery("", { view, ...values });
 }
 
+export function ideaLocation(id: string, values: Values = {}) {
+  return withQuery(`/ideas/${encodeURIComponent(id)}`, values);
+}
+
+function pageQuery(route: string) {
+  const [path, search = ""] = route.split("?", 2);
+  const query = new URLSearchParams(search);
+  const idea = /^\/ideas\/([0-9a-f-]{36})\/?$/i.exec(path);
+  if (idea) { query.set("view", "idea"); query.set("id", idea[1]); }
+  return query;
+}
+
+const currentRoute = () => window.location.pathname + window.location.search;
+
 type Navigation = {
   location: string;
   restoring: boolean;
@@ -24,13 +38,14 @@ function focusMain() {
 }
 
 export function Navigator({ children }: PropsWithChildren) {
-  const [location, setLocation] = useState(window.location.search);
+  const [route, setRoute] = useState(currentRoute);
+  const location = pageQuery(route).toString();
   const [restoring, setRestoring] = useState(false);
 
   useEffect(() => {
     const restore = () => {
       setRestoring(true);
-      setLocation(window.location.search);
+      setRoute(currentRoute());
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
@@ -62,11 +77,12 @@ export function Navigator({ children }: PropsWithChildren) {
   }, [location, restoring]);
 
   const go = (to: string, replace = false) => {
-    if (to === window.location.search) return;
-    if (replace) history.replaceState(history.state, "", to);
+    const destination = to.startsWith("?") ? `/${to}` : to;
+    if (destination === currentRoute()) return;
+    if (replace) history.replaceState(history.state, "", destination);
     else {
-      const current = new URLSearchParams(window.location.search).get("view") ?? "inbox";
-      const next = new URLSearchParams(to).get("view");
+      const current = pageQuery(currentRoute()).get("view") ?? "inbox";
+      const next = pageQuery(destination).get("view");
       const entrance = current === "inbox" && (next === "idea" || next === "capture-detail");
       const parents = history.state?.groupingDepth;
       const groupingDepth = next === "grouping" && current === "today" ? 1
@@ -74,16 +90,17 @@ export function Navigator({ children }: PropsWithChildren) {
       history.replaceState({
         ...history.state, focus: document.activeElement?.id, scroll: window.scrollY,
       }, "");
-      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0, groupingDepth }, "", to);
+      history.pushState({ from: current, inboxPages: entrance ? history.state?.inboxPages : 0, groupingDepth }, "", destination);
     }
-    setLocation(to);
+    setRoute(destination);
     setRestoring(false);
     window.scrollTo(0, 0);
   };
   const back = (fallback: string, sourceView: string) => {
     const depth = history.state?.groupingDepth;
-    const current = new URLSearchParams(window.location.search).get("view");
+    const current = pageQuery(currentRoute()).get("view");
     if (current === "grouping" && sourceView === "today" && typeof depth === "number" && depth > 0) history.go(-depth);
+    else if (sourceView === "search" && history.state?.from && pageQuery(currentRoute()).get("from") === "search") history.back();
     else if (history.state?.from === sourceView) history.back();
     else go(fallback);
   };
@@ -106,10 +123,10 @@ export function Link({
   href = "", onClick, ...rest
 }: ComponentPropsWithRef<"a">) {
   const { go } = useNavigation();
-  return <a {...rest} href={href} onClick={(event) => {
+  return <a {...rest} href={href.startsWith("?") ? `/${href}` : href} onClick={(event) => {
     onClick?.(event);
     if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey ||
-      event.metaKey || event.shiftKey || !href.startsWith("?")) return;
+      event.metaKey || event.shiftKey || !(href.startsWith("?") || href.startsWith("/ideas/"))) return;
     event.preventDefault();
     go(href);
   }} />;

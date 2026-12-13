@@ -2,11 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, PropsWithChildren } from "react";
 import { ApiError, dateLabel, statusLabel, withQuery } from "./api";
 import type { CaptureDetail, Decision, Idea } from "./api";
+import { CodexDraft } from "./CodexDraft";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useClient, useLoad, useMutation } from "./state";
 
 function casePath(id: string, version?: number | string | null) {
-  return withQuery(`/ideas/${encodeURIComponent(id)}`, { version });
+  return withQuery(`/api/ideas/${encodeURIComponent(id)}`, { version });
 }
 
 function Article({ children, query, ready, focusStart = false, label = "Карточка находки" }: PropsWithChildren<{
@@ -16,9 +17,11 @@ function Article({ children, query, ready, focusStart = false, label = "Карт
   const card = useRef<HTMLElement>(null);
   const origin = query.get("from");
   const from = origin === "entry" && query.get("decision") ? "entry"
-    : origin === "journal" || origin === "telegram" || origin === "today" ? origin : "inbox";
+    : origin === "journal" || origin === "telegram" || origin === "today" || origin === "search" ? origin : "inbox";
+  const direct = !window.history.state?.from && window.location.pathname.startsWith("/ideas/");
   const destination = from === "entry"
     ? locationFor("entry", { id: query.get("decision"), q: query.get("q"), date: query.get("date") })
+    : from === "search" ? locationFor("inbox")
     : from === "journal" ? locationFor("journal", { q: query.get("q") })
     : from === "telegram" ? locationFor("telegram")
     : from === "today" ? locationFor("today", {
@@ -42,10 +45,10 @@ function Article({ children, query, ready, focusStart = false, label = "Карт
     }
   }}>
     <div className="case-inner">
-      <Link className={focusStart || from === "journal" || from === "telegram" || from === "today" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
+      <Link className={focusStart || direct || from === "journal" || from === "telegram" || from === "today" || from === "search" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
         if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault(); exit();
-      }}>{{ entry: "К записи решения", journal: "К результатам поиска", telegram: "К настройкам Telegram", today: "К обзору", inbox: "К входящим" }[from]}</Link>
+      }}>{{ entry: "К записи решения", search: "К результатам поиска", journal: "К результатам поиска", telegram: "К настройкам Telegram", today: "К обзору", inbox: "К входящим" }[from]}</Link>
       {children}
     </div>
   </article>;
@@ -235,6 +238,8 @@ function ProposalBody({ idea, query }: { idea: Idea; query: URLSearchParams }) {
         href={compare(idea.version - 1, idea.version)}>Сравнить редакции</Link>}
       <Link className="link-button secondary" href={locationFor("journal")}>Открыть решения</Link>
     </div>
+    {!stale && !idea.project_archived && !idea.missing_evidence && idea.decision_id &&
+      <CodexDraft idea={idea} decisionId={idea.decision_id} />}
     {open && !stale && !idea.project_archived && !idea.decision_id && !idea.missing_evidence && <section className="case-block">
       <h3>Отклонить предложение</h3>
       <form className="form" onSubmit={(event) => void submit(event)} onKeyDown={(event) => {

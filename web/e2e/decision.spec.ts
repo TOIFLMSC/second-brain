@@ -76,6 +76,73 @@ test("records an owner refusal and blocks a second action from the old edition",
   await page.getByRole("button", { name: "Сохранить отказ" }).click();
   const decision = await (await decisionResponse).json();
   await expect(page.getByRole("heading", { name: `Решение от ${dateLabel(decision.decided_at)}` })).toBeVisible();
+  const searchCapture = await page.request.post("/inbox/captures", {
+    headers, data: {
+      request_id: crypto.randomUUID(), project_id: projectId, title: "Учебная проверка восстановления курсора",
+      origin: "https://example.test/offset", note: "Повтор чтения на локальной выборке.",
+    },
+  });
+  expect(searchCapture.status()).toBe(201);
+  const searchProposal = await page.request.post("/testing/proposals", { headers, data: {
+    ...seed, capture_id: (await searchCapture.json()).capture_id, title: "Учебная проверка восстановления курсора",
+    summary: "Замер выполнен до отключения.",
+  } });
+  expect(searchProposal.status()).toBe(201);
+  const searchDecision = await page.request.post("/decisions", { headers, data: {
+    proposal_id: (await searchProposal.json()).proposal_id, expected_version: 1, action_key: crypto.randomUUID(),
+    reason: "Возврат с курсора не измеряли", return_condition: "После обрыва читается последний курсор.",
+  } });
+  expect(searchDecision.status()).toBe(201);
+  await page.setViewportSize({ width: 390, height: 840 });
+  await page.keyboard.press("Control+k");
+  const search = page.getByRole("dialog", { name: "Поиск" });
+  const searchInput = search.getByLabel("Причина решения или код");
+  await expect(searchInput).toBeFocused();
+  await searchInput.fill("Нет исходной зоны");
+  const searchResult = search.getByRole("link", { name: seed.title });
+  await expect(searchResult).toBeVisible();
+  for (const [width, fontSize] of [[320, 16], [390, 16], [736, 16], [1024, 16], [1440, 16], [320, 32], [390, 32]]) {
+    await page.setViewportSize({ width, height: 840 });
+    await page.evaluate((size) => { document.documentElement.style.fontSize = `${size}px`; }, fontSize);
+    await expect(search.getByRole("button", { name: "Закрыть" })).toBeVisible();
+    expect(await search.evaluate((dialog) => dialog.scrollWidth)).toBe(await search.evaluate((dialog) => dialog.clientWidth));
+  }
+  await page.setViewportSize({ width: 390, height: 840 });
+  await page.evaluate(() => { document.documentElement.style.removeProperty("font-size"); });
+  await page.keyboard.press("ArrowDown");
+  await expect(searchResult).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Control+k");
+  await searchInput.fill("Возврат с курсора");
+  const nestedResult = search.getByRole("link", { name: "Учебная проверка восстановления курсора" });
+  await expect(nestedResult).toBeVisible();
+  await nestedResult.click();
+  await page.getByRole("link", { name: "К результатам поиска" }).click();
+  await expect(searchInput).toHaveValue("Возврат с курсора");
+  await expect(nestedResult).toBeFocused();
+  await page.keyboard.press("Escape");
+  await page.getByRole("link", { name: "К результатам поиска" }).click();
+  await expect(searchInput).toHaveValue("Нет исходной зоны");
+  await expect(searchResult).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.getByRole("link", { name: "Открыть редакцию 1" }).click();
+  expect(new URL(page.url()).pathname).toBe(`/ideas/${id}`);
+  const direct = await context.newPage();
+  await direct.goto(`/ideas/${id}`);
+  await expect(direct.getByRole("heading", { name: seed.title })).toBeVisible();
+  await expect(direct.getByRole("link", { name: "К входящим" })).toBeVisible();
+  await direct.close();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async () => { throw new DOMException("Denied by browser", "NotAllowedError"); },
+    } });
+  });
+  await page.getByRole("button", { name: "Подготовить черновик для Codex" }).click();
+  await expect(page.getByRole("heading", { name: "Черновик для Codex" })).toBeFocused();
+  await expect(page.getByRole("article", { name: "Текст черновика" })).toContainText("Экспорт включает зону IANA");
+  const copy = page.waitForResponse((response) => response.url().endsWith("/handoffs") && response.status() === 200);
+  await page.getByRole("button", { name: "Скопировать черновик" }).click();
+  await expect(page.getByLabel("Текст для ручного копирования")).toHaveValue((await (await copy).json()).markdown);
 
   const advanced = await page.request.post("/testing/advance-week", { headers });
   expect(advanced.status()).toBe(200);
@@ -95,6 +162,10 @@ test("records an owner refusal and blocks a second action from the old edition",
       summary: "Экспорт включает зону IANA." },
   });
   expect(edition.status()).toBe(201);
+  await page.getByRole("button", { name: "Скопировать черновик" }).click();
+  await expect(page.getByRole("article", { name: "Текст черновика" })).toHaveCount(0);
+  await expect(page.getByLabel("Текст для ручного копирования")).toHaveCount(0);
+  await expect(page.getByText("Основание или паспорт изменились", { exact: false })).toBeVisible();
   const conflict = stale.waitForResponse((response) =>
     response.request().method() === "POST" && new URL(response.url()).pathname === "/decisions");
   await stale.getByRole("button", { name: "Сохранить отказ" }).click();
@@ -113,7 +184,7 @@ test("records an owner refusal and blocks a second action from the old edition",
   await expect(desktop.getByRole("link", { name: "Сравнить редакции" })).toBeVisible();
   expect(await desktop.evaluate(() => document.documentElement.scrollWidth)).toBe(1280);
   await desktop.close();
-  await page.getByRole("link", { name: "К решениям" }).click();
+  await page.getByRole("navigation", { name: "Разделы" }).getByRole("link", { name: "Решения", exact: true }).click();
   await page.getByLabel("Причина решения").fill("исходной зоны");
   await page.getByLabel("Дата решения").fill(decision.decided_at.slice(0, 10));
   await page.getByRole("button", { name: "Найти" }).click();

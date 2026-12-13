@@ -179,7 +179,7 @@ test("shares Telegram captures and exact decision receipts with Web", async ({ p
   expect(new URL(page.url()).searchParams.get("id")).toBe(earlier.id);
   await page.getByRole("link", { name: "Открыть редакцию 1" }).click();
   await expect(page.getByRole("heading", { name: earlierTitle })).toBeVisible();
-  expect(new URL(page.url()).searchParams.get("id")).toBe(related.idea_id);
+  expect(new URL(page.url()).pathname).toBe(`/ideas/${related.idea_id}`);
   expect(new URL(page.url()).searchParams.get("version")).toBe("1");
 
   if (!reused) await post(`/sources/${source_id}/revoke`);
