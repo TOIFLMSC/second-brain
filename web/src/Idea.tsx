@@ -16,11 +16,13 @@ function Article({ children, query, ready, focusStart = false, label = "Карт
   const card = useRef<HTMLElement>(null);
   const origin = query.get("from");
   const from = origin === "entry" && query.get("decision") ? "entry"
-    : origin === "journal" || origin === "telegram" ? origin : "inbox";
+    : origin === "journal" || origin === "telegram" || origin === "today" ? origin : "inbox";
   const destination = from === "entry"
     ? locationFor("entry", { id: query.get("decision"), q: query.get("q"), date: query.get("date") })
     : from === "journal" ? locationFor("journal", { q: query.get("q") })
-    : from === "telegram" ? locationFor("telegram") : locationFor("inbox", { project: query.get("project") });
+    : from === "telegram" ? locationFor("telegram")
+    : from === "today" ? locationFor("today", { day: query.get("day"), project: query.get("project"), event: query.get("event") })
+    : locationFor("inbox", { project: query.get("project") });
   const exit = () => back(destination, from);
   useLayoutEffect(() => {
     const view = new URLSearchParams(location).get("view");
@@ -37,9 +39,10 @@ function Article({ children, query, ready, focusStart = false, label = "Карт
     }
   }}>
     <div className="case-inner">
-      <Link className={focusStart || from === "journal" || from === "telegram" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
+      <Link className={focusStart || from === "journal" || from === "telegram" || from === "today" ? "source-link" : "mobile-back"} href={destination} onClick={(event) => {
+        if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault(); exit();
-      }}>{{ entry: "К записи решения", journal: "К результатам поиска", telegram: "К настройкам Telegram", inbox: "К входящим" }[from]}</Link>
+      }}>{{ entry: "К записи решения", journal: "К результатам поиска", telegram: "К настройкам Telegram", today: "К обзору", inbox: "К входящим" }[from]}</Link>
       {children}
     </div>
   </article>;

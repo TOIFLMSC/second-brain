@@ -13,6 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from second_brain import (
     auth,
+    brief,
     captures,
     decisions,
     ideas,
@@ -70,6 +71,7 @@ def create_app(
     app.include_router(ideas.router)
     app.include_router(decisions.router)
     app.include_router(inbox.router)
+    app.include_router(brief.router)
     app.include_router(sources.router)
 
     @app.exception_handler(RequestValidationError)

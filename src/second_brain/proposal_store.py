@@ -39,7 +39,9 @@ class ProposalText:
     media_input: bool = False
 
 
-def material_change_after(revision: type[Revision], *, exact: bool | ColumnElement[bool] = False) -> ColumnElement[bool]:
+def material_change_after(
+    revision: type[Revision], *, exact: bool | ColumnElement[bool] = False, as_of: datetime | None = None,
+) -> ColumnElement[bool]:
     later = aliased(Revision)
     newer = select(later.id).where(
         later.workspace_id == revision.workspace_id, later.source_id == revision.source_id,
@@ -47,6 +49,8 @@ def material_change_after(revision: type[Revision], *, exact: bool | ColumnEleme
     )
     if exact is not True:
         newer = newer.where(or_(exact, later.digest != revision.digest, later.policy_ref != revision.policy_ref))
+    if as_of is not None:
+        newer = newer.where(later.observed_at <= as_of, later.occurred_at <= as_of)
     return or_(newer.correlate(revision).exists(), positions_after(
         revision.workspace_id, revision.source_id, revision.document_id, revision.source_order,
     ))

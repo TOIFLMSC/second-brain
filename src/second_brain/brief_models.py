@@ -1,0 +1,59 @@
+"""Durable metadata for verified coverage and explicit evidence relationships."""
+
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKeyConstraint, Index, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from second_brain.db import Base
+
+
+class TelegramVerifiedWindow(Base):
+    __tablename__ = "telegram_verified_windows"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "policy_ref"],
+            ["capture_grants.workspace_id", "capture_grants.source_id", "capture_grants.id"],
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id"], ["capture_cursors.workspace_id", "capture_cursors.source_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("generation > 0 AND confirmed_pts > 0 AND covered_from <= covered_until", name="verified_window_range"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    generation: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    policy_ref: Mapped[UUID]
+    covered_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    covered_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    confirmed_pts: Mapped[int] = mapped_column(BigInteger)
+
+
+class EventLink(Base):
+    __tablename__ = "brief_event_links"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "member_source_id", "member_revision_id"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id", "capture_revisions.id"],
+            ondelete="CASCADE",
+        ),
+        # Keep the latest action as a fence after its anchor is purged.
+        CheckConstraint(
+            "relation IN ('republish', 'supports', 'challenges', 'detached') "
+            "AND (member_source_id, member_revision_id) <> (anchor_source_id, anchor_revision_id)",
+            name="brief_event_link_type",
+        ),
+        Index("ix_brief_event_member", "workspace_id", "member_source_id", "member_revision_id", "recorded_at", "id"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    member_source_id: Mapped[UUID]
+    member_revision_id: Mapped[UUID]
+    anchor_source_id: Mapped[UUID]
+    anchor_revision_id: Mapped[UUID]
+    relation: Mapped[str] = mapped_column(String(12))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

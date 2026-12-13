@@ -201,4 +201,5 @@ class TelegramObservation(Base):
     original_message_id: Mapped[int | None] = mapped_column(BigInteger)
     original_source_id: Mapped[UUID | None]
     original_capture_id: Mapped[UUID | None]
+    original_linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)

@@ -135,7 +135,7 @@ def test_provisioning_retries_the_login_rpc_after_dc_migration(monkeypatch):
     asyncio.run(run())
 
 
-def test_passive_service_routes_only_registered_eligible_peers(capture_context, sources):
+def test_passive_service_routes_only_registered_eligible_peers(capture_context, sources, monkeypatch):
     client, _, directory = sources
     directory.options = replace(directory.options, start_after=70)
     source = register(sources)
@@ -144,6 +144,13 @@ def test_passive_service_routes_only_registered_eligible_peers(capture_context, 
     with factory() as db:
         assert not admitted_targets(db, settings)
     grant(capture_context, source["id"], "reference")
+    checked = []
+
+    def quiet_difference(rule, peer, generation, after, *, mode):
+        checked.append((peer.id, after, mode))
+        return ReadBatch(peer, generation, (), track_transport=True, requested_after=after)
+
+    monkeypatch.setattr(directory, "reconcile", quiet_difference)
 
     async def run():
         reader = PassiveReader(factory, settings)
@@ -173,6 +180,7 @@ def test_passive_service_routes_only_registered_eligible_peers(capture_context, 
             await asyncio.wait_for(worker, 10)
 
     asyncio.run(run())
+    assert checked == [(ORIGIN.id, 70, AccessMode.REFERENCE)]
     view = client.get(f"/sources/{source['id']}").json()
     assert view["coverage"]["through"] == "71"
     preview = client.get(f"/sources/{source['id']}/preview").json()["items"]

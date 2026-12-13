@@ -1,6 +1,23 @@
 """Keep observed positions separate from ranges the adapter has reconciled."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime
+
+
+@dataclass(frozen=True)
+class VerifiedSnapshot:
+    """Bounds around the final active difference request at a known position."""
+
+    requested_at: datetime
+    received_at: datetime
+    position: int
+
+    def __post_init__(self) -> None:
+        if (
+            self.requested_at.utcoffset() is None or self.received_at.utcoffset() is None
+            or self.requested_at > self.received_at or self.position < 1
+        ):
+            raise ValueError("Invalid source verification snapshot")
 
 
 @dataclass(frozen=True, order=True)

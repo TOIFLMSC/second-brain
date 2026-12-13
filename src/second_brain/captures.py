@@ -147,6 +147,7 @@ def capture(
     *, manual_request_id: UUID | None = None,
     local_only: bool = False,
     source_kind: Literal["manual", "telegram"] = "manual",
+    telegram_topic_id: int | None = None,
     delivery_provenance: str | None = None,
     content_provenance: str | None = None,
     photos: tuple[PhotoReference, ...] = (),
@@ -356,6 +357,7 @@ def capture(
             mode=admission.mode.value,
             origin=origin,
             local_only=local_only,
+            telegram_topic_id=telegram_topic_id,
             body=body,
             digest=content_key,
         )

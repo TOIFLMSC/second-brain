@@ -1,0 +1,230 @@
+import { useEffect, useRef } from "react";
+import { withQuery } from "./api";
+import type { Project } from "./api";
+import { Link, locationFor, useNavigation } from "./navigation";
+import { Notice, Page, RequestFailure, useLoad } from "./state";
+
+const timezone = "Europe/Moscow";
+const localDay = new Intl.DateTimeFormat("sv-SE", { timeZone: timezone });
+const localMoment = new Intl.DateTimeFormat("ru", {
+  timeZone: timezone, dateStyle: "medium", timeStyle: "short",
+});
+
+const coverageLabel = {
+  complete: "День проверен", partial: "Проверена часть дня", unknown: "Покрытие не подтверждено",
+  paused: "На паузе", unavailable: "Недоступен",
+};
+
+const evidenceLabel = {
+  primary: "Основная публикация", republish: "Перепубликация", supports: "Подтверждение исходной публикации",
+  challenges: "Возражение к исходной публикации", selection: "Отмечено в подборке", comment: "Комментарий",
+};
+
+type Evidence = {
+  source_id: string;
+  revision_id: string;
+  observed_at: string;
+  origin: string;
+  role: keyof typeof evidenceLabel;
+  excerpt: string | null;
+};
+
+type Card = {
+  event_id: string;
+  idea_id: string;
+  project_name: string;
+  version: number;
+  title: string;
+  summary: string;
+  next_step: string;
+  counterargument: string | null;
+  uncertainty: string | null;
+  priority_reasons: string[];
+  evidence: Evidence[];
+};
+
+type Coverage = {
+  source_id: string;
+  name: string;
+  status: keyof typeof coverageLabel;
+  covered_from: string | null;
+  covered_until: string | null;
+};
+
+type Brief = {
+  coverage_complete: boolean;
+  coverage: Coverage[];
+  cards: Card[];
+};
+
+function evidenceId(row: Evidence) {
+  return "brief-source-" + row.source_id + "-" + row.revision_id;
+}
+
+function sourceName(row: Evidence, coverage: Coverage[]) {
+  return coverage.find((source) => source.source_id === row.source_id)?.name ?? new URL(row.origin).hostname;
+}
+
+function CoverageStatus({ brief }: { brief: Brief }) {
+  const checked = brief.coverage.filter((source) => source.status === "complete").length;
+  const summary = brief.coverage_complete ? "Чтение за день подтверждено"
+    : brief.coverage.some((source) => source.status === "partial" || source.status === "complete")
+      ? "День проверен частично" : "Покрытие дня не подтверждено";
+  return <details className="brief-coverage">
+    <summary>{summary}{brief.coverage.length > 0 && <span className="meta">
+      {checked} из {brief.coverage.length} источников за весь день
+    </span>}</summary>
+    {brief.coverage.length ? <ul>
+      {brief.coverage.map((source) => <li key={source.source_id}>
+        <strong>{source.name}</strong> · {coverageLabel[source.status]}
+        {source.covered_from && source.covered_until && <span className="meta">
+          {localMoment.format(new Date(source.covered_from))} — {localMoment.format(new Date(source.covered_until))}
+        </span>}
+      </li>)}
+    </ul> : <p>Пока нет подтверждённых интервалов чтения Telegram.</p>}
+  </details>;
+}
+
+export function Today({ query }: { query: URLSearchParams }) {
+  const { go, back, restoring } = useNavigation();
+  const today = localDay.format(new Date());
+  const day = query.get("day") || today;
+  const project = query.get("project");
+  const event = query.get("event");
+  const source = query.get("source");
+  const revision = query.get("revision");
+  const returning = query.get("evidence") === "1";
+  const evidenceLink = useRef<HTMLAnchorElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const restoreOnMount = useRef(restoring);
+  const filters = { day, project };
+  const home = locationFor("today", filters);
+  const projects = useLoad<Project[]>("/projects");
+  const result = useLoad<Brief>(withQuery("/brief", { day, timezone, project_id: project }));
+  const current = result.state === "ready"
+    ? event ? result.data.cards.find((item) => item.event_id === event) : result.data.cards[0]
+    : undefined;
+  const selected = current?.evidence.find((item) => item.source_id === source && item.revision_id === revision);
+  const ready = result.state === "ready";
+
+  useEffect(() => {
+    if (!ready || !event || restoreOnMount.current) return;
+    if (returning && evidenceLink.current) evidenceLink.current.focus({ preventScroll: true });
+    else title.current?.focus({ preventScroll: true });
+  }, [ready, event, source, revision, returning]);
+
+  const eventUrl = (id: string) => locationFor("today", { ...filters, event: id });
+  if (source || revision) {
+    const destination = current ? locationFor("today", {
+      ...filters, event: current.event_id, evidence: 1, returnSource: source, returnRevision: revision,
+    }) : home;
+    return <section className="stack brief-evidence" aria-labelledby="detail-title">
+      {result.state === "loading" && <Page title="Основание карточки" />}
+      {result.state === "loading" && <Notice>Загружаем редакцию…</Notice>}
+      {result.state === "error" && <RequestFailure subject="Не удалось открыть источник"
+        error={result.error} retry={result.retry} />}
+      {ready && <div data-page-ready>
+        <h2 id="detail-title" ref={title} tabIndex={-1}>{selected && result.state === "ready"
+          ? sourceName(selected, result.data.coverage) : "Основание недоступно"}</h2>
+        {selected ? <>
+          <p className="meta">{evidenceLabel[selected.role]} · {localMoment.format(new Date(selected.observed_at))}</p>
+          {selected.excerpt ? <blockquote className="preserve-lines">{selected.excerpt}</blockquote>
+            : <p>Для этой редакции доступна ссылка на публикацию.</p>}
+          <p><a className="source-link" href={selected.origin} target="_blank" rel="noreferrer">Первоисточник</a></p>
+        </> : <p>Доступ к этой редакции больше не подтверждён в обзоре.</p>}
+      </div>}
+      <Link href={destination} className="link-button secondary"
+        onClick={(event) => {
+          if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          event.preventDefault();
+          back(destination, "today");
+        }}>К основанию карточки</Link>
+    </section>;
+  }
+
+  return <section aria-labelledby="page-title">
+    <Page title="Сегодня" />
+    <div className="form brief-filters">
+      <div className="field"><label htmlFor="brief-day">День обзора</label>
+      <input id="brief-day" type="date" value={day} max={today}
+        onChange={(event) => {
+          if (event.currentTarget.value) go(locationFor("today", { ...filters, day: event.currentTarget.value }));
+        }} /></div>
+      <div className="field"><label htmlFor="brief-project">Проект</label>
+      <select id="brief-project" value={project ?? ""}
+        onChange={(event) => go(locationFor("today", { ...filters, project: event.currentTarget.value }))}>
+        <option value="">Все проекты</option>
+        {projects.state === "ready" && projects.data.filter((item) =>
+          item.confirmed_revision !== null && item.archived_at === null,
+        ).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></div>
+      <p className="meta">Москва · UTC+3</p>
+    </div>
+    {result.state === "loading" && <Notice>Загружаем обзор…</Notice>}
+    {result.state === "error" && <RequestFailure subject="Не удалось открыть обзор"
+      error={result.error} retry={result.retry} />}
+    {result.state === "ready" && <div data-page-ready>
+      <CoverageStatus brief={result.data} />
+      {event && !current && <section className="state-box">
+        <h2 id="detail-title" ref={title} tabIndex={-1}>Карточка недоступна</h2>
+        <Link href={home} className="link-button secondary">К обзору</Link>
+      </section>}
+      {!current && !event && <section className="state-box">
+        <h2>{result.data.coverage_complete ? "По проверенным источникам новых сигналов нет" : "Карточек пока нет"}</h2>
+        {!result.data.coverage_complete && <p>Часть источников могла остаться непрочитанной.</p>}
+      </section>}
+      {current && <div className={"split brief-desk" + (event ? " reading" : "")}>
+        <section className="inbox-list" aria-label="Находки дня">
+          <ul className="items">
+            {result.data.cards.map((item) => <li key={item.event_id}>
+              <Link id={"brief-event-" + item.event_id} className="item" href={eventUrl(item.event_id)}
+                aria-current={current.event_id === item.event_id ? "true" : undefined}>
+                <span className="item-title">{item.title}</span>
+                <span className="item-meta">{item.project_name}</span>
+              </Link>
+            </li>)}
+          </ul>
+        </section>
+        <article className="case brief-card" aria-labelledby="detail-title">
+          <h2 className="case-title" id="detail-title" ref={title} tabIndex={-1}>{current.title}</h2>
+          <Link className="mobile-back" href={home} onClick={(event) => {
+            if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            event.preventDefault();
+            back(home, "today");
+          }}>К обзору</Link>
+          <p className="meta">{current.project_name}</p>
+          <p className="lede">{current.summary}</p>
+          <section className="case-block">
+            <h3>Почему сейчас</h3><p>{current.priority_reasons.join(" · ")}</p>
+          </section>
+          <section className="case-block">
+            <h3>Что проверить</h3><p className="preserve-lines">{current.next_step}</p>
+          </section>
+          {(current.counterargument || current.uncertainty) && <section className="case-block">
+            <h3>Что может помешать</h3>
+            {current.counterargument && <p className="preserve-lines">{current.counterargument}</p>}
+            {current.uncertainty && <p className="preserve-lines">{current.uncertainty}</p>}
+          </section>}
+          <details className="source brief-sources" open={returning || undefined} key={current.event_id}>
+            <summary>На чём основано · {current.evidence.length}</summary>
+            <ul>{current.evidence.map((row) => {
+              const exact = query.get("returnSource") === row.source_id && query.get("returnRevision") === row.revision_id;
+              return <li key={evidenceId(row)}>
+                <span className="meta">{evidenceLabel[row.role]}</span>
+                <Link id={evidenceId(row)} ref={exact ? evidenceLink : undefined} className="source-link"
+                  href={locationFor("today", {
+                    ...filters, event: current.event_id, source: row.source_id, revision: row.revision_id,
+                  })}>{sourceName(row, result.data.coverage)}</Link>
+              </li>;
+            })}</ul>
+          </details>
+          <div className="case-actions">
+            <Link className="link-button secondary" href={locationFor("idea", {
+              id: current.idea_id, version: current.version, from: "today", ...filters, event: current.event_id,
+            })}>Открыть предложение</Link>
+          </div>
+        </article>
+      </div>}
+    </div>}
+  </section>;
+}

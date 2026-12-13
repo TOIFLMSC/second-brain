@@ -129,8 +129,10 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "telegram_observations": (
             "SELECT, INSERT, UPDATE (original_source_id, original_capture_id, "
-            "original_peer_id, original_message_id)"
+            "original_peer_id, original_message_id, original_linked_at)"
         ),
+        "telegram_verified_windows": "SELECT, INSERT, UPDATE (covered_from, covered_until, confirmed_pts)",
+        "brief_event_links": "SELECT, INSERT",
         "telegram_album_parts": (
             "SELECT, INSERT, UPDATE (position, occurred_at, observed_at, mode, body, photo_id, photo_edited_at, "
             "pdf_document_id, pdf_edited_at, pdf_size)"
