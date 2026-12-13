@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -80,3 +81,19 @@ class RetentionSweepReceipt(Base):
     journal_id: Mapped[UUID]
     epoch: Mapped[int] = mapped_column(BigInteger)
     removals_digest: Mapped[str] = mapped_column(String(64))
+
+
+class RetentionMaintenancePass(Base):
+    __tablename__ = "retention_maintenance_passes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "policy_version"],
+            ["retention_approval_receipts.workspace_id", "retention_approval_receipts.version"],
+        ),
+        CheckConstraint("started_at <= completed_at", name="retention_maintenance_order"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    policy_version: Mapped[int] = mapped_column(BigInteger)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

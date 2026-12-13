@@ -1,6 +1,6 @@
 # Prepare the one-source pilot
 
-The local preflight reads the proposed pilot selection, the runtime database, the revocation journal and authenticated recovery artifacts. It emits a JSON report with check names and states. Telegram and OpenAI calls belong to the separately approved live check.
+The local preflight reads the proposed pilot selection, the runtime database, the revocation journal and authenticated recovery artifacts. It emits a JSON report with check names and states. The checks run locally. Telegram and OpenAI calls belong to the separately approved live check.
 
 ## Select the source and recipient
 
@@ -20,7 +20,7 @@ Keep the selection file under `.local`. Populate it from the actual workspace, t
 }
 ```
 
-The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. The owner must separately confirm the permissions for the actual source and processing operations, including any external model use. Consult the current platform terms before granting those permissions. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
+The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. Record the permitted AI use and the evidence of consent for the exact posts and context. Telegram's content terms describe exceptions based on explicit, informed and continued consent from the relevant users. Public access alone supplies neither that consent nor permission on behalf of an author whose material was reposted. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
 
 The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
 
@@ -45,9 +45,28 @@ uv run --frozen python -m second_brain.retention sweep --interval-seconds <appro
 
 Each pass uses the current approved policy. It defers a busy source to a later pass and reports aggregate counts. It removes expired material and dependent evidence, then preserves opaque replay markers so older imports cannot recreate it. Independent decision receipts and delivery state remain available according to their existing access rules. An album edition keeps the earliest observation time of its included members. For earlier albums whose member observation times were unavailable, migration uses the earliest recorded observation of their document.
 
+A complete pass records the policy version and its start and completion times. A deferred source does not produce this record. The restricted runtime role can read the record. Preflight checks the recorded pass against the current approved policy and the interval in the private approval.
+
 The operational lifetime starts at creation for tasks, invitations, and drafts. Retrying a failed task or continuing a draft keeps that start time. Cleanup removes expired records and closes an expired waiting delivery. While the underlying revision remains, a record of each retired task stage prevents replay and keeps the generation number for a newly observed OCR or linked change. A delivery receipt keeps its original identifier and outcome to prevent a second send after an uncertain acknowledgment. Telegram update receipts expire according to the policy. Their hashed replay keys remain through the bot's two-day replay window. Daily token counters stay active through the end of their UTC day. Linked rechecks keep their schedule and discard expired diagnostic results.
 
 The restore procedure reapplies approvals and cleanup before the restored database becomes available. The B4 gate still requires the approved live configuration and its acceptance checks.
+
+## Record the approved configuration
+
+Save the owner's explicit approval as `.local/pilot-approval.json` in owner-controlled storage. The approval requires the following fields.
+
+| Fields | Record |
+| --- | --- |
+| `selection`, `journal_id` | The exact selection object above and the independent journal ID |
+| `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`, plus `grant_starts_at` and `grant_expires_at` from its active grant. Use JSON `null` for an absent topic or owner |
+| `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
+| `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.pilot_approval.project_digest` calculates its digest from the stored name, question, goal and constraints |
+| `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
+| `encrypted_storage_reference` | A reference to the operator's verification of encryption for the local data, session artifacts and recovery storage |
+| `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
+| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets, within the grant's end time |
+
+The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling and the cryptographic recovery evidence. The billing controls and storage encryption outside the backup format remain the operator's evidence.
 
 ## Prove recovery and run the check
 
@@ -60,7 +79,7 @@ uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key
 The proof is encrypted under a key derived from the backup key. It records the digest of the archive actually restored, its workspace, the journal epoch replayed, and the recovered migration revision. The check compares it against the current runtime database and journal. The authenticated archive creation time must be within the last day. Older-format archives still restore, and a new archive is needed for a fresh pilot check.
 
 ```shell
-uv run --frozen python -m second_brain.preflight --profile pilot --selection .local/pilot.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key
+uv run --frozen python -m second_brain.preflight --profile pilot --stage local --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key
 ```
 
-A blocked or pending check gives a nonzero exit code. This implementation completes the local inspection. Retention enforcement, source processing approval, storage and budget approval, and live endpoint verification are still pending. The report therefore cannot authorize a live start.
+A zero exit code with `--stage local` means the offline checks passed. The report shows `local_ready: true` and keeps `ready: false` while `live_endpoint_verification` is pending. Use the default `live` stage as the launch gate. It returns a nonzero exit until the separate live verification is available and explicitly authorized.

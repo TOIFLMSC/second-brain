@@ -58,6 +58,7 @@ from second_brain.retention_access import (
 )
 from second_brain.retention_policy import RemovalKey, RemovalKind, RetentionUse
 from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
+from second_brain.revocation_models import RetentionMaintenancePass
 from second_brain.revoke import checked_journal, record_retention_receipts, trusted_snapshot
 from second_brain.source_access import lock_source, try_lock_source
 from second_brain.telegram.bot_models import (
@@ -373,6 +374,7 @@ def sweep_source(db: Session, source: Source, snapshot: JournalSnapshot, *, now:
 
 
 def sweep_local(factory: sessionmaker[Session], config: JournalConfig, workspace_id: UUID) -> tuple[int, int]:
+    started_at = datetime.now(UTC)
     with factory.begin() as db:
         _, snapshot = checked_journal(db, config, workspace_id)
         if not snapshot.retention:
@@ -396,6 +398,28 @@ def sweep_local(factory: sessionmaker[Session], config: JournalConfig, workspace
         if getattr(error.orig, "sqlstate", None) not in {"55P03", "57014", "40P01", "40001"}:
             raise
         skipped += 1
+    if not skipped:
+        with factory.begin() as db:
+            journal, current = checked_journal(db, config, workspace_id)
+            current_sources = db.scalars(
+                select(Source.id).where(Source.workspace_id == workspace_id).order_by(Source.id),
+            ).all()
+            if current.retention != snapshot.retention or current_sources != sources:
+                return retired, 1
+            completed_at = datetime.now(UTC)
+            receipt = insert(RetentionMaintenancePass).values(
+                workspace_id=workspace_id, policy_version=current.retention[-1].version,
+                started_at=started_at, completed_at=completed_at,
+            )
+            with journal.guard_epoch(current.epoch):
+                db.execute(receipt.on_conflict_do_update(
+                    index_elements=["workspace_id"],
+                    set_={
+                        "policy_version": receipt.excluded.policy_version, "started_at": receipt.excluded.started_at,
+                        "completed_at": receipt.excluded.completed_at,
+                    },
+                    where=RetentionMaintenancePass.started_at < receipt.excluded.started_at,
+                )).close()
     return retired, skipped
 
 

@@ -34,7 +34,7 @@ from second_brain.analysis.provider import (
 )
 from second_brain.analysis.revisit import revisit_decision
 from second_brain.capture_models import Capture, Revision, Source
-from second_brain.db import Project, ProjectSnapshot
+from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
     Proposal,
@@ -55,6 +55,7 @@ from second_brain.jobs import (
     telegram_job_message,
 )
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
+from second_brain.projects import active_confirmed_snapshots
 from second_brain.proposal_store import ProposalText, eligible_revision, write_proposal
 from second_brain.retention_policy import RetentionUse
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
@@ -99,11 +100,7 @@ def confirmed_projects(db: Session, lease: Lease) -> tuple[ProjectContext, ...]:
     return tuple(ProjectContext(
         snapshot.project_id, snapshot.revision, snapshot.name,
         snapshot.question, snapshot.goal, tuple(snapshot.constraints),
-    ) for snapshot in db.scalars(select(ProjectSnapshot).join(Project, and_(
-        Project.workspace_id == ProjectSnapshot.workspace_id, Project.id == ProjectSnapshot.project_id,
-        Project.confirmed_revision == ProjectSnapshot.revision,
-    )).where(Project.workspace_id == lease.workspace_id, Project.archived_at.is_(None))
-        .order_by(Project.id)))
+    ) for snapshot in active_confirmed_snapshots(db, lease.workspace_id))
 
 
 def manual_selection(db: Session, lease: Lease) -> bool:

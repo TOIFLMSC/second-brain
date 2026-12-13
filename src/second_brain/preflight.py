@@ -9,13 +9,12 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Literal
 from uuid import UUID
 
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
-from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -26,39 +25,33 @@ from second_brain.analysis.provider import AnalysisRuntime, OpenAIProvider
 from second_brain.backup import backup_url, read_key, unseal
 from second_brain.capture_models import Cursor
 from second_brain.db import Owner
+from second_brain.pilot_approval import (
+    PilotSelection,
+    PilotSourceScope,
+    project_digest,
+    read_approval,
+    read_selection,
+)
 from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.projects import active_confirmed_snapshots
 from second_brain.restore_proof import read_restore_proof
 from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
-from second_brain.revocation_models import RetentionApprovalReceipt
+from second_brain.revocation_models import RetentionApprovalReceipt, RetentionMaintenancePass
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import load_grant
-from second_brain.telegram.bot_config import MAX_TELEGRAM_ID, BotConfig, matches_bot_credential
+from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.bot_models import PersonalBotLink
 from second_brain.telegram.bridge import Bridge
 from second_brain.telegram.delivery import confirmed
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.session_file import SessionFile, telegram_api
 
-MAX_SELECTION_BYTES = 8192
 BACKUP_MAX_AGE = timedelta(days=1)
-TelegramId = Annotated[int, Field(strict=True, gt=0, le=MAX_TELEGRAM_ID)]
-
-
-class PilotSelection(BaseModel):
-    """Pin the intended source and confirmed personal pairing outside Git."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    workspace_id: UUID
-    source_id: UUID
-    policy_ref: UUID
-    generation: int = Field(strict=True, gt=0)
-    peer_id: int = Field(strict=True, gt=0, le=2**63 - 1)
-    bot_id: TelegramId
-    owner_user_id: TelegramId
-    chat_id: TelegramId
-    link_id: UUID
+APPROVAL_GATES = (
+    "retention_approval_and_enforcement", "source_processing_authorization", "encrypted_storage_and_budget_approval",
+)
+LIVE_GATE = "live_endpoint_verification"
 
 
 @dataclass(frozen=True)
@@ -74,18 +67,15 @@ class DatabaseIdentity:
     journal_id: UUID
     epoch: int
     schema_revision: str
+    source_scope: PilotSourceScope | None = None
+    hosted_projects: tuple[tuple[UUID, int, str], ...] = ()
+    retention: tuple[int, str, datetime] | None = None
+    maintenance: tuple[int, datetime, datetime] | None = None
+    deleted_message_ids: frozenset[int] = frozenset()
 
 
 def check(name: str, ok: bool) -> Check:
     return Check(name, "pass" if ok else "blocked")
-
-
-def read_selection(path: Path) -> PilotSelection:
-    with path.open("rb") as stream:
-        body = stream.read(MAX_SELECTION_BYTES + 1)
-    if len(body) > MAX_SELECTION_BYTES:
-        raise ValueError("Invalid pilot selection")
-    return PilotSelection.model_validate_json(body)
 
 
 def source_ready(
@@ -102,7 +92,7 @@ def source_ready(
         scope = CaptureScope(selection.workspace_id, binding.source_id, binding.policy_ref)
         grant = load_grant(db, scope, source_kind="telegram")
         if binding.source_id != selection.source_id:
-            if not admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
+            if grant is not None and not admit(scope, AccessMode.REFERENCE, grant, now=max(now, grant.starts_at)).denied:
                 return False
             continue
         cursor = db.get(Cursor, (selection.workspace_id, binding.source_id))
@@ -113,6 +103,20 @@ def source_ready(
             and not admit(scope, AccessMode.ANALYZE, grant, now=now).denied
         )
     return selected
+
+
+def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceScope | None:
+    binding = db.get(TelegramBinding, (selection.workspace_id, selection.source_id))
+    scope = CaptureScope(selection.workspace_id, selection.source_id, selection.policy_ref)
+    grant = load_grant(db, scope, source_kind="telegram")
+    if binding is None or grant is None:
+        return None
+    return PilotSourceScope.model_validate({
+        "username": binding.username.lower(), "peer_kind": binding.peer_kind, "role": binding.role,
+        "topic_id": binding.topic_id, "owner_id": binding.owner_id,
+        "allowed_authors": tuple(binding.allowed_authors), "since": binding.since,
+        "grant_starts_at": grant.starts_at, "grant_expires_at": grant.expires_at,
+    })
 
 
 def recipient_ready(db: Session, selection: PilotSelection, bot: BotConfig | None) -> bool:
@@ -136,7 +140,7 @@ def provider_ready(runtime: AnalysisRuntime | None, source_id: UUID) -> bool:
 
 
 def recovery_ready(
-    backup: Path, proof_file: Path, key: bytes, identity: DatabaseIdentity, *, now: datetime,
+    backup: Path, proof_file: Path, key: bytes, identity: DatabaseIdentity, *, now: datetime | None = None,
 ) -> bool:
     proof = read_restore_proof(proof_file, key)
     if (proof.workspace_id, proof.journal_id, proof.epoch, proof.schema_revision) != (
@@ -147,13 +151,14 @@ def recovery_ready(
     if not hmac.compare_digest(proof.archive_digest, sha256(artifact).hexdigest()):
         return False
     manifest, dump = unseal(key, artifact)
+    checked_at = datetime.now(UTC) if now is None else now
     return (
         dump.startswith(b"PGDMP")
         and (manifest.workspace_id, manifest.journal_id, manifest.database)
         == (identity.workspace_id, identity.journal_id, identity.database)
         and manifest.epoch <= proof.epoch
         and manifest.created_at is not None
-        and now - BACKUP_MAX_AGE < manifest.created_at <= proof.completed_at <= now
+        and checked_at - BACKUP_MAX_AGE < manifest.created_at <= proof.completed_at <= checked_at
     )
 
 
@@ -184,7 +189,7 @@ def inspect_database(
                         SELECT 1 FROM unnest(ARRAY[
                             'public.retention_approval_receipts', 'public.retention_sweep_receipts',
                             'public.capture_retired_positions', 'public.capture_retired_deliveries',
-                            'public.capture_retired_job_stages'
+                            'public.capture_retired_job_stages', 'public.retention_maintenance_passes'
                         ]) AS tables(name)
                         WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
                            OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')
@@ -208,13 +213,26 @@ def inspect_database(
                 RetentionApprovalReceipt, (selection.workspace_id, approval.version),
             ) is not None
             results.append(check("retention_policy_approval", witnessed))
-            results.append(check("telegram_scope_grant", source_ready(db, selection, snapshot, now=now)))
+            source_ok = source_ready(db, selection, snapshot, now=now)
+            results.append(check("telegram_scope_grant", source_ok))
             for name, sources in (
                 ("photo_scope", settings.telegram_photo_sources),
                 ("pdf_scope", settings.telegram_pdf_sources),
             ):
                 results.append(check(name, sources <= {selection.source_id}))
-            identity = DatabaseIdentity(selection.workspace_id, url.database, journal.journal_id, snapshot.epoch, heads[0])
+            source_scope = bound_source_scope(db, selection) if source_ok else None
+            projects = active_confirmed_snapshots(db, selection.workspace_id)
+            maintenance = db.get(RetentionMaintenancePass, selection.workspace_id)
+            identity = DatabaseIdentity(
+                selection.workspace_id, url.database, journal.journal_id, snapshot.epoch, heads[0],
+                source_scope,
+                tuple((project.project_id, project.revision, project_digest(project)) for project in projects),
+                (approval.version, approval.rules.digest, approval.approved_at) if witnessed and approval else None,
+                (maintenance.policy_version, maintenance.started_at, maintenance.completed_at) if maintenance else None,
+                frozenset(entry.message_id for entry in snapshot.deletions if source_scope is not None and (
+                    entry.peer_kind, entry.peer_id,
+                ) == (source_scope.peer_kind, selection.peer_id)),
+            )
             return results, identity
     finally:
         engine.dispose()
@@ -237,20 +255,53 @@ def telegram_files_ready(backup_key: bytes | None) -> list[Check]:
         return [check("telegram_session_artifact", session_ok), check("separate_keys", False)]
 
 
-def run_checks(selection_file: Path, backup: Path, proof: Path, backup_key_file: Path) -> list[Check]:
+def approval_checks(
+    approval_file: Path | None, selection: PilotSelection, identity: DatabaseIdentity | None,
+    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+) -> list[Check]:
+    if approval_file is None:
+        return [Check(name, "pending") for name in APPROVAL_GATES]
+    try:
+        approval = read_approval(approval_file)
+    except (OSError, ValueError):
+        return [check(name, False) for name in APPROVAL_GATES]
+    if identity is None or not approval.current(selection, identity.journal_id, now):
+        return [check(name, False) for name in APPROVAL_GATES]
+    retention_ok = False
+    if identity.retention is not None and identity.maintenance is not None:
+        version, digest, approved_at = identity.retention
+        swept_version, started_at, completed_at = identity.maintenance
+        retention_ok = (
+            version == swept_version == approval.retention_version and digest == approval.retention_digest
+            and approved_at <= started_at <= completed_at <= now
+            and now - started_at <= timedelta(seconds=approval.sweep_interval_seconds)
+        )
+    source_ok = (
+        text_only and identity.source_scope == approval.source_scope
+        and (approval.source_scope.role != "collection" or approval.source_scope.owner_id is not None)
+        and (approval.source_scope.owner_id is None or approval.reader_user_id == approval.source_scope.owner_id)
+        and identity.deleted_message_ids.isdisjoint(approval.message_ids)
+        and identity.hosted_projects == ((approval.project_id, approval.project_revision, approval.project_digest),)
+    )
+    budget_ok = (
+        storage_checked and runtime is not None and isinstance(runtime.provider, OpenAIProvider)
+        and provider_ready(runtime, selection.source_id)
+        and (runtime.provider.name, runtime.provider.model, runtime.daily_token_limit)
+        == (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit)
+    )
+    return [check(name, ok) for name, ok in zip(APPROVAL_GATES, (retention_ok, source_ok, budget_ok), strict=True)]
+
+
+def run_checks(
+    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+) -> list[Check]:
     now = datetime.now(UTC)
-    # These are explicit B4 gates. The local inspection cannot grant permission to start the live pilot.
-    remaining = [
-        Check("retention_approval_and_enforcement", "pending"),
-        Check("source_processing_authorization", "pending"),
-        Check("encrypted_storage_and_budget_approval", "pending"),
-        Check("live_endpoint_verification", "pending"),
-    ]
+    live = Check(LIVE_GATE, "pending")
     results: list[Check] = []
     try:
         selection = read_selection(selection_file)
     except (OSError, ValueError):
-        return [check("pilot_selection", False), *remaining]
+        return [check("pilot_selection", False), *(Check(name, "pending") for name in APPROVAL_GATES), live]
     results.append(check("pilot_selection", True))
     try:
         bot = BotConfig.from_env()
@@ -261,39 +312,58 @@ def run_checks(selection_file: Path, backup: Path, proof: Path, backup_key_file:
         bot is not None and matches_bot_credential(bot, os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")),
     ))
     try:
-        db_results, identity = inspect_database(Settings.from_env(), selection, bot, now)
+        settings = Settings.from_env()
+        db_results, identity = inspect_database(settings, selection, bot, now)
         results.extend(db_results)
     except (ValueError, RuntimeError, SQLAlchemyError, OSError, CommandError):
         results.append(check("runtime_database", False))
-        identity = None
+        settings, identity = None, None
 
+    runtime = None
     try:
-        results.append(check("hosted_provider_config", provider_ready(AnalysisRuntime.from_env(), selection.source_id)))
+        runtime = AnalysisRuntime.from_env()
+        results.append(check("hosted_provider_config", provider_ready(runtime, selection.source_id)))
     except (ValueError, RuntimeError, OSError):
         results.append(check("hosted_provider_config", False))
     backup_key = None
     try:
         backup_key = read_key(backup_key_file)
-        restored = identity is not None and recovery_ready(backup, proof, backup_key, identity, now=now)
+        restored = identity is not None and recovery_ready(backup, proof, backup_key, identity)
     except (OSError, ValueError, RuntimeError):
         restored = False
     results.append(check("recent_isolated_restore", restored))
-    results.extend(telegram_files_ready(backup_key))
-    return [*results, *remaining]
+    files = telegram_files_ready(backup_key)
+    results.extend(files)
+    text_only = (
+        settings is not None and not (settings.telegram_photo_sources or settings.telegram_pdf_sources)
+        and runtime is not None and runtime.fetcher is None
+        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
+        and os.environ.get("SECOND_BRAIN_TELEGRAM_PASSIVE") != "1"
+    )
+    results.extend(approval_checks(
+        approval_file, selection, identity, runtime, now=datetime.now(UTC), text_only=text_only,
+        storage_checked=restored and all(item.state == "pass" for item in files),
+    ))
+    return [*results, live]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Check local Second Brain pilot readiness")
     parser.add_argument("--profile", choices=("pilot",), required=True)
+    parser.add_argument("--stage", choices=("local", "live"), default="live")
     parser.add_argument("--selection", type=Path, required=True)
     parser.add_argument("--backup", type=Path, required=True)
     parser.add_argument("--restore-proof", type=Path, required=True)
     parser.add_argument("--backup-key-file", type=Path, required=True)
+    parser.add_argument("--approval", type=Path)
     args = parser.parse_args()
-    checks = run_checks(args.selection, args.backup, args.restore_proof, args.backup_key_file)
+    checks = run_checks(args.selection, args.backup, args.restore_proof, args.backup_key_file, args.approval)
     ready = all(result.state == "pass" for result in checks)
-    print(json.dumps({"profile": args.profile, "ready": ready, "checks": [asdict(item) for item in checks]}))
-    raise SystemExit(0 if ready else 1)
+    local_ready = all(result.state == "pass" for result in checks if result.name != LIVE_GATE)
+    print(json.dumps({
+        "profile": args.profile, "ready": ready, "local_ready": local_ready, "checks": [asdict(item) for item in checks],
+    }))
+    raise SystemExit(0 if (local_ready if args.stage == "local" else ready) else 1)
 
 
 if __name__ == "__main__":
