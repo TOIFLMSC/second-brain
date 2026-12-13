@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_serializer, model_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, union_all
 from sqlalchemy.orm import Session
 
 from second_brain.auth import (
@@ -55,7 +55,7 @@ from second_brain.evaluation import (
 )
 from second_brain.ideas import settings_for
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
-from second_brain.retention_access import operational_expired
+from second_brain.retention_access import operational_expired, operational_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, evidence_available, proposal_available
 from second_brain.source_access import lock_source
@@ -541,6 +541,28 @@ def with_observations(day: PilotDay, facts: ObservationFacts, holdout: list[Hold
     )
 
 
+def default_report_start(
+    db: Session, workspace: UUID, snapshot: JournalSnapshot, end: date, floor: date, now: datetime,
+) -> date:
+    # A routine brief run is evidence of a pilot day only when the owner marked that exact window.
+    activity = union_all(
+        select(PilotComparison.day).where(PilotComparison.workspace_id == workspace),
+        select(PilotObservation.day).where(
+            PilotObservation.workspace_id == workspace, operational_visible(snapshot, PilotObservation.recorded_at, now=now),
+        ),
+        select(BriefRun.day).join(PilotImportance, (
+            (PilotImportance.workspace_id == BriefRun.workspace_id) & (PilotImportance.day == BriefRun.day)
+            & (PilotImportance.due_at == BriefRun.due_at) & (PilotImportance.schedule_version == BriefRun.schedule_version)
+        )).where(
+            BriefRun.workspace_id == workspace, PilotImportance.recorded_at < BriefRun.due_at,
+            operational_visible(snapshot, BriefRun.recorded_at, now=now),
+            operational_visible(snapshot, PilotImportance.recorded_at, now=now),
+        ),
+    ).subquery()
+    first = db.scalar(select(func.min(activity.c.day)).where(activity.c.day <= end))
+    return max(floor, min(end - timedelta(days=13), first or end))
+
+
 @router.get("/report/{end}")
 def read_report(
     end: date, db: Db, identity: OwnerIdentity, request: Request, response: Response, start: date | None = None,
@@ -550,34 +572,17 @@ def read_report(
         raise HTTPException(422, "Comparison report date is out of range")
     if day_bounds(end, "Europe/Moscow")[1] > datetime.now(UTC):
         raise HTTPException(422, "Choose an elapsed reporting day")
-    if start is None:
-        first_pair = db.scalar(select(func.min(PilotComparison.day)).where(PilotComparison.workspace_id == workspace))
-        trailing_start = end - timedelta(days=13)
-        start = min(trailing_start, first_pair) if first_pair is not None else trailing_start
-        start = max(start, end - timedelta(days=min(89, (end - date.min).days)))
-    if not 0 <= (end - start).days < 90:
+    floor = end - timedelta(days=min(89, (end - date.min).days))
+    if start is not None and not floor <= start <= end:
         raise HTTPException(422, "Choose a report period of at most 90 days")
+    lock_comparisons(db, workspace)
     pairs = list(db.scalars(select(PilotComparison).where(
-        PilotComparison.workspace_id == workspace, PilotComparison.day.between(start, end),
+        PilotComparison.workspace_id == workspace, PilotComparison.day.between(start or floor, end),
     ).order_by(PilotComparison.day)))
     for source in sorted({Slot.model_validate(slot).source_id for pair in pairs for slot in pair.slots}):
         lock_source(db, workspace, source)
     settings = settings_for(request)
     journal, snapshot = checked_journal(db, settings.revocations, workspace)
-    available = {pair.day: pair for pair in pairs}
-    observation_rows = db.scalars(select(PilotObservation).where(
-        PilotObservation.workspace_id == workspace, PilotObservation.day.between(start, end),
-    ).order_by(PilotObservation.day, PilotObservation.version.desc()))
-    observations: dict[date, ObservationFacts] = {}
-    now = datetime.now(UTC)
-    for row in observation_rows:
-        if operational_expired(snapshot, row.recorded_at, now=now):
-            continue
-        facts = ObservationFacts.model_validate(row.facts)
-        latest = observations.setdefault(row.day, facts)
-        latest.access_violation |= facts.access_violation
-        latest.unauthorized_execution |= facts.unauthorized_execution
-        latest.unverifiable_draft |= facts.unverifiable_draft
     empty_observation = ObservationFacts()
     days = []
     checked_cases: set[UUID] = set()
@@ -585,7 +590,21 @@ def read_report(
     with journal.guard_epoch(snapshot.epoch):
         active_owner_session(db, identity.token_digest)
         now = datetime.now(UTC)
-        views = {pair.day: comparison_view(db, pair, snapshot, now) for pair in pairs}
+        if start is None:
+            start = default_report_start(db, workspace, snapshot, end, floor, now)
+        available = {pair.day: pair for pair in pairs if pair.day >= start}
+        observations: dict[date, ObservationFacts] = {}
+        observation_rows = db.scalars(select(PilotObservation).where(
+            PilotObservation.workspace_id == workspace, PilotObservation.day.between(start, end),
+            operational_visible(snapshot, PilotObservation.recorded_at, now=now),
+        ).order_by(PilotObservation.day, PilotObservation.version.desc()))
+        for row in observation_rows:
+            facts = ObservationFacts.model_validate(row.facts)
+            latest = observations.setdefault(row.day, facts)
+            latest.access_violation |= facts.access_violation
+            latest.unauthorized_execution |= facts.unauthorized_execution
+            latest.unverifiable_draft |= facts.unverifiable_draft
+        views = {day: comparison_view(db, pair, snapshot, now) for day, pair in available.items()}
         visible_ballots = {view.receipt.id: day for day, view in views.items()
                            if view.state == "ready" and view.receipt is not None and view.receipt.project_arm is not None}
         for offset in range((end - start).days + 1):

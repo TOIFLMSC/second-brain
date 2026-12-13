@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -8,14 +8,15 @@ from test_brief import publish
 from test_brief_schedule import open_schedule
 from test_decisions import refusal
 from test_reader import FEED, apply, event, register
+from test_retention import approved, rules
 
 from second_brain import brief_comparison, brief_schedule
 from second_brain.brief import day_bounds
-from second_brain.brief_models import TelegramVerifiedWindow
+from second_brain.brief_models import BriefRun, BriefSchedule, TelegramVerifiedWindow
 from second_brain.brief_schedule import report_day
 from second_brain.brief_windows import PollWindow, reserve_window
 from second_brain.capture_models import Cursor
-from second_brain.comparison_models import PilotComparison
+from second_brain.comparison_models import PilotComparison, PilotImportance
 from second_brain.decision_models import Proposal
 
 
@@ -173,16 +174,104 @@ def test_upcoming_open_day_importance_counts_a_confirmed_missed_window(capture_c
     assert missed["state"] == "missed" and missed["marked_at"] == stored.json()["marked_at"]
     assert client.post(endpoint + "/window", headers=headers, json={**mark, "important": False}).status_code == 409
 
+    recovered_at = PilotClock.fixed_now
+    PilotClock.fixed_now = due + timedelta(days=19)
+    review_day = date.fromisoformat(day)
+    first_pair = client.post(f"/brief/comparisons/{review_day + timedelta(days=6)}", headers=headers, json={})
+    assert first_pair.status_code == 200
+    report_path = f"/brief/comparisons/report/{review_day + timedelta(days=18)}"
+    initial = client.get(report_path).json()
+    assert initial["calendar_days"] == 19
+    assert initial["delivery"]["important_unknown_delay"] == 1
+
     observation = client.post(endpoint + "/observations", headers=headers, json={"expected_version": 0, "facts": {
         "known_delay": "pc_offline",
         "observed_pc_offline": [evening.isoformat(), (due + timedelta(minutes=2)).isoformat()],
-        "queue_recovered_at": PilotClock.fixed_now.isoformat(),
+        "queue_recovered_at": recovered_at.isoformat(),
     }})
     assert observation.status_code == 200, observation.text
-    result = client.get(f"/brief/comparisons/report/{day}", params={"start": day})
+    result = client.get(report_path)
     assert result.status_code == 200, result.text
+    assert result.json()["calendar_days"] == 19
     delivery = result.json()["delivery"]
     assert delivery["important"] == delivery["important_late"] == delivery["important_confirmed_pc_delay"] == 1
+
+
+def test_default_report_starts_with_a_retained_observation_before_any_comparison(capture_context, monkeypatch):
+    client, headers, _, _ = capture_context
+    observed_at = datetime.now(UTC)
+    end = observed_at.date() - timedelta(days=1)
+    incident_day = end - timedelta(days=20)
+    approved(capture_context, rules(operational_seconds=3600))
+    observation = client.post(f"/brief/comparisons/{incident_day}/observations", headers=headers, json={
+        "expected_version": 0, "facts": {"access_violation": True},
+    })
+    assert observation.status_code == 200, observation.text
+    first_pair = client.post(f"/brief/comparisons/{end - timedelta(days=3)}", headers=headers, json={})
+    assert first_pair.status_code == 200
+    path = f"/brief/comparisons/report/{end}"
+    report = client.get(path).json()
+    assert report["calendar_days"] == 21 and report["recommendation"] == "stop"
+    explicit = client.get(path, params={"start": end - timedelta(days=13)}).json()
+    assert explicit["calendar_days"] == 14 and explicit["recommendation"] == "extend"
+
+    before_horizon = end - timedelta(days=100)
+    assert client.post(f"/brief/comparisons/{before_horizon}/observations", headers=headers, json={
+        "expected_version": 0, "facts": {"cost": "0", "cost_unit": "USD"},
+    }).status_code == 200
+    assert client.get(path).json()["calendar_days"] == 90
+    assert client.get(path, params={"start": before_horizon}).status_code == 422
+
+    class AfterExpiry(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (observed_at + timedelta(hours=2)).astimezone(tz)
+
+    monkeypatch.setattr(brief_comparison, "datetime", AfterExpiry)
+    expired = client.get(path).json()
+    assert expired["calendar_days"] == 14 and expired["recommendation"] == "extend"
+
+
+def test_default_report_requires_an_exact_retained_window_mark(capture_context):
+    client, _, _, _ = capture_context
+    now = datetime.now(UTC)
+    end = now.date() - timedelta(days=1)
+    approved(capture_context, rules(operational_seconds=30 * 24 * 3600))
+    factory, workspace, due = open_schedule(capture_context)
+    with factory.begin() as db:
+        schedule = db.get(BriefSchedule, workspace)
+        assert schedule is not None
+        for days_ago, mark_offset, mark_version in (
+            (18, None, None), (21, timedelta(hours=-1), 2), (23, timedelta(0), 1), (45, timedelta(0), 2),
+        ):
+            elapsed_due = due - timedelta(days=days_ago)
+            day = report_day(elapsed_due, schedule.timezone)
+            db.add(BriefRun(
+                workspace_id=workspace, day=day, schedule_version=2, link_id=schedule.link_id,
+                due_at=elapsed_due, recorded_at=now, state="missed",
+            ))
+            if mark_offset is not None:
+                marked_due = elapsed_due + mark_offset
+                db.add(PilotImportance(
+                    workspace_id=workspace, day=day, due_at=marked_due, schedule_version=mark_version,
+                    recorded_at=marked_due - timedelta(minutes=5), important=True,
+                ))
+    result = client.get(f"/brief/comparisons/report/{end}")
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert report["calendar_days"] == 14 and report["delivery"]["windows"] == 0
+
+    elapsed_due = due - timedelta(days=18)
+    day = report_day(elapsed_due, "Europe/Moscow")
+    with factory.begin() as db:
+        db.add(PilotImportance(
+            workspace_id=workspace, day=day, due_at=elapsed_due, schedule_version=2,
+            recorded_at=elapsed_due - timedelta(minutes=5), important=False,
+        ))
+    report = client.get(f"/brief/comparisons/report/{end}").json()
+    assert report["calendar_days"] == (end - day).days + 1
+    assert report["delivery"]["windows"] == report["delivery"]["importance_answers"] == 1
+    assert report["delivery"]["important"] == 0
 
 
 def test_report_keeps_period_and_deduplicates_frozen_holdout(decision_context):
