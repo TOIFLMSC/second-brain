@@ -14,6 +14,14 @@ Before starting the measured schedule, inspect a closed day under **Сегодн
 
 A fully covered day with no eligible cards is quiet. To rehearse the rating flow, use a synthetic workspace with a closed day, eligible findings and a confirmed project passport. Confirm that both variants have cards, that the saved rating remains available after reload and that the report includes it. `POST /brief/comparisons/{day}` can select an explicit set through `source_ids`. The first preparation freezes that day's comparison. If a rehearsal pair was created in the live workspace, use an explicit `start` in the report API for the measured period.
 
+## Rehearse the full period locally
+
+From a clone configured for the disposable PostgreSQL test suite, run `uv run --frozen pytest -q tests/test_b7_rehearsal.py`. The rehearsal uses three fictional public channels and advances an application clock over 14 review days. It passes verified reader batches to the normal ingest path and uses the ordinary schedule and comparison endpoints. It exercises private reminder delivery with a fake sender, one missed window attributed to confirmed PC downtime, ten rated comparisons, both weekly omission samples, two linked decision outcomes and a report. A seeded decision search exercises collection of the ten holdout results. The rehearsal is a check of the procedure and bookkeeping. Source access, content quality and search quality on real materials are measured during the owner's pilot.
+
+Before enabling the measured schedule, write down the first and last review dates and the two weekly audit dates. Check the approved Telegram text, derived data and operational retention periods against the final review date and report time. Early evidence and ballot records must still be readable when they are counted. The owner's retention choice applies during the pilot. If records expire before the end, record the missing evidence and interpret the report with that coverage. An expired record cannot be recovered by approving a longer period.
+
+Keep ten held-out questions and their expected result IDs in a private note. Record the version and configuration of the search and review setup before opening those questions. Search the questions as written and record whether each expected item appears in the first five results with the same settings digest. Use actual daily cost observations, including covered days when no cards appeared. After at least a week, record the usefulness of concrete decisions against their saved ballot and card IDs.
+
 ## Private daily reminder
 
 Choose one setting for the regular personal bot poller:
