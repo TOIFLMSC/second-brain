@@ -9,10 +9,11 @@ from test_brief_schedule import open_schedule
 from test_decisions import refusal
 from test_reader import FEED, apply, event, register
 
-from second_brain import brief_comparison
+from second_brain import brief_comparison, brief_schedule
 from second_brain.brief import day_bounds
 from second_brain.brief_models import TelegramVerifiedWindow
 from second_brain.brief_schedule import report_day
+from second_brain.brief_windows import PollWindow, reserve_window
 from second_brain.capture_models import Cursor
 from second_brain.comparison_models import PilotComparison
 from second_brain.decision_models import Proposal
@@ -140,6 +141,48 @@ def test_importance_binds_to_exact_pending_window(capture_context, monkeypatch):
     monkeypatch.setattr(brief_comparison, "datetime", Elapsed)
     assert client.post(endpoint, headers=headers, json={**payload, "important": True}).status_code == 409
     assert client.get(endpoint).json()["important"] is False
+
+
+def test_upcoming_open_day_importance_counts_a_confirmed_missed_window(capture_context, monkeypatch):
+    client, headers, _, _ = capture_context
+    evening = datetime.now(UTC).replace(hour=18, minute=0, second=0, microsecond=0)
+
+    class PilotClock(datetime):
+        fixed_now = evening
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fixed_now.astimezone(tz)
+
+    for module in (brief_schedule, brief_comparison):
+        monkeypatch.setattr(module, "datetime", PilotClock)
+    factory, workspace, due = open_schedule(capture_context)
+    schedule = client.get("/brief/schedule").json()
+    day = schedule["next_report_day"]
+    assert day == evening.date().isoformat()
+    endpoint = f"/brief/comparisons/{day}"
+    assert client.post(endpoint, headers=headers, json={}).status_code == 409
+    mark = {"due_at": schedule["next_due_at"], "version": schedule["version"], "important": True}
+    stored = client.post(endpoint + "/window", headers=headers, json=mark)
+    assert stored.status_code == 200 and stored.json()["important"] is True
+
+    PilotClock.fixed_now = due + timedelta(minutes=3)
+    with factory.begin() as db:
+        assert reserve_window(db, workspace, client.app.state.settings.personal_bot, PollWindow(PilotClock.fixed_now, None)) is None
+    missed = client.get(endpoint + "/window").json()
+    assert missed["state"] == "missed" and missed["marked_at"] == stored.json()["marked_at"]
+    assert client.post(endpoint + "/window", headers=headers, json={**mark, "important": False}).status_code == 409
+
+    observation = client.post(endpoint + "/observations", headers=headers, json={"expected_version": 0, "facts": {
+        "known_delay": "pc_offline",
+        "observed_pc_offline": [evening.isoformat(), (due + timedelta(minutes=2)).isoformat()],
+        "queue_recovered_at": PilotClock.fixed_now.isoformat(),
+    }})
+    assert observation.status_code == 200, observation.text
+    result = client.get(f"/brief/comparisons/report/{day}", params={"start": day})
+    assert result.status_code == 200, result.text
+    delivery = result.json()["delivery"]
+    assert delivery["important"] == delivery["important_late"] == delivery["important_confirmed_pc_delay"] == 1
 
 
 def test_report_keeps_period_and_deduplicates_frozen_holdout(decision_context):

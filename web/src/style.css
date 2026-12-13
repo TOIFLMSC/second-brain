@@ -277,6 +277,12 @@ h3 { font-size: 1rem; }
 .schedule-facts dt, .schedule-facts dd { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--rule); }
 .schedule-facts dt { font-weight: 650; padding-right: .55rem; }
 .schedule-panel input[type="time"] { width: auto; max-width: 100%; }
+.upcoming-importance { border-top: 1px solid var(--rule); padding-top: 1rem; margin-top: 1rem; }
+.upcoming-importance h3 { margin: 0 0 .25rem; }
+.upcoming-importance p { margin: 0; }
+.upcoming-importance [role="status"] { min-height: 1.48em; margin: .55rem 0; }
+.upcoming-importance button[aria-pressed="true"] { background: var(--selected); }
+.upcoming-importance button[aria-disabled="true"] { cursor: default; }
 @media (max-width: 540px) {
   .schedule-facts { grid-template-columns: minmax(0, 1fr); }
   .schedule-facts dt { padding-bottom: 0; border: 0; }

@@ -22,7 +22,7 @@ The comparison excludes local-only captures and uses public sources already regi
 
 ## Observation record
 
-The Web journal records whether a scheduled review is important before its due time. It shows the delivery state and the actual time when that time was captured. A missing time from older runs remains unknown.
+In **Сегодня**, open **Расписание обзора** to mark the upcoming review important or unimportant before its due time. Read the review date and release time together before choosing. This works while the review day is still open. After a schedule change, mark the new window separately. The comparison journal shows the selected day's delivery state and actual time when captured. A missing time from older runs remains unknown.
 
 Owner tools can read and write structured observations through `GET` and `POST /brief/comparisons/{day}/observations`. Supply the current `expected_version` and a `facts` object. Use `cost` and `cost_unit` together. Use a single unit across the measured period. Each `follow_ups` record connects `decision_id`, `ballot_id` and `card_id` with the `useful` outcome. Each `holdout` record takes an `id`, `found_in_top_five` result and a `frozen_settings` digest. Use `known_delay` and `observed_pc_offline` for an observed outage and `last_source_sync` and `queue_recovered_at` for measured milestones. Use `unknown` when the evidence is insufficient. Report findings without source text, account details, or Telegram session data.
 

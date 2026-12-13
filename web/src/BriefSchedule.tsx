@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, MouseEvent } from "react";
 import { ApiError, withQuery } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
@@ -15,6 +15,7 @@ type ScheduleView = {
   timezone: string;
   confirmed_link_id: string | null;
   next_due_at: string | null;
+  next_report_day: string | null;
   preview_due_at: string | null;
   pause_reason: "link_changed" | null;
   history_available: boolean;
@@ -29,6 +30,7 @@ type Change = {
   expected_due_at?: string;
 };
 type Step = "saved" | "edit" | "preview" | "confirm" | "saving" | "unknown" | "checking" | "retry" | "conflict" | "refresh";
+type ImportanceWindow = { due_at: string; version: number; state: "pending" | RunState; important: boolean | null };
 
 const stateLabel = {
   off: "Рассылка выключена", active: "Рассылка включена", paused: "Рассылка на паузе",
@@ -52,6 +54,122 @@ function reportDate(day: string) {
   return new Intl.DateTimeFormat("ru", {
     timeZone: "UTC", day: "numeric", month: "long",
   }).format(new Date(day + "T00:00:00Z"));
+}
+
+function windowKey(schedule: ScheduleView) {
+  return `${schedule.version}/${schedule.next_report_day}/${schedule.next_due_at}`;
+}
+
+function UpcomingImportance({ day, due, schedule, focusOnLoad, onSchedule }: {
+  day: string; due: string; schedule: ScheduleView; focusOnLoad: boolean;
+  onSchedule: (current: ScheduleView, takeFocus: boolean) => void;
+}) {
+  const endpoint = `/brief/comparisons/${encodeURIComponent(day)}/window`;
+  const read = useLoad<ImportanceWindow | null>(endpoint);
+  const mutate = useMutation();
+  const [checked, setChecked] = useState<ImportanceWindow | null>();
+  const [issue, setIssue] = useState<"unconfirmed" | "stale" | "load" | null>(null);
+  const [operation, setOperation] = useState<"save" | "check" | null>(null);
+  const [elapsed, setElapsed] = useState(false);
+  const choices = useRef<HTMLDivElement>(null);
+  const firstChoice = useRef<HTMLButtonElement>(null);
+  const recovery = useRef<HTMLButtonElement>(null);
+  const target = useRef<"initial" | "choice" | "recovery" | null>(focusOnLoad ? "initial" : null);
+  const mounted = useRef(false);
+  const deadline = Date.parse(due);
+  const window = checked !== undefined ? checked : read.state === "ready" ? read.data : null;
+  const matches = (value: ImportanceWindow | null) => value !== null
+    && value.version === schedule.version && Date.parse(value.due_at) === deadline;
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const expire = () => {
+      if (Date.now() < deadline) return;
+      if (choices.current?.contains(document.activeElement)) target.current = "recovery";
+      setElapsed(true);
+    };
+    const timer = globalThis.setTimeout(expire, Math.max(0, deadline - Date.now()));
+    globalThis.addEventListener("focus", expire);
+    return () => { globalThis.clearTimeout(timer); globalThis.removeEventListener("focus", expire); };
+  }, [deadline]);
+
+  useLayoutEffect(() => {
+    const node = target.current === "choice" ? firstChoice.current
+      : target.current === "recovery" ? recovery.current
+      : target.current === "initial" ? firstChoice.current ?? recovery.current : null;
+    if (node) { target.current = null; node.focus(); }
+  });
+
+  const hasWindow = matches(window);
+  const loadError = issue === "load" || (checked === undefined && read.state === "error");
+  const stale = issue === "stale" || (!hasWindow && (checked !== undefined || read.state === "ready"));
+  const expired = elapsed || Date.now() >= deadline || (hasWindow && window?.state !== "pending");
+  const showChoices = !issue && !loadError && !stale && !expired && hasWindow;
+  const refresh = issue !== "unconfirmed" && (stale || expired);
+  const showRecovery = !showChoices && (refresh || loadError || issue === "unconfirmed");
+
+  const mark = async (important: boolean) => {
+    if (operation || !showChoices || window?.important === important || Date.now() >= deadline) return;
+    setOperation("save");
+    try {
+      const current = await mutate<ImportanceWindow>(endpoint, { important, version: schedule.version, due_at: due });
+      if (matches(current) && current.important === important) setChecked(current);
+      else {
+        if (choices.current?.contains(document.activeElement)) target.current = "recovery";
+        setIssue("stale");
+      }
+    } catch (error) {
+      if (choices.current?.contains(document.activeElement)) target.current = "recovery";
+      setIssue(error instanceof ApiError && error.status === 409 ? "stale" : "unconfirmed");
+    } finally { setOperation(null); }
+  };
+
+  const recheck = async () => {
+    if (operation) return;
+    setOperation("check");
+    try {
+      if (refresh) {
+        const current = await mutate<ScheduleView>(path, undefined, "GET");
+        if (!mounted.current) return;
+        if (current.state !== "active" || windowKey(current) !== windowKey(schedule)) {
+          onSchedule(current, recovery.current === document.activeElement);
+          return;
+        }
+      }
+      const current = await mutate<ImportanceWindow | null>(endpoint, undefined, "GET");
+      if (recovery.current === document.activeElement && matches(current) && !expired) target.current = "choice";
+      setChecked(current);
+      setIssue(null);
+    } catch { setIssue(refresh ? "stale" : issue === "unconfirmed" ? "unconfirmed" : "load"); }
+    finally { setOperation(null); }
+  };
+
+  const marked = hasWindow && window ? window.important : null;
+  const markLabel = marked === null ? "Не отмечена." : marked ? "Отмечена как важная." : "Отмечена как неважная.";
+  const status = operation === "save" ? "Сохраняем отметку…" : operation === "check" ? "Проверяем отметку…"
+    : issue === "unconfirmed" ? "Сохранение не подтверждено. Проверьте отметку."
+    : stale ? "Окно рассылки изменилось. Обновите расписание."
+    : expired ? (marked === null ? "" : `${markLabel} `) + "Срок отметки прошёл. Обновите расписание."
+    : loadError ? "Отметка недоступна." : showChoices ? markLabel : "Загружаем отметку…";
+  const zone = schedule.timezone === "Europe/Moscow" ? "Москва" : schedule.timezone;
+
+  return <section className="upcoming-importance" aria-labelledby="upcoming-importance-title">
+    <h3 id="upcoming-importance-title">Важность ближайшего обзора</h3>
+    <p id="upcoming-importance-date">За {reportDate(day)} · рассылка <time dateTime={due}>{moment(due, schedule.timezone)}</time> · {zone}</p>
+    <p className="meta" role="status">{status}</p>
+    {showChoices && <div className="actions" ref={choices}>
+      <button type="button" ref={firstChoice} className="button secondary" aria-pressed={marked === true}
+        aria-disabled={operation !== null} aria-describedby="upcoming-importance-date" onClick={() => void mark(true)}>Важно</button>
+      <button type="button" className="button secondary" aria-pressed={marked === false}
+        aria-disabled={operation !== null} aria-describedby="upcoming-importance-date" onClick={() => void mark(false)}>Неважно</button>
+    </div>}
+    {showRecovery && <div className="actions"><button type="button" className="button secondary" ref={recovery}
+      aria-disabled={operation !== null} onClick={() => void recheck()}>{refresh ? "Обновить расписание" : "Проверить отметку"}</button></div>}
+  </section>;
 }
 
 function Facts({ schedule, time, due }: { schedule: ScheduleView; time: string; due: string | null }) {
@@ -96,8 +214,10 @@ function SchedulePanel({ initial, pairing }: { initial: ScheduleView; pairing: s
   const [change, setChange] = useState<Change | null>(null);
   const [due, setDue] = useState<string | null>(null);
   const [message, setMessage] = useState("");
+  const [focusWindow, setFocusWindow] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const edit = useRef<HTMLButtonElement>(null);
+  const connect = useRef<HTMLAnchorElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const focus = useRef<"heading" | "input" | "edit" | null>(null);
 
@@ -111,9 +231,9 @@ function SchedulePanel({ initial, pairing }: { initial: ScheduleView; pairing: s
     const target = focus.current;
     focus.current = null;
     if (target === "input") input.current?.focus();
-    else if (target === "edit" && edit.current) edit.current.focus();
+    else if (target === "edit") (edit.current ?? connect.current ?? heading.current)?.focus();
     else if (target) heading.current?.focus();
-  }, [step, message]);
+  });
 
   const preview = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -231,11 +351,18 @@ function SchedulePanel({ initial, pairing }: { initial: ScheduleView; pairing: s
           setTime(schedule.local_time);
           show("edit", "", "input");
         }}>{schedule.state === "active" ? "Изменить время" : schedule.state === "paused" ? "Возобновить" : "Настроить"}</button>
-          : <Link className="link-button primary" href={pairing}>К привязке Telegram</Link>}
+          : <Link className="link-button primary" ref={connect} href={pairing}>К привязке Telegram</Link>}
         {schedule.state === "active" && <button className="button secondary" onClick={() => void save({
           id: crypto.randomUUID(), action: "pause", expected_version: schedule.version,
         })}>Поставить на паузу</button>}
       </div>
+      {schedule.state === "active" && schedule.next_due_at && schedule.next_report_day &&
+        <UpcomingImportance key={windowKey(schedule)} day={schedule.next_report_day} due={schedule.next_due_at}
+          schedule={schedule} focusOnLoad={focusWindow === windowKey(schedule)} onSchedule={(current, takeFocus) => {
+            setSchedule(current);
+            setFocusWindow(takeFocus ? windowKey(current) : null);
+            if (takeFocus && current.state !== "active") show("saved", "Расписание обновлено.", "edit");
+          }} />}
     </>}
     {step === "edit" && <form className="form" onSubmit={(event) => void preview(event)}>
       <div className="field"><label htmlFor="digest-time">Время в Москве</label>
