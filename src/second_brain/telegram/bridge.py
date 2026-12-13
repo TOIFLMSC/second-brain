@@ -56,9 +56,12 @@ class RemoteDirectory:
             raise TypeError("Invalid Telegram bridge response")
         return response.status_code, result
 
-    def resolve(self, username: str) -> ResolvedSource:
+    def resolve(self, username: str, *, topic_id: int | None = None) -> ResolvedSource:
+        payload: dict[str, object] = {"username": username}
+        if topic_id is not None:
+            payload["topic_id"] = topic_id
         try:
-            status, result = self.post("/resolve", {"username": username})
+            status, result = self.post("/resolve", payload)
             if status == 200:
                 return SOURCE.validate_python(result)
             match result.get("reason"):

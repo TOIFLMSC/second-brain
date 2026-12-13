@@ -44,10 +44,12 @@ class FixtureDirectory:
     gap = False
     reconcile_error = None
 
-    def resolve(self, username):
+    def resolve(self, username, *, topic_id=None):
         if username != self.options.peer.username:
             raise DirectoryError("not_public")
-        return self.options
+        if topic_id is None:
+            return self.options
+        return replace(self.options, topics=tuple(topic for topic in self.options.topics if topic.id == topic_id))
 
     def reconcile(self, rule, peer, generation, after, *, mode):
         if self.reconcile_error:
@@ -170,6 +172,44 @@ def test_reader_bridge_only_fetches_a_registered_scope_with_a_current_grant(capt
         assert covered.json()["coverage"]["through"] == "74"
         assert calls == [(70, "reference")]
         assert client.get(f"/sources/{source['id']}/preview", headers=headers).json()["items"][0]["body"] is None
+
+
+def test_reader_bridge_verifies_topics_outside_the_discovery_page(capture_context, sources, monkeypatch):
+    client, headers, adapter = sources
+    adapter.options = replace(OPTIONS, topics=(Choice(41, "First page"),), start_after=70)
+    resolve = adapter.resolve
+    calls = []
+
+    def resolve_topic(username, *, topic_id=None):
+        calls.append(topic_id)
+        found = resolve(username, topic_id=topic_id)
+        if topic_id in (141, 142):
+            return replace(found, topics=(Choice(topic_id, "Outside the discovery page"),))
+        return found
+
+    monkeypatch.setattr(adapter, "resolve", resolve_topic)
+    bridge = Bridge(8760, "0" * 64)
+    with TestClient(build_reader(client.app.state.settings, bridge, adapter), base_url=bridge.url) as reader:
+        def send(request):
+            return reader.request(request.method, request.url.path, headers=request.headers, content=request.content)
+
+        client.app.state.source_directory = RemoteDirectory(bridge, transport=httpx.MockTransport(send))
+        discovery = client.post("/sources/check", headers=headers, json={"address": "@fixture_forum"})
+        assert discovery.status_code == 200 and [topic["id"] for topic in discovery.json()["topics"]] == ["41"]
+        source = register(sources, topic_id="141")
+        assert source["mode"] == "deny" and source["topic_id"] == "141"
+        grant(capture_context, source["id"], "reference")
+        checked = change(sources, source, "recheck")
+        assert checked.status_code == 200 and checked.json()["blocked_reason"] is None
+        covered = change(sources, checked.json(), "coverage")
+        assert covered.status_code == 200 and covered.json()["coverage"]["through"] == "74"
+        missing = change(sources, covered.json(), "settings", topic_id="143", allowed_author_ids=[])
+        assert missing.status_code == 422
+        assert client.get(f"/sources/{source['id']}").json()["topic_id"] == "141"
+        edited = change(sources, covered.json(), "settings", topic_id="142", allowed_author_ids=[])
+        assert edited.status_code == 200 and edited.json()["topic_id"] == "142" and edited.json()["mode"] == "deny"
+        invalid = client.post("/sources", headers=headers, json=input_for(topic_id=str(2**31)))
+        assert invalid.status_code == 422 and calls == [None, 141, 141, 141, 143, 142]
 
 
 def test_manual_reconciliation_observes_fresh_remote_pts(capture_context, sources, monkeypatch):

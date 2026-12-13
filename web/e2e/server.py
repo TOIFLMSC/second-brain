@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from itertools import count
@@ -124,13 +125,15 @@ class BrowserSourceDirectory:
         ),
     }
 
-    def resolve(self, username):
+    def resolve(self, username, *, topic_id=None):
         found = self.entries.get(username)
         if found is None:
             raise DirectoryError("not_public")
         if self.reassigned and username == "fixture_browser_reused":
             return ResolvedSource(Peer(524, username, PeerKind.CHANNEL, public=True), "Другая лента", (Role.FEED,))
-        return found
+        if topic_id is None:
+            return found
+        return replace(found, topics=tuple(topic for topic in found.topics if topic.id == topic_id))
 
     def reconcile(self, rule, peer, generation, after, *, mode):
         event = Update(

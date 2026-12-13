@@ -9,6 +9,8 @@ from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.normalize import Peer, Role, SourceRule, Update, peer_stop_reason
 from second_brain.telegram.reader import ReadBatch
 
+MAX_TOPIC_ID = 2**31 - 1
+
 
 @dataclass(frozen=True)
 class Choice:
@@ -46,7 +48,7 @@ class DirectoryError(Exception):
     def __init__(
         self, reason: Literal[
             "not_public", "session_expired", "rate_limited", "unavailable", "scope_unavailable", "address_reassigned",
-            "copy_restricted", "message_copy_restricted",
+            "copy_restricted", "message_copy_restricted", "topic_unavailable",
         ], *, deletions: tuple[Update, ...] = (),
     ) -> None:
         super().__init__(reason)
@@ -55,7 +57,7 @@ class DirectoryError(Exception):
 
 
 class SourceDirectory(Protocol):
-    def resolve(self, username: str) -> ResolvedSource:
+    def resolve(self, username: str, *, topic_id: int | None = None) -> ResolvedSource:
         """Resolve public metadata without joining, downloading, or reading posts."""
 
     def reconcile(
@@ -75,7 +77,7 @@ class AlbumDirectory(Protocol):
 
 @runtime_checkable
 class RegisteredDirectory(Protocol):
-    def resolve(self, username: str) -> ResolvedSource:
+    def resolve(self, username: str, *, topic_id: int | None = None) -> ResolvedSource:
         """Resolve public metadata in the dedicated reader process."""
 
     def reconcile_registered(self, workspace_id: UUID, source_id: UUID, generation: int) -> dict:

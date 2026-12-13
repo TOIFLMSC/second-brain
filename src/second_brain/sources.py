@@ -32,6 +32,7 @@ from second_brain.source_access import (
 from second_brain.telegram.album_store import probe_key, saturated_albums
 from second_brain.telegram.coverage import Coverage, VerifiedRange
 from second_brain.telegram.directory import (
+    MAX_TOPIC_ID,
     AlbumDirectory,
     DirectoryError,
     RegisteredDirectory,
@@ -61,6 +62,15 @@ def canonical_id(value: str) -> str:
 TelegramId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$"), AfterValidator(canonical_id)]
 
 
+def canonical_topic_id(value: str) -> str:
+    if int(value) > MAX_TOPIC_ID:
+        raise ValueError("Invalid Telegram topic identifier")
+    return value
+
+
+TelegramTopicId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$"), AfterValidator(canonical_topic_id)]
+
+
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid")
     generation: int = Field(ge=1, le=2**31 - 1, strict=True)
@@ -72,7 +82,7 @@ class PauseAction(Action):
 
 class ScopeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    topic_id: TelegramId | None
+    topic_id: TelegramTopicId | None
     allowed_author_ids: list[TelegramId] = Field(max_length=50)
 
 
@@ -165,10 +175,10 @@ def username_for(address: str) -> str:
         raise HTTPException(422, "A public Telegram username is required") from exc
 
 
-def resolve_public(request: Request, address: str) -> ResolvedSource:
+def resolve_public(request: Request, address: str, *, topic_id: int | None = None) -> ResolvedSource:
     username = username_for(address)
     try:
-        found = directory(request).resolve(username)
+        found = directory(request).resolve(username, topic_id=topic_id)
     except DirectoryError as exc:
         if exc.reason == "not_public":
             raise HTTPException(422, "Source is not public") from exc
@@ -303,10 +313,10 @@ def scope_revoked(snapshot: JournalSnapshot, scope_id: UUID) -> bool:
 
 
 def explicit_check(
-    adapter: SourceDirectory | RegisteredDirectory, username: str,
+    adapter: SourceDirectory | RegisteredDirectory, username: str, *, topic_id: int | None = None,
 ) -> tuple[ResolvedSource | None, str | None]:
     try:
-        return adapter.resolve(username), None
+        return adapter.resolve(username, topic_id=topic_id), None
     except DirectoryError as exc:
         return None, exc.reason
 
@@ -381,7 +391,7 @@ def check_source(body: AddressInput, _: MutationIdentity, request: Request, resp
 def register_source(
     body: Registration, db: Db, identity: MutationIdentity, request: Request, response: Response,
 ) -> SourceView:
-    found = resolve_public(request, body.address)
+    found = resolve_public(request, body.address, topic_id=int(body.topic_id) if body.topic_id else None)
     if str(found.peer.id) != body.expected_peer_id or found.peer.kind is not body.expected_peer_kind:
         raise HTTPException(409, "Public address now identifies a different source")
     topic, authors = scope_values(found, body.role, body)
@@ -426,7 +436,7 @@ def edit_source(
     initial = editable(db, workspace_id, source_id, body.generation, snapshot)
     rule, kind, previous = current_rule(initial), initial.peer_kind, initial.blocked_reason
     db.rollback()
-    found, reason = explicit_check(directory(request), rule.username)
+    found, reason = explicit_check(directory(request), rule.username, topic_id=int(body.topic_id) if body.topic_id else None)
     if found is not None:
         reason = peer_stop_reason(SourceRule(rule.peer_id, rule.username, rule.role, rule.since), found.peer)
         if reason is None and found.peer.kind != kind:
@@ -499,7 +509,7 @@ def recheck_source(
     initial = editable(db, workspace_id, source_id, body.generation, snapshot)
     rule, kind, previous = current_rule(initial), initial.peer_kind, initial.blocked_reason
     db.rollback()
-    found, reason = explicit_check(directory(request), rule.username)
+    found, reason = explicit_check(directory(request), rule.username, topic_id=rule.topic_id)
     if found is not None:
         reason = access_reason(rule, kind, found)
     return apply_access_check(
@@ -533,7 +543,7 @@ def reconcile_binding(
     ) is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     db.rollback()
-    found, reason = explicit_check(adapter, rule.username)
+    found, reason = explicit_check(adapter, rule.username, topic_id=rule.topic_id)
     if reason in ("rate_limited", "unavailable"):
         raise HTTPException(503, "Telegram could not verify coverage")
     if found is not None:
