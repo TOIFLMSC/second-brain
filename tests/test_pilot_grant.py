@@ -1,0 +1,194 @@
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy.orm import Session
+from test_decisions import new_project
+from test_inbox import fixture_admin
+from test_preflight import selection_for
+from test_retention import approved, rules
+from test_sources import grant, register, sources
+
+from second_brain.capture_models import Cursor, Grant, Job, PilotSourceGrant, Revision
+from second_brain.captures import Envelope, capture
+from second_brain.db import ProjectSnapshot
+from second_brain.pilot_approval import PilotApproval, source_scope
+from second_brain.pilot_grant import PilotGrantUnavailable, issue_grant
+from second_brain.projects import project_digest
+from second_brain.source_access import PilotIntake
+from second_brain.telegram.models import TelegramBinding
+from second_brain.telegram.passive import admitted_targets
+from second_brain.telegram.reader import ReadBatch, read_batch
+
+directory_fixture = sources
+
+
+@pytest.fixture
+def pilot_setup(capture_context, directory_fixture):
+    client, _, engine, _ = capture_context
+    registered = register(directory_fixture)
+    project_id = UUID(new_project(capture_context))
+    policy = approved(capture_context, rules())
+    config = client.app.state.settings.revocations
+    now = datetime.now(UTC)
+    end = now + timedelta(days=15)
+    with Session(engine) as db:
+        binding = db.scalars(select(TelegramBinding).where(TelegramBinding.source_id == UUID(registered["id"]))).one()
+        selection = selection_for(
+            binding.workspace_id, source_id=binding.source_id, policy_ref=binding.policy_ref,
+            generation=binding.generation, peer_id=binding.peer_id,
+        )
+        project = db.get(ProjectSnapshot, (selection.workspace_id, project_id, 1))
+        approval = PilotApproval.model_validate({
+            "selection": selection, "journal_id": config.open(selection.workspace_id).journal_id,
+            "source_scope": source_scope(binding, now, end), "reader_user_id": binding.owner_id,
+            "message_ids": [101, 105], "consent_reference": "synthetic-consent", "project_id": project_id,
+            "project_revision": 1, "project_digest": project_digest(project),
+            "retention_version": policy.version, "retention_digest": policy.rules.digest,
+            "sweep_interval_seconds": 600, "encrypted_storage_reference": "synthetic-encryption",
+            "budget": {"provider": "openai", "model": "fixture-openai", "daily_token_limit": 30000,
+                       "currency": "USD", "daily_minor_units": 100, "accounting_reference": "synthetic-billing"},
+            "approved_at": now, "expires_at": end,
+        })
+    return selection, approval, config
+
+
+def activate(context, pilot_setup):
+    selection, approval, config = pilot_setup
+    admin = fixture_admin(context)
+    try:
+        with Session(admin) as db, db.begin():
+            return issue_grant(db, config, selection, approval)
+    finally:
+        admin.dispose()
+
+
+def test_pilot_grant_is_maintenance_only_and_retries_the_same_approval(capture_context, pilot_setup):
+    _, _, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    key = selection.workspace_id, selection.source_id
+    with Session(engine) as db:
+        with pytest.raises(ProgrammingError):
+            issue_grant(db, config, selection, approval)
+        db.rollback()
+        assert db.get(Grant, (*key, selection.policy_ref)).mode == "deny"
+        assert db.get(PilotSourceGrant, key) is None
+    assert activate(capture_context, pilot_setup)
+    assert not activate(capture_context, pilot_setup)
+    with Session(engine) as db:
+        issued = db.get(PilotSourceGrant, key)
+        assert issued.approval_digest == approval.digest and issued.message_ids == [101, 105]
+        ordinary = db.get(Grant, (*key, selection.policy_ref))
+        assert ordinary.mode == "deny" and ordinary.expires_at == approval.expires_at
+    with pytest.raises(IntegrityError):
+        grant(capture_context, str(selection.source_id), "analyze")
+
+
+@pytest.mark.parametrize("drift", [
+    "expiry", "binding", "project", "policy", "deletion", "broad", "readable_sibling", "paused_sibling",
+])
+def test_changed_or_unapproved_scope_cannot_activate(capture_context, directory_fixture, pilot_setup, drift):
+    client, headers, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    if drift == "expiry":
+        approval = approval.model_copy(update={"expires_at": approval.approved_at})
+    elif drift == "binding":
+        paused = client.post(f"/sources/{selection.source_id}/pause", headers=headers, json={
+            "generation": selection.generation, "paused": True,
+        })
+        assert paused.status_code == 200
+    elif drift == "project":
+        new_project(capture_context)
+    elif drift == "policy":
+        approved(capture_context, rules(operational_seconds=60), version=approval.retention_version)
+    elif drift == "deletion":
+        journal = config.open(selection.workspace_id)
+        journal.record_publication(directory_fixture[2].options.peer.kind, selection.peer_id, 101, (), now=datetime.now(UTC))
+    elif drift == "broad":
+        grant(capture_context, str(selection.source_id), "analyze")
+    else:
+        sibling = register(directory_fixture, topic_id="42")
+        grant(capture_context, sibling["id"], "reference")
+        if drift == "paused_sibling":
+            paused = client.post(f"/sources/{sibling['id']}/pause", headers=headers, json={
+                "generation": sibling["generation"], "paused": True,
+            })
+            assert paused.status_code == 200
+    with pytest.raises(PilotGrantUnavailable):
+        activate(capture_context, (selection, approval, config))
+    with Session(engine) as db:
+        assert db.get(PilotSourceGrant, (selection.workspace_id, selection.source_id)) is None
+
+
+def test_pilot_peer_and_other_topic_are_excluded_from_broad_intake(
+    capture_context, directory_fixture, pilot_setup, monkeypatch,
+):
+    client, headers, engine, _ = capture_context
+    selection, _, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    sibling = register(directory_fixture, topic_id="42")
+    grant(capture_context, sibling["id"], "analyze")
+    adapter = directory_fixture[2]
+    monkeypatch.setattr(adapter, "resolve", lambda *_: pytest.fail("ordinary content reconciliation reached Telegram"))
+    for source_id, generation in ((selection.source_id, selection.generation), (sibling["id"], sibling["generation"])):
+        rejected = client.post(f"/sources/{source_id}/coverage", headers=headers, json={"generation": generation})
+        assert rejected.status_code == 409
+    with Session(engine) as db, db.begin():
+        assert admitted_targets(db, client.app.state.settings) == set()
+        for source_id, generation in ((selection.source_id, selection.generation), (UUID(sibling["id"]), sibling["generation"])):
+            blocked = read_batch(db, selection.workspace_id, source_id, config, ReadBatch(adapter.options.peer, generation, ()))
+            assert blocked.stopped == "grant_unavailable"
+
+
+@pytest.mark.parametrize("changed", ["project", "retention"])
+def test_exact_pilot_intake_denies_context_drift_and_preserves_receipt(capture_context, pilot_setup, changed):
+    client, _, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    key = selection.workspace_id, selection.source_id
+    approved_post = PilotIntake(101, approval.digest)
+    envelope = Envelope.model_validate({
+        "source_id": selection.source_id, "policy_ref": selection.policy_ref, "external_key": "telegram:101",
+        "delivery_key": "telegram:101:1", "source_order": 1, "occurred_at": datetime.now(UTC),
+        "origin": "https://t.me/fixture_forum/101", "operation": "analyze", "note": "Synthetic pilot text",
+        "project_id": approval.project_id, "owner_selected": True,
+    })
+    with Session(engine) as db, db.begin():
+        for data, pilot in (
+            (envelope, None), (envelope, PilotIntake(101, "0" * 64)),
+            (envelope.model_copy(update={"project_id": uuid4()}), approved_post),
+            (envelope.model_copy(update={"external_key": "telegram:102"}), PilotIntake(102, approval.digest)),
+            (envelope.model_copy(update={"external_key": "telegram:102"}), approved_post),
+        ):
+            receipt, repeated = capture(db, selection.workspace_id, data, config, source_kind="telegram", pilot=pilot)
+            assert receipt.status == "denied" and not repeated
+        assert db.scalar(select(Revision.id)) is None
+        first, repeated = capture(db, selection.workspace_id, envelope, config, source_kind="telegram", pilot=approved_post)
+        assert first.status == "accepted" and not repeated
+        with Session(engine) as concurrent:
+            assert concurrent.scalar(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), {
+                "key": f"second-brain:retention:{selection.workspace_id}",
+            }) is False
+        again, repeated = capture(db, selection.workspace_id, envelope, config, source_kind="telegram", pilot=approved_post)
+        assert first == again and repeated
+        assert db.scalars(select(Job.stage)).one() == "prepare_local"
+        cursor = db.get(Cursor, key)
+        assert cursor.confirmed_through is None and cursor.transport_through is None and cursor.highest_seen is None
+    details = client.get(f"/inbox/captures/{first.capture_id}").json()
+    assert details["note"] == "Synthetic pilot text" and details["origin"] == str(envelope.origin)
+    journal = config.open(selection.workspace_id)
+    journal.record_publication("supergroup", selection.peer_id, 101, (), now=datetime.now(UTC))
+    with Session(engine) as db, db.begin():
+        assert capture(db, selection.workspace_id, envelope, config, source_kind="telegram", pilot=approved_post)[0].status == "denied"
+    if changed == "project":
+        new_project(capture_context)
+    else:
+        approved(capture_context, rules(telegram_text_seconds=7200), version=approval.retention_version)
+    with Session(engine) as db, db.begin():
+        other = Envelope.model_validate(envelope.model_dump() | {
+            "external_key": "telegram:105", "delivery_key": "telegram:105:1", "origin": "https://t.me/fixture_forum/105",
+        })
+        assert capture(db, selection.workspace_id, other, config, source_kind="telegram",
+                       pilot=PilotIntake(105, approval.digest))[0].status == "denied"

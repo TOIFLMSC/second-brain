@@ -21,6 +21,7 @@ from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import (
     Capture,
     Document,
+    PilotSourceGrant,
     RetiredDelivery,
     RetiredPosition,
     Revision,
@@ -33,15 +34,26 @@ from second_brain.jobs import (
     enqueue_telegram_photo,
     failed_jobs,
 )
-from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
-from second_brain.projects import Name, lock_project, require_active_project
-from second_brain.retention_access import evidence_retained, positions_after
+from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, SourceGrant, admit
+from second_brain.projects import (
+    Name,
+    active_confirmed_snapshots,
+    lock_project,
+    project_digest,
+    require_active_project,
+)
+from second_brain.retention_access import evidence_retained, lock_retention_policy, positions_after
 from second_brain.retention_policy import RemovalKey, expired
 from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import checked_journal, is_revoked
+from second_brain.revoke import checked_journal, is_revoked, publication_deleted
 from second_brain.settings import Settings
-from second_brain.source_access import load_grant, lock_source
-from second_brain.telegram.models import TelegramCapturePdf, TelegramCapturePhoto
+from second_brain.source_access import (
+    PilotIntake,
+    load_grant,
+    load_telegram_intake_grant,
+    lock_source,
+)
+from second_brain.telegram.models import TelegramBinding, TelegramCapturePdf, TelegramCapturePhoto
 from second_brain.telegram.normalize import PdfReference, PhotoReference
 
 router = APIRouter(prefix="/captures")
@@ -140,12 +152,44 @@ def capture(
     photos: tuple[PhotoReference, ...] = (),
     pdfs: tuple[PdfReference, ...] = (),
     album_retention_start: datetime | None = None,
+    pilot: PilotIntake | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
+    if pilot is not None:
+        lock_retention_policy(db, workspace_id)
     _, snapshot = checked_journal(db, config, workspace_id)
     if is_revoked(snapshot, scope.source_id):
         return Receipt(capture_id=None, status="denied", late=False), False
+    if pilot is not None and (
+        source_kind != "telegram" or envelope.external_key != f"telegram:{pilot.message_id}"
+        or envelope.operation != AccessMode.ANALYZE.value or photos or pdfs or album_retention_start is not None
+    ):
+        return Receipt(capture_id=None, status="denied", late=False), False
+
+    def request_grant(target: CaptureScope) -> SourceGrant | None:
+        if source_kind == "telegram":
+            admitted = load_telegram_intake_grant(db, target, pilot=pilot, project_id=envelope.project_id)
+            if admitted is not None and pilot is not None:
+                restriction = db.get(PilotSourceGrant, (target.workspace_id, target.source_id))
+                binding = db.get(TelegramBinding, (target.workspace_id, target.source_id))
+                policy = snapshot.retention[-1] if snapshot.retention else None
+                if (
+                    restriction is None or binding is None
+                    or policy is None or (policy.version, policy.rules.digest)
+                    != (restriction.retention_version, restriction.retention_digest)
+                    or str(envelope.origin) != f"https://t.me/{binding.username.lower()}/{pilot.message_id}"
+                    or publication_deleted(snapshot, restriction.peer_kind, restriction.peer_id, pilot.message_id)
+                    or tuple((item.project_id, item.revision, project_digest(item))
+                             for item in active_confirmed_snapshots(db, workspace_id))
+                    != ((restriction.project_id, restriction.project_revision, restriction.project_digest),)
+                ):
+                    return None
+            return admitted
+        return load_grant(db, target, source_kind="manual")
+
+    # Scoped evidence stays local until a dedicated pilot runner verifies live dispatch.
+    local_only = local_only or pilot is not None
     now = datetime.now(UTC)
     age_key = RemovalKey.for_value(scope.source_id, "observation", envelope.external_key, envelope.source_order)
     inherited_age = snapshot.observation_ages.get(age_key)
@@ -174,7 +218,7 @@ def capture(
     operation = AccessMode.ANALYZE if photos or pdfs else AccessMode(envelope.operation)
     if retired_media and (original_photos or original_pdfs) and not (envelope.note and envelope.note.get_secret_value()):
         operation = AccessMode.REFERENCE
-    admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
+    admission = admit(scope, operation, request_grant(scope), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
     if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
@@ -246,7 +290,7 @@ def capture(
         now = datetime.now(UTC)
         if album_retention_start is None and inherited_age is None:
             retention_start = now
-        admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
+        admission = admit(scope, operation, request_grant(scope), now=now)
         if admission.denied or is_revoked(snapshot, scope.source_id):
             return Receipt(capture_id=None, status="denied", late=False), False
         if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
@@ -347,7 +391,7 @@ def capture(
                     enqueue_telegram_pdf(db, EvidenceRef(scope, revision.id), pdf.message_id, now=now)
             if successor is not None and not matches(successor, content_key, scope.policy_ref):
                 successor_scope = CaptureScope(workspace_id, scope.source_id, successor.policy_ref)
-                successor_grant = load_grant(db, successor_scope, source_kind=source_kind)
+                successor_grant = request_grant(successor_scope)
                 if not admit(successor_scope, AccessMode.ANALYZE, successor_grant, now=now).denied:
                     enqueue_preparation(db, successor, now=now)
                     for message_id in db.scalars(select(TelegramCapturePdf.message_id).where(

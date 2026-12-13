@@ -9,12 +9,12 @@ from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from telethon import types
 
-from second_brain.capture_models import Grant, Source
+from second_brain.capture_models import Grant, PilotSourceGrant, Source
 from second_brain.policy import AccessMode
 from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
 from second_brain.revoke import checked_journal, is_revoked
@@ -59,6 +59,11 @@ def admitted_targets(db: Session, settings: Settings) -> set[Target]:
         Source.kind == "telegram", Source.is_public, Source.enabled,
         ~binding.paused, binding.blocked_reason.is_(None), Grant.mode.in_(("reference", "analyze")),
         Grant.revoked_at.is_(None), Grant.starts_at <= now, Grant.expires_at > now,
+        ~select(PilotSourceGrant.source_id).where(
+            PilotSourceGrant.workspace_id == binding.workspace_id,
+            or_(PilotSourceGrant.source_id == binding.source_id,
+                (PilotSourceGrant.peer_kind == binding.peer_kind) & (PilotSourceGrant.peer_id == binding.peer_id)),
+        ).exists(),
     )).all()
     snapshots: dict[UUID, JournalSnapshot] = {}
     targets = set()

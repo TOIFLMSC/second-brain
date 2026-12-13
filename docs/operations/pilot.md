@@ -60,13 +60,23 @@ Save the owner's explicit approval as `.local/pilot-approval.json` in owner-cont
 | `selection`, `journal_id` | The exact selection object above and the independent journal ID |
 | `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`, plus `grant_starts_at` and `grant_expires_at` from its active grant. Use JSON `null` for an absent topic or owner |
 | `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
-| `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.pilot_approval.project_digest` calculates its digest from the stored name, question, goal and constraints |
+| `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.projects.project_digest` calculates its digest from the stored name, question, goal and constraints |
 | `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
 | `encrypted_storage_reference` | A reference to the operator's verification of encryption for the local data, session artifacts and recovery storage |
 | `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
-| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets, within the grant's end time |
+| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time |
 
 The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling and the cryptographic recovery evidence. The billing controls and storage encryption outside the backup format remain the operator's evidence.
+
+## Record the exact-post grant
+
+Use a new denied binding. Stop existing readers before upgrading and keep the live integration stopped while preparing the grant. After recording explicit processing consent and checking the selected project, apply the approval using the maintenance database account.
+
+```shell
+uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json --approval .local/pilot-approval.json
+```
+
+This command runs locally and records the allowed message IDs, project snapshot and expiry. It keeps the ordinary registry grant at `deny`. The restricted peer is excluded from manual coverage and passive reading, including other registrations of that peer. The exact-post capture path leaves coverage untouched and prepares captured evidence locally until the pilot runner verifies live dispatch. Repeating the same active approval returns the existing result. A different approval or a changed binding requires a new decision before the scope can be used.
 
 ## Prove recovery and run the check
 

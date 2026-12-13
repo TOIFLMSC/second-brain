@@ -13,6 +13,7 @@ from sqlalchemy import (
     literal,
     or_,
     select,
+    text,
     true,
 )
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
@@ -22,6 +23,13 @@ from second_brain.decision_models import ProposalContent, ProposalDocument, Prop
 from second_brain.policy import CaptureScope, EvidenceRef
 from second_brain.retention_policy import MaterialKind, RetentionUse, deadline, expired
 from second_brain.revocation_journal import JournalSnapshot
+
+
+def lock_retention_policy(db: Session, workspace_id: UUID) -> None:
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"second-brain:retention:{workspace_id}"},
+    ).close()
 
 
 def operational_visible(

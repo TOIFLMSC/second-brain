@@ -22,7 +22,7 @@ from second_brain.revoke import (
     is_revoked,
     publication_deleted,
 )
-from second_brain.source_access import load_grant, lock_source, lock_telegram_peer
+from second_brain.source_access import load_telegram_intake_grant, lock_source, lock_telegram_peer
 from second_brain.telegram.album import AlbumProbe
 from second_brain.telegram.album_store import (
     capture_album,
@@ -117,7 +117,7 @@ def read_original(
     if is_revoked(snapshot, source_id) or publication_deleted(
         snapshot, binding.peer_kind, binding.peer_id, original.message_id,
     ) or admit(
-        scope, AccessMode.REFERENCE, load_grant(db, scope, source_kind="telegram"), now=datetime.now(UTC)
+        scope, AccessMode.REFERENCE, load_telegram_intake_grant(db, scope), now=datetime.now(UTC)
     ).denied:
         return None, None
     member_document = select(TelegramAlbumPart.document_id).where(
@@ -394,7 +394,7 @@ def read_batch(
     if binding.blocked_reason is not None:
         return ReadResult(None, stopped=binding.blocked_reason)
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
-    grant = load_grant(db, scope, source_kind="telegram")
+    grant = load_telegram_intake_grant(db, scope)
     now = datetime.now(UTC)
     if admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
         return ReadResult(None, stopped="grant_unavailable")

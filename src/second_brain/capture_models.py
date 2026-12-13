@@ -15,7 +15,7 @@ from sqlalchemy import (
     false,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from second_brain.db import Base
@@ -39,6 +39,7 @@ class Grant(Base):
         ),
         CheckConstraint("mode IN ('deny', 'reference', 'analyze')", name="capture_grant_mode"),
         CheckConstraint("starts_at < expires_at", name="capture_grant_window"),
+        UniqueConstraint("workspace_id", "source_id", "id", "mode", name="uq_capture_grant_mode_identity"),
     )
 
     workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -48,6 +49,36 @@ class Grant(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PilotSourceGrant(Base):
+    __tablename__ = "pilot_source_grants"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "policy_ref", "registry_mode"],
+            ["capture_grants.workspace_id", "capture_grants.source_id", "capture_grants.id", "capture_grants.mode"],
+        ),
+        UniqueConstraint("workspace_id", "peer_kind", "peer_id"),
+        CheckConstraint("registry_mode = 'deny'", name="pilot_source_grant_registry_deny"),
+        CheckConstraint("peer_kind IN ('channel', 'supergroup') AND peer_id > 0", name="pilot_source_grant_peer"),
+        CheckConstraint("generation > 0 AND cardinality(message_ids) > 0", name="pilot_source_grant_scope"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    policy_ref: Mapped[UUID]
+    registry_mode: Mapped[str] = mapped_column(String(16), server_default="deny")
+    peer_kind: Mapped[str] = mapped_column(String(16))
+    peer_id: Mapped[int] = mapped_column(BigInteger)
+    generation: Mapped[int] = mapped_column(BigInteger)
+    message_ids: Mapped[list[int]] = mapped_column(ARRAY(BigInteger))
+    project_id: Mapped[UUID]
+    project_revision: Mapped[int]
+    project_digest: Mapped[str] = mapped_column(String(64))
+    retention_version: Mapped[int] = mapped_column(BigInteger)
+    retention_digest: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    approval_digest: Mapped[str] = mapped_column(String(64))
 
 
 class PendingAlbumMember(TypedDict):

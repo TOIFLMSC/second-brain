@@ -14,7 +14,7 @@ from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.proposal_store import eligible_revision
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, evidence_available
-from second_brain.source_access import lock_source
+from second_brain.source_access import lock_source, pilot_restriction
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.normalize import Peer, PeerKind, Role, SourceRule
 
@@ -48,7 +48,7 @@ def media_scope(
         return None
     lock_source(db, lease.workspace_id, lease.source_id)
     binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id), populate_existing=True)
-    if binding is None or binding.policy_ref != lease.policy_ref or binding.paused:
+    if binding is None or binding.policy_ref != lease.policy_ref or binding.paused or pilot_restriction(db, binding) is not None:
         return None
     revision = db.get(Revision, (lease.workspace_id, lease.source_id, lease.revision_id))
     if revision is None or not eligible_revision(db, revision):

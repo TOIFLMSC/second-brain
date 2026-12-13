@@ -24,6 +24,7 @@ from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import (
     load_grant,
+    load_telegram_intake_grant,
     lock_source,
     lock_telegram_peer,
     telegram_scope_id,
@@ -528,7 +529,7 @@ def reconcile_binding(
     rule, kind, previous = current_rule(binding), binding.peer_kind, binding.blocked_reason
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
     if rule.paused or previous is not None or permitted_mode(
-        scope, load_grant(db, scope), datetime.now(UTC),
+        scope, load_telegram_intake_grant(db, scope), datetime.now(UTC),
     ) is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     db.rollback()
@@ -543,7 +544,7 @@ def reconcile_binding(
     lock_source(db, workspace_id, source_id)
     _, snapshot = checked_journal(db, settings.revocations, workspace_id)
     binding = editable(db, workspace_id, source_id, generation, snapshot)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
     if binding.paused or binding.blocked_reason is not None or mode is AccessMode.DENY:
         raise HTTPException(409, "Source is not available for reconciliation")
     cursor = db.get(Cursor, (workspace_id, source_id), populate_existing=True)
@@ -618,7 +619,7 @@ def confirm_registered_albums(
     binding = editable(db, workspace_id, source.id, source.generation, snapshot)
     rule = current_rule(binding)
     scope = CaptureScope(workspace_id, source.id, binding.policy_ref)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
     cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
     if rule.paused or mode is AccessMode.DENY or cursor is None or cursor.generation != source.generation:
         db.rollback()
@@ -645,7 +646,7 @@ def confirm_registered_albums(
         _, snapshot = checked_journal(db, settings.revocations, workspace_id)
         current = editable(db, workspace_id, source.id, source.generation, snapshot)
         cursor = db.get(Cursor, (workspace_id, source.id), populate_existing=True)
-        mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+        mode = permitted_mode(scope, load_telegram_intake_grant(db, scope), datetime.now(UTC))
         if current.paused or mode is AccessMode.DENY or cursor is None:
             db.rollback()
             break

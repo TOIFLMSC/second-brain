@@ -18,9 +18,9 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from second_brain.db import ProjectSnapshot
 from second_brain.retention import unique_policy_fields
 from second_brain.telegram.bot_config import MAX_TELEGRAM_ID
+from second_brain.telegram.models import TelegramBinding
 
 MAX_SELECTION_BYTES = 8192
 MAX_APPROVAL_BYTES = 16384
@@ -120,6 +120,10 @@ class PilotApproval(BaseModel):
             and self.approved_at <= now < self.expires_at <= self.source_scope.grant_expires_at
         )
 
+    @property
+    def digest(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
+
 
 def read_selection(path: Path) -> PilotSelection:
     return PilotSelection.model_validate(read_document(path, MAX_SELECTION_BYTES))
@@ -129,9 +133,13 @@ def read_approval(path: Path) -> PilotApproval:
     return PilotApproval.model_validate(read_document(path, MAX_APPROVAL_BYTES))
 
 
-def project_digest(snapshot: ProjectSnapshot) -> str:
-    fields = [snapshot.name, snapshot.question, snapshot.goal, snapshot.constraints]
-    return sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+def source_scope(binding: TelegramBinding, starts_at: datetime, expires_at: datetime) -> PilotSourceScope:
+    return PilotSourceScope.model_validate({
+        "username": binding.username.lower(), "peer_kind": binding.peer_kind, "role": binding.role,
+        "topic_id": binding.topic_id, "owner_id": binding.owner_id,
+        "allowed_authors": tuple(binding.allowed_authors), "since": binding.since,
+        "grant_starts_at": starts_at, "grant_expires_at": expires_at,
+    })
 
 
 def read_document(path: Path, limit: int) -> object:

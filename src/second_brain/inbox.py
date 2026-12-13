@@ -13,14 +13,22 @@ from pydantic import (
     SecretStr,
     ValidationError,
 )
-from sqlalchemy import and_, func, literal, or_, select, text, tuple_, union_all, update
+from sqlalchemy import and_, case, func, literal, or_, select, text, tuple_, union_all, update
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.ocr import OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
 from second_brain.analysis.ocr_store import snapshots
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import Capture, Grant, Job, ManualCaptureBinding, Revision, Source
+from second_brain.capture_models import (
+    Capture,
+    Grant,
+    Job,
+    ManualCaptureBinding,
+    PilotSourceGrant,
+    Revision,
+    Source,
+)
 from second_brain.captures import Envelope, Receipt, capture
 from second_brain.db import Db, Project
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
@@ -110,17 +118,22 @@ def decode_cursor(value: str) -> Cursor:
 def active_grants(workspace_id: UUID, snapshot: JournalSnapshot):
     """Find candidates efficiently. The current policy is checked again after locking."""
     now = datetime.now(UTC)
+    pilot = and_(Grant.mode == "deny", Source.kind == "telegram", PilotSourceGrant.expires_at > now)
     return (
-        select(Grant.source_id, Grant.id, Grant.mode, Source.kind)
+        select(Grant.source_id, Grant.id, case((pilot, "analyze"), else_=Grant.mode).label("mode"), Source.kind)
         .select_from(Grant)
         .join(Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id))
         .outerjoin(TelegramBinding, and_(
             TelegramBinding.workspace_id == Source.workspace_id,
             TelegramBinding.source_id == Source.id,
         ))
+        .outerjoin(PilotSourceGrant, and_(
+            PilotSourceGrant.workspace_id == Grant.workspace_id, PilotSourceGrant.source_id == Grant.source_id,
+            PilotSourceGrant.policy_ref == Grant.id,
+        ))
         .where(
             Grant.workspace_id == workspace_id,
-            Grant.mode.in_(("reference", "analyze")),
+            or_(Grant.mode.in_(("reference", "analyze")), pilot),
             Grant.revoked_at.is_(None),
             Grant.starts_at <= now,
             Grant.expires_at > now,
@@ -293,6 +306,8 @@ def capture_view(
                     photo_ocr = [PhotoOCRLine(text=line.text, needs_review=line.state == "needs_review") for line in lines]
                     project = db.get(Project, (row.workspace_id, row.project_id)) if row.project_id is not None else None
                     photo_project_name = project.name if project is not None else None
+    pilot = db.get(PilotSourceGrant, (row.workspace_id, row.source_id)) if evidence.local_only else None
+    origin = evidence.origin if not evidence.local_only or pilot is not None and pilot.policy_ref == row.policy_ref else None
     return CaptureDetail(
         id=row.id,
         kind="capture",
@@ -300,7 +315,7 @@ def capture_view(
         revision_id=row.revision_id,
         status=status,
         title=row.title if analyze else None,
-        origin=None if evidence.local_only else evidence.origin,
+        origin=origin,
         note=note,
         photo_ocr=photo_ocr,
         photo_project_name=photo_project_name,

@@ -8,12 +8,13 @@ from pathlib import Path
 from time import sleep
 from uuid import UUID
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.backup import backup_url
 from second_brain.db import Owner
+from second_brain.retention_access import lock_retention_policy
 from second_brain.retention_policy import RetentionApproval, RetentionRules
 from second_brain.retention_sweep import sweep_local
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
@@ -27,10 +28,7 @@ def approve(
     db: Session, config: JournalConfig, workspace_id: UUID, rules: RetentionRules,
     *, expected_version: int, now: datetime | None = None,
 ) -> RetentionApproval:
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"second-brain:retention:{workspace_id}"},
-    ).close()
+    lock_retention_policy(db, workspace_id)
     journal, _ = checked_journal(db, config, workspace_id)
     entry = journal.approve_retention(rules, expected_version=expected_version, now=now)
     snapshot = trusted_snapshot(db, journal, minimum_epoch=entry.epoch)

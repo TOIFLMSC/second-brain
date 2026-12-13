@@ -221,7 +221,7 @@ def local_approval(tmp_path, recovery):
     scope = PilotSourceScope.model_validate({
         "username": "synthetic_source", "peer_kind": "channel", "role": "collection",
         "topic_id": None, "owner_id": 821154, "allowed_authors": (), "since": now - timedelta(days=1),
-        "grant_starts_at": now - timedelta(days=1), "grant_expires_at": now + timedelta(days=7),
+        "grant_starts_at": now - timedelta(days=1), "grant_expires_at": now + timedelta(days=1),
     })
     policy_digest = rules().digest
     approval = PilotApproval.model_validate({
@@ -238,6 +238,9 @@ def local_approval(tmp_path, recovery):
         database, source_scope=scope, hosted_projects=((project_id, 2, "b" * 64),),
         retention=(3, policy_digest, now - timedelta(minutes=5)),
         maintenance=(3, now - timedelta(minutes=1), now),
+        pilot_grant_digest=approval.digest,
+        pilot_grant_limits=(approval.message_ids, project_id, 2, approval.project_digest, approval.expires_at,
+                            approval.retention_version, approval.retention_digest),
     )
     runtime = AnalysisRuntime(OpenAIProvider("synthetic-value", "fixture-openai"), 30000, frozenset({selection.source_id}))
     path = tmp_path / "owner-approval.json"
@@ -249,7 +252,7 @@ def local_approval(tmp_path, recovery):
     "none", "old_sweep", "policy_digest", "additional_project", "project_revision", "source_scope", "selection",
     "approval_expired", "reader_features", "provider_model", "budget", "storage", "missing", "malformed",
     "rewritten_project", "deleted_message", "reader_identity", "nested_document", "unset_provider", "empty_reference",
-    "numeric_time", "numeric_time_string",
+    "numeric_time", "numeric_time_string", "unissued_grant", "stored_messages_changed",
 ])
 def test_local_checks_require_the_exact_current_approval(local_approval, drift):
     selection, path, database, runtime, now = local_approval
@@ -266,6 +269,10 @@ def test_local_checks_require_the_exact_current_approval(local_approval, drift):
         database = replace(database, hosted_projects=((database.hosted_projects[0][0], 2, "f" * 64),))
     elif drift == "deleted_message":
         database = replace(database, deleted_message_ids=frozenset({123}))
+    elif drift == "unissued_grant":
+        database = replace(database, pilot_grant_digest=None)
+    elif drift == "stored_messages_changed":
+        database = replace(database, pilot_grant_limits=((124, 125), *database.pilot_grant_limits[1:]))
     elif drift == "source_scope":
         database = replace(database, source_scope=database.source_scope.model_copy(update={"topic_id": 12}))
     elif drift == "selection":

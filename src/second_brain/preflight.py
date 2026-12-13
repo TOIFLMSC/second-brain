@@ -23,17 +23,17 @@ from telethon.sessions import StringSession
 from second_brain.analysis.extract import AnalysisInput
 from second_brain.analysis.provider import AnalysisRuntime, OpenAIProvider
 from second_brain.backup import backup_url, read_key, unseal
-from second_brain.capture_models import Cursor
+from second_brain.capture_models import Cursor, PilotSourceGrant
 from second_brain.db import Owner
 from second_brain.pilot_approval import (
     PilotSelection,
     PilotSourceScope,
-    project_digest,
     read_approval,
     read_selection,
+    source_scope,
 )
 from second_brain.policy import AccessMode, CaptureScope, admit
-from second_brain.projects import active_confirmed_snapshots
+from second_brain.projects import active_confirmed_snapshots, project_digest
 from second_brain.restore_proof import read_restore_proof
 from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
 from second_brain.revocation_models import RetentionApprovalReceipt, RetentionMaintenancePass
@@ -72,6 +72,8 @@ class DatabaseIdentity:
     retention: tuple[int, str, datetime] | None = None
     maintenance: tuple[int, datetime, datetime] | None = None
     deleted_message_ids: frozenset[int] = frozenset()
+    pilot_grant_digest: str | None = None
+    pilot_grant_limits: tuple[tuple[int, ...], UUID, int, str, datetime, int, str] | None = None
 
 
 def check(name: str, ok: bool) -> Check:
@@ -111,12 +113,7 @@ def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceSco
     grant = load_grant(db, scope, source_kind="telegram")
     if binding is None or grant is None:
         return None
-    return PilotSourceScope.model_validate({
-        "username": binding.username.lower(), "peer_kind": binding.peer_kind, "role": binding.role,
-        "topic_id": binding.topic_id, "owner_id": binding.owner_id,
-        "allowed_authors": tuple(binding.allowed_authors), "since": binding.since,
-        "grant_starts_at": grant.starts_at, "grant_expires_at": grant.expires_at,
-    })
+    return source_scope(binding, grant.starts_at, grant.expires_at)
 
 
 def recipient_ready(db: Session, selection: PilotSelection, bot: BotConfig | None) -> bool:
@@ -189,7 +186,8 @@ def inspect_database(
                         SELECT 1 FROM unnest(ARRAY[
                             'public.retention_approval_receipts', 'public.retention_sweep_receipts',
                             'public.capture_retired_positions', 'public.capture_retired_deliveries',
-                            'public.capture_retired_job_stages', 'public.retention_maintenance_passes'
+                            'public.capture_retired_job_stages', 'public.retention_maintenance_passes',
+                            'public.pilot_source_grants'
                         ]) AS tables(name)
                         WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
                            OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')
@@ -220,18 +218,27 @@ def inspect_database(
                 ("pdf_scope", settings.telegram_pdf_sources),
             ):
                 results.append(check(name, sources <= {selection.source_id}))
-            source_scope = bound_source_scope(db, selection) if source_ok else None
+            selected_scope = bound_source_scope(db, selection) if source_ok else None
             projects = active_confirmed_snapshots(db, selection.workspace_id)
             maintenance = db.get(RetentionMaintenancePass, selection.workspace_id)
+            pilot = db.get(PilotSourceGrant, (selection.workspace_id, selection.source_id))
+            issued = pilot is not None and (pilot.generation, pilot.policy_ref, pilot.peer_id, pilot.peer_kind) == (
+                selection.generation, selection.policy_ref, selection.peer_id,
+                selected_scope.peer_kind if selected_scope is not None else None,
+            )
             identity = DatabaseIdentity(
                 selection.workspace_id, url.database, journal.journal_id, snapshot.epoch, heads[0],
-                source_scope,
+                selected_scope,
                 tuple((project.project_id, project.revision, project_digest(project)) for project in projects),
                 (approval.version, approval.rules.digest, approval.approved_at) if witnessed and approval else None,
                 (maintenance.policy_version, maintenance.started_at, maintenance.completed_at) if maintenance else None,
-                frozenset(entry.message_id for entry in snapshot.deletions if source_scope is not None and (
+                frozenset(entry.message_id for entry in snapshot.deletions if selected_scope is not None and (
                     entry.peer_kind, entry.peer_id,
-                ) == (source_scope.peer_kind, selection.peer_id)),
+                ) == (selected_scope.peer_kind, selection.peer_id)),
+                pilot.approval_digest if issued and pilot is not None else None,
+                (tuple(pilot.message_ids), pilot.project_id, pilot.project_revision, pilot.project_digest, pilot.expires_at,
+                 pilot.retention_version, pilot.retention_digest)
+                if issued and pilot is not None else None,
             )
             return results, identity
     finally:
@@ -278,6 +285,11 @@ def approval_checks(
         )
     source_ok = (
         text_only and identity.source_scope == approval.source_scope
+        and identity.pilot_grant_digest == approval.digest
+        and identity.pilot_grant_limits == (
+            approval.message_ids, approval.project_id, approval.project_revision, approval.project_digest, approval.expires_at,
+            approval.retention_version, approval.retention_digest,
+        )
         and (approval.source_scope.role != "collection" or approval.source_scope.owner_id is not None)
         and (approval.source_scope.owner_id is None or approval.reader_user_id == approval.source_scope.owner_id)
         and identity.deleted_message_ids.isdisjoint(approval.message_ids)
