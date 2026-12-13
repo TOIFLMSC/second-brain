@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -114,6 +114,12 @@ def read_receipt(
     db: Session, config: JournalConfig | None, receipt: Decision, idea: Idea
 ) -> DecisionView:
     return view_decision(db, receipt, idea, readable_content(db, config, idea, receipt.version))
+
+
+def receipt_rows(workspace_id: UUID) -> Select[tuple[Decision, Idea]]:
+    return select(Decision, Idea).join(
+        Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id),
+    ).where(Decision.workspace_id == workspace_id)
 
 
 def verify_repeat(
@@ -238,9 +244,7 @@ def list_decisions(
 ) -> list[DecisionView]:
     config = settings_for(request).revocations
     checked_journal(db, config, identity.workspace_id)
-    statement = select(Decision, Idea).join(
-        Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id)
-    ).where(Decision.workspace_id == identity.workspace_id)
+    statement = receipt_rows(identity.workspace_id)
     if day is not None:
         start = datetime.combine(day, time.min, tzinfo=UTC)
         statement = statement.where(Decision.decided_at >= start)
@@ -272,11 +276,7 @@ def get_decision(
     request: Request,
     response: Response,
 ) -> DecisionView:
-    row = db.execute(
-        select(Decision, Idea).join(
-            Idea, (Decision.workspace_id == Idea.workspace_id) & (Decision.idea_id == Idea.id)
-        ).where(Decision.workspace_id == identity.workspace_id, Decision.id == decision_id)
-    ).one_or_none()
+    row = db.execute(receipt_rows(identity.workspace_id).where(Decision.id == decision_id)).one_or_none()
     if row is None:
         raise HTTPException(404, "Decision unavailable")
     receipt, idea = row

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("shares one receipt when an owner confirms in Telegram and Web together", async ({ page }) => {
+test("shares Telegram captures and exact decision receipts with Web", async ({ page }) => {
   const session = await page.request.post("/session", { data: { passphrase: "synthetic browser fixture phrase" } });
   expect(session.status()).toBe(201);
   const headers = { "X-CSRF-Token": (await session.json()).csrf_token };
@@ -78,9 +78,10 @@ test("shares one receipt when an owner confirms in Telegram and Web together", a
   const started = await run(callback(card, "Отклонить"));
   const causePrompt = started.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
   expect(causePrompt.text).toBe("Почему отклоняете предложение?");
-  const reply = (prompt: TelegramMessage, text: string) => run({
-    update_id: ++updateId, message: { from: user, chat, reply_to_message: prompt, text },
-  });
+  const reply = (prompt: TelegramMessage, text: string) => {
+    const id = ++updateId;
+    return run({ update_id: id, message: { message_id: 50_200 + id, from: user, chat, reply_to_message: prompt, text } });
+  };
   const condition = await reply(causePrompt, "Причина из Telegram");
   const conditionPrompt = condition.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
   expect(conditionPrompt.text).toBe("Когда вернуться к предложению?");
@@ -105,6 +106,47 @@ test("shares one receipt when an owner confirms in Telegram and Web together", a
   expect(repeated.messages.map((message: TelegramMessage) => message.text).join("\n")).toContain(webReceipt.id);
   expect((await (await page.request.get("/decisions")).json()).filter((row: { idea_id: string }) => row.idea_id === proposal.idea_id))
     .toEqual([webReceipt]);
+
+  const earlierSource = await post("/captures", {
+    source_id, policy_ref, project_id: project.id, external_key: "synthetic-cross-channel-history", delivery_key: crypto.randomUUID(),
+    source_order: 1, occurred_at: new Date().toISOString(), origin: "https://example.test/decision-history",
+    operation: "analyze", owner_selected: true, note: "Во втором опыте исключения изменились после экспорта.",
+  }, 201);
+  const earlierTitle = "Сравнение исключений после экспорта";
+  const related = await post("/testing/proposals", {
+    capture_id: earlierSource.capture_id, project_id: project.id, title: earlierTitle,
+    summary: "Сравнить экспорт в двух форматах.", next_step: "Разобрать расхождения.",
+  }, 201);
+  expect(related.idea_id).not.toBe(proposal.idea_id);
+  const earlier = await post("/decisions", {
+    proposal_id: related.proposal_id, expected_version: 1, action_key: crypto.randomUUID(),
+    reason: "В другом формате сбились исключения.", return_condition: "После двух одинаковых экспортов.",
+  }, 201);
+  const history: TelegramMessage[] = (await run(callback(menu, "Найти прошлую причину"))).messages;
+  expect(history[0].text).toContain(project.name);
+  const emptyHistory = await reply(history[1], "Похожее название");
+  expect(emptyHistory.messages[0].text).toContain("Решений по запросу нет");
+  const [found]: TelegramMessage[] = (await run(callback(history[0], "Найти по этому проекту"))).messages;
+  expect(found.text).toContain(earlier.reason);
+  expect(found.text).toContain(earlier.return_condition);
+  const historyCode = found.text.match(/RD-[0-9A-F]{12}/)?.[0];
+  if (!historyCode) throw new Error("Missing code for the historical decision");
+  expect((await reply(history[1], project.name.toUpperCase())).messages[0].text).toContain(historyCode);
+  await page.getByRole("link", { name: "Решения", exact: true }).click();
+  const lookup = page.getByLabel("Причина решения или код");
+  await lookup.fill(historyCode);
+  await lookup.press("Enter");
+  await expect(page.getByRole("heading", { name: "Найдена 1 запись" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: earlierTitle })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(earlier.reason, { exact: true })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("id")).toBe(earlier.id);
+  await page.getByRole("link", { name: "Открыть редакцию 1" }).click();
+  await expect(page.getByRole("heading", { name: earlierTitle })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("id")).toBe(related.idea_id);
+  expect(new URL(page.url()).searchParams.get("version")).toBe("1");
+
   if (!reused) await post(`/sources/${source_id}/revoke`);
   const unlinked = await page.request.delete("/owner/telegram/connection", {
     headers, data: { link_id: pairing.link_id, action: "unlink" },

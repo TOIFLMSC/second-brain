@@ -17,6 +17,7 @@ from second_brain.db import ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.decisions import (
     DeclineRequest,
+    read_receipt,
     record_decline,
     snapshot_constraint,
     view_decision,
@@ -30,7 +31,7 @@ from second_brain.inbox import (
     save_manual_capture,
 )
 from second_brain.policy import AccessMode, CaptureScope, admit
-from second_brain.projects import lock_project
+from second_brain.projects import Name, lock_project
 from second_brain.proposal_store import current_evidence
 from second_brain.revocation_journal import Journal, JournalConfig, JournalUnavailable
 from second_brain.revoke import checked_journal
@@ -51,10 +52,14 @@ from second_brain.telegram.bot_models import (
 )
 from second_brain.telegram.buttons import DRAFT_ACTION_TTL, Markup, action_button
 from second_brain.telegram.delivery import BotSendUnknown, SendCard, confirmed, receipt_code
+from second_brain.telegram.history import confirmed_name, locked_receipts, resolve_project
 
 DESCRIPTION = TypeAdapter(Description)
+PROJECT_NAME = TypeAdapter(Name)
 BUTTON_ID = re.compile(r"[0-9a-f]{32}")
 NEUTRAL = "Действие недоступно."
+MENU_ACTIONS = {"personal_input", "history_query", "history_current"}
+PROMPT_EFFECTS = {"input_prompt": "personal_input", "history_prompt": "history_query"}
 INPUT_STATUS = {
     "pending": "Ожидает обработки.",
     "processing": "Идёт подготовка.",
@@ -90,14 +95,22 @@ class Effect:
     kind: str
     draft_id: UUID | None = None
     step: int | None = None
-    input_action: UUID | None = None
+    prompt_action: UUID | None = None
     input_request: UUID | None = None
+    project_query: str | None = None
 
 
 @dataclass(frozen=True)
 class Interaction:
     effect: Effect | None = None
     answer: str | None = None
+
+
+@dataclass(frozen=True)
+class HistoryTarget:
+    idea_id: UUID
+    version: int
+    code: str
 
 
 def load_context(
@@ -140,7 +153,7 @@ def action_matches_message(callback: BotCallback, action: PersonalBotAction, del
     if message is None:
         return False
     if (
-        action.draft_id is None and action.kind != "personal_input"
+        action.draft_id is None and action.kind not in MENU_ACTIONS
         and (expected := delivery.message_id or delivery.observed_card_message_id) is not None
     ):
         return message.message_id == expected
@@ -214,15 +227,18 @@ def receive_callback(
     now = datetime.now(UTC)
     if action.expires_at <= now:
         return Interaction(answer="Срок кнопки истёк. Откройте свежую карточку в Web.")
-    if action.draft_id is None and action.kind != "personal_input" and delivery.message_id is None:
+    if action.draft_id is None and action.kind not in MENU_ACTIONS and delivery.message_id is None:
         delivery.observed_card_message_id = message.message_id
 
     if action.kind in ("basis", "more"):
         return Interaction(Effect(delivery.id, action.version, action.kind))
-    if action.kind == "personal_input":
+    if action.kind == "history_current":
+        return Interaction(Effect(delivery.id, action.version, "history_result", prompt_action=action.id))
+    if action.kind in ("personal_input", "history_query"):
         if action.prompt_message_id is not None:
             return Interaction(answer="Ответьте на сообщение бота с приглашением.")
-        return Interaction(Effect(delivery.id, action.version, "input_prompt", input_action=action.id))
+        kind = "input_prompt" if action.kind == "personal_input" else "history_prompt"
+        return Interaction(Effect(delivery.id, action.version, kind, prompt_action=action.id))
     draft = draft_for(db, delivery)
     if action.kind in ("decline", "confirm"):
         resolved = existing_receipt(db, delivery, action.version, draft)
@@ -363,16 +379,16 @@ def receive_draft_text(
     return Interaction(draft_effect(delivery, draft))
 
 
-def lock_input_sources(db: Session, delivery: PersonalBotDelivery, scope: CaptureScope) -> bool:
+def lock_delivery_sources(db: Session, delivery: PersonalBotDelivery, *source_ids: UUID) -> bool:
     idea = db.get(Idea, (delivery.workspace_id, delivery.idea_id))
     if idea is None:
         return False
-    for source_id in sorted({idea.source_id, scope.source_id}):
+    for source_id in sorted({idea.source_id, *source_ids}):
         lock_source(db, delivery.workspace_id, source_id)
     return True
 
 
-def receive_personal_input(
+def receive_prompt_reply(
     db: Session, stack: ExitStack, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
     message: BotMessage, now: datetime, *, fresh_update: bool,
 ) -> Interaction:
@@ -386,31 +402,41 @@ def receive_personal_input(
         PersonalBotDelivery, PersonalBotDelivery.id == PersonalBotAction.delivery_id,
     ).where(
         PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == bot.bot_id,
-        PersonalBotDelivery.link_id == link_id, PersonalBotAction.kind == "personal_input",
+        PersonalBotDelivery.link_id == link_id, PersonalBotAction.kind.in_(PROMPT_EFFECTS.values()),
         PersonalBotAction.prompt_message_id == reference.message_id,
     )).one_or_none()
     if pair is None:
         return Interaction()
     action, delivery = pair
+    if action.kind == "history_query":
+        if not fresh_update or action.expires_at <= now:
+            return Interaction()
+        try:
+            name = PROJECT_NAME.validate_python(message.text)
+        except ValidationError:
+            name = ""
+        return Interaction(Effect(
+            delivery.id, action.version, "history_result", prompt_action=action.id, project_query=name,
+        ))
     request_id = uuid5(workspace_id, f"telegram-input:{bot.bot_id}:{link_id}:{message.chat.id}:{message.message_id}")
     lock_manual_request(db, workspace_id, request_id)
     binding = db.get(ManualCaptureBinding, (workspace_id, request_id))
     if binding is not None:
         return Interaction(Effect(
-            delivery.id, action.version, "input_receipt", input_action=action.id, input_request=request_id,
+            delivery.id, action.version, "input_receipt", prompt_action=action.id, input_request=request_id,
         ))
     if not fresh_update or action.expires_at <= now:
         return Interaction()
     note = (message.text or "").strip()
     if not note or len(note) > 4096 or "\0" in note or re.match(r"^/start(?:@|\s|$)", note, re.IGNORECASE):
-        return Interaction(Effect(delivery.id, action.version, "invalid_input", input_action=action.id))
+        return Interaction(Effect(delivery.id, action.version, "invalid_input", prompt_action=action.id))
     try:
         scope = manual_scope(db, config, workspace_id, None)
     except HTTPException as error:
         if error.status_code != 409:
             raise
-        return Interaction(Effect(delivery.id, action.version, "input_unavailable", input_action=action.id))
-    if not lock_input_sources(db, delivery, scope):
+        return Interaction(Effect(delivery.id, action.version, "input_unavailable", prompt_action=action.id))
+    if not lock_delivery_sources(db, delivery, scope.source_id):
         return Interaction()
     context = load_context(db, config, delivery, action.version)
     if context is None:
@@ -424,7 +450,7 @@ def receive_personal_input(
     save_manual_capture(db, config, workspace_id, body, scope, local_only=True)
     pin_guard(db, stack, context, action.expires_at, scope)
     return Interaction(Effect(
-        delivery.id, action.version, "input_receipt", input_action=action.id, input_request=request_id,
+        delivery.id, action.version, "input_receipt", prompt_action=action.id, input_request=request_id,
     ))
 
 
@@ -443,7 +469,7 @@ def process_interaction(
                     draft = receive_draft_text(db, stack, config, workspace_id, bot, update.message, now)
                     if draft.effect is not None or draft.answer is not None:
                         return draft
-                return receive_personal_input(
+                return receive_prompt_reply(
                     db, stack, config, workspace_id, bot, update.message, now, fresh_update=fresh,
                 )
             return Interaction()
@@ -483,22 +509,119 @@ def value_chunks(value: str) -> list[str]:
     return [value[index:index + 1800] for index in range(0, len(value), 1800)]
 
 
+def linked_delivery(
+    db: Session, workspace_id: UUID, bot: BotConfig, delivery_id: UUID,
+) -> tuple[int, PersonalBotDelivery] | None:
+    link = confirmed(lock_link(db, workspace_id, bot), bot)
+    delivery = db.get(PersonalBotDelivery, delivery_id)
+    if (
+        link is None or link.chat_id is None or delivery is None or delivery.workspace_id != workspace_id
+        or delivery.bot_id != bot.bot_id or delivery.link_id != link.link_id
+    ):
+        return None
+    return link.chat_id, delivery
+
+
+def available_prompt(
+    db: Session, delivery: PersonalBotDelivery, effect: Effect, kind: str,
+) -> PersonalBotAction | None:
+    action = db.get(PersonalBotAction, effect.prompt_action) if effect.prompt_action is not None else None
+    if (
+        action is None or action.delivery_id != delivery.id or action.kind != kind
+        or action.version != effect.version or action.expires_at <= datetime.now(UTC)
+    ):
+        return None
+    return action
+
+
+def history_action(db: Session, delivery: PersonalBotDelivery, effect: Effect) -> PersonalBotAction | None:
+    kind = "history_current" if effect.project_query is None else "history_query"
+    action = available_prompt(db, delivery, effect, kind)
+    if kind == "history_query" and action is not None and action.prompt_message_id is None:
+        return None
+    return action
+
+
+def prepare_history(
+    db: Session, stack: ExitStack, config: JournalConfig | None, delivery: PersonalBotDelivery, effect: Effect,
+) -> HistoryTarget | None:
+    workspace_id = delivery.workspace_id
+    action = history_action(db, delivery, effect)
+    anchor = db.get(Idea, (workspace_id, delivery.idea_id))
+    if action is None or anchor is None:
+        return None
+    project_id = anchor.project_id if effect.project_query is None else resolve_project(db, workspace_id, effect.project_query)
+    candidates = locked_receipts(db, anchor, project_id)
+    context = load_context(db, config, delivery, effect.version)
+    if context is None:
+        return None
+    for decision, idea in db.execute(candidates).yield_per(32):
+        found = read_receipt(db, config, decision, idea)
+        if found.evidence_status != "available":
+            continue
+        content = db.get(ProposalContent, (workspace_id, idea.id, decision.version))
+        if content is None:
+            return None
+        code = receipt_code(db, delivery, idea.id, decision.version)
+        scope = CaptureScope(workspace_id, content.source_id, content.policy_ref)
+        pin_guard(db, stack, context, action.expires_at, scope)
+        return HistoryTarget(idea.id, decision.version, code) if code is not None else None
+    return None
+
+
+def send_history(
+    db: Session, config: JournalConfig | None, chat_id: int, delivery: PersonalBotDelivery,
+    effect: Effect, target: HistoryTarget | None, send_card: SendCard,
+) -> None:
+    workspace_id = delivery.workspace_id
+    action = history_action(db, delivery, effect)
+    if action is None:
+        return
+    idea = db.get(Idea, (workspace_id, target.idea_id)) if target is not None else None
+    if target is not None and (idea is None or not lock_delivery_sources(db, delivery, idea.source_id)):
+        return
+    context = load_context(db, config, delivery, effect.version)
+    if context is None:
+        return
+    scopes = context.scopes
+    body = "Решений по запросу нет\nПроверьте название проекта или измените запрос."
+    if target is not None and idea is not None:
+        decision = db.get(Decision, (workspace_id, idea.id, target.version))
+        name = confirmed_name(db, workspace_id, idea.project_id)
+        if decision is None or name is None:
+            return
+        if effect.project_query is not None and resolve_project(db, workspace_id, effect.project_query) != idea.project_id:
+            return
+        found = read_receipt(db, config, decision, idea)
+        content = db.get(ProposalContent, (workspace_id, idea.id, target.version))
+        if found.evidence_status != "available" or found.reason is None or found.return_condition is None or content is None:
+            return
+        scopes += (CaptureScope(workspace_id, content.source_id, content.policy_ref),)
+        reason = found.reason if len(found.reason) <= 600 else f"{found.reason[:599]}…"
+        condition = found.return_condition if len(found.return_condition) <= 600 else f"{found.return_condition[:599]}…"
+        body = (
+            f"Последнее решение по проекту\n{name} · редакция {target.version}"
+            f"\n\nПричина\n{reason}\n\nУсловие возврата\n{condition}\n\nКод для журнала {target.code}"
+        )
+    with context.journal.guard_epoch(context.epoch):
+        now = datetime.now(UTC)
+        if action.expires_at > now and grants_available(db, scopes, now):
+            send_card(chat_id, body, None)
+
+
 def send_input_receipt(
     db: Session, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
     effect: Effect, send_card: SendCard,
 ) -> None:
     if effect.input_request is None:
         return
-    link = confirmed(lock_link(db, workspace_id, bot), bot)
-    delivery = db.get(PersonalBotDelivery, effect.delivery_id)
+    linked = linked_delivery(db, workspace_id, bot, effect.delivery_id)
     binding = db.get(ManualCaptureBinding, (workspace_id, effect.input_request))
-    if (
-        link is None or link.chat_id is None or delivery is None or binding is None
-        or delivery.workspace_id != workspace_id or delivery.bot_id != bot.bot_id or delivery.link_id != link.link_id
-    ):
+    if linked is None or binding is None:
         return
+    chat_id, delivery = linked
     scope = CaptureScope(workspace_id, binding.source_id, binding.policy_ref)
-    if not lock_input_sources(db, delivery, scope):
+    if not lock_delivery_sources(db, delivery, scope.source_id):
         return
     context = load_context(db, config, delivery, effect.version)
     if context is None:
@@ -510,7 +633,7 @@ def send_input_receipt(
     if row is None:
         return
     revision = db.get(Revision, (workspace_id, scope.source_id, row.revision_id))
-    origin = f"https://{PERSONAL_INPUT_HOST}/{effect.input_request}/{effect.input_action}"
+    origin = f"https://{PERSONAL_INPUT_HOST}/{effect.input_request}/{effect.prompt_action}"
     if revision is None or not revision.local_only or revision.origin != origin:
         return
     snapshot = context.journal.snapshot(minimum_epoch=context.epoch)
@@ -523,7 +646,7 @@ def send_input_receipt(
     with context.journal.guard_epoch(context.epoch):
         if grants_available(db, (*context.scopes, scope), datetime.now(UTC)):
             send_card(
-                link.chat_id,
+                chat_id,
                 f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web.",
                 None,
             )
@@ -534,6 +657,18 @@ def deliver_effect(
     effect: Effect, send_card: SendCard,
 ) -> None:
     try:
+        if effect.kind == "history_result":
+            # Commit the code before sending it. A lost send acknowledgement can still leave it in the chat.
+            with ExitStack() as stack, factory.begin() as db:
+                linked = linked_delivery(db, workspace_id, bot, effect.delivery_id)
+                if linked is None:
+                    return
+                target = prepare_history(db, stack, config, linked[1], effect)
+            with factory.begin() as db:
+                linked = linked_delivery(db, workspace_id, bot, effect.delivery_id)
+                if linked is not None:
+                    send_history(db, config, *linked, effect, target, send_card)
+            return
         if effect.kind == "input_receipt":
             with factory.begin() as db:
                 send_input_receipt(db, config, workspace_id, bot, effect, send_card)
@@ -572,14 +707,14 @@ def deliver_effect(
                     message_id = send_card(chat_id, body, markup)
                 if prompt and draft is not None:
                     draft.prompt_message_id = message_id
-                elif prompt and effect.input_action is not None:
-                    action = db.get(PersonalBotAction, effect.input_action)
+                elif prompt and effect.prompt_action is not None:
+                    action = db.get(PersonalBotAction, effect.prompt_action)
                     if action is not None:
                         now = datetime.now(UTC)
                         # A lost acknowledgement must leave the previous invitation usable.
                         db.execute(update(PersonalBotAction).where(
                             PersonalBotAction.delivery_id == delivery.id, PersonalBotAction.id != action.id,
-                            PersonalBotAction.kind == "personal_input", PersonalBotAction.prompt_message_id.is_not(None),
+                            PersonalBotAction.kind == action.kind, PersonalBotAction.prompt_message_id.is_not(None),
                             PersonalBotAction.expires_at > now,
                         ).values(expires_at=now))
                         action.prompt_message_id = message_id
@@ -591,13 +726,10 @@ def deliver_effect(
 def effect_context(
     db: Session, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig, effect: Effect,
 ) -> tuple[int, PersonalBotDelivery, CardContext, PersonalBotDraft | None] | None:
-    link = confirmed(lock_link(db, workspace_id, bot), bot)
-    delivery = db.get(PersonalBotDelivery, effect.delivery_id)
-    if (
-        link is None or link.chat_id is None or delivery is None or delivery.workspace_id != workspace_id
-        or delivery.bot_id != bot.bot_id or delivery.link_id != link.link_id
-    ):
+    linked = linked_delivery(db, workspace_id, bot, effect.delivery_id)
+    if linked is None:
         return None
+    chat_id, delivery = linked
     context = load_context(db, config, delivery, effect.version)
     if context is None:
         return None
@@ -606,18 +738,17 @@ def effect_context(
         draft is None or draft.id != effect.draft_id or draft.step != effect.step or draft.expires_at <= datetime.now(UTC)
     ):
         return None
-    if effect.input_action is not None:
-        action = db.get(PersonalBotAction, effect.input_action)
+    if effect.prompt_action is not None:
+        prompt_kind = PROMPT_EFFECTS.get(effect.kind)
+        action = available_prompt(db, delivery, effect, prompt_kind or "personal_input")
         if (
-            action is None or action.delivery_id != delivery.id or action.kind != "personal_input"
-            or action.version != effect.version or action.expires_at <= datetime.now(UTC)
-            or (effect.kind == "input_prompt" and action.prompt_message_id is not None)
+            action is None or (prompt_kind is not None and action.prompt_message_id is not None)
         ):
             return None
     if draft is not None and db.get(Decision, (workspace_id, delivery.idea_id, draft.version)) is not None:
         db.delete(draft)
         return None
-    return link.chat_id, delivery, context, draft
+    return chat_id, delivery, context, draft
 
 
 def render_effect(
@@ -634,8 +765,22 @@ def render_effect(
         quote = "\n".join(fragment.quote for fragment in fragments[:2]) or evidence.body or ""
         return [(f"Основание · редакция {version}\n\n{quote[:650]}\n\n{evidence.origin if len(evidence.origin) <= 500 else code}", None, False)]
     if kind == "more":
-        keyboard = actionable_markup([[action_button(db, delivery, "personal_input", "Ответить боту", now)]])
+        keyboard = actionable_markup([
+            [action_button(db, delivery, "personal_input", "Ответить боту", now)],
+            [action_button(db, delivery, "history_query", "Найти прошлую причину", now)],
+        ])
         return [(f"{code}\nНа компьютере откройте «Решения» и введите код.", keyboard, False)]
+    if kind == "history_prompt":
+        name = confirmed_name(db, idea.workspace_id, idea.project_id)
+        if name is None:
+            return []
+        keyboard = actionable_markup([[
+            action_button(db, delivery, "history_current", "Найти по этому проекту", now, ttl=DRAFT_ACTION_TTL),
+        ]])
+        return [
+            (f"Найти прошлую причину\nПроект · {name}", keyboard, False),
+            ("Для поиска по другому проекту ответьте его полным названием.", {"force_reply": True}, True),
+        ]
     if kind == "input_prompt":
         return [("Ответить на карточку\nПришлите свою заметку или вопрос.", {"force_reply": True}, True)]
     if kind == "invalid_input":
@@ -652,7 +797,7 @@ def render_effect(
         if delivery.version == version:
             footer = code
         else:
-            alias = receipt_code(db, delivery, version)
+            alias = receipt_code(db, delivery, idea.id, version)
             footer = f"Код для журнала {alias}" if alias else "Откройте «Решения» для просмотра квитанции."
         messages: list[tuple[str, Markup | None, bool]] = [(
             f"Отказ сохранён · редакция {version}\n{receipt.decided_at:%d.%m.%Y %H:%M} UTC\nКвитанция {receipt.id}",

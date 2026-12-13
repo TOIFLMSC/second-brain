@@ -77,6 +77,16 @@ For an existing installation, stop the API, bot and workers before applying migr
 
 Open **Ещё** on a delivered card and select **Ответить боту**. Reply with your own text to the invitation from the linked bot. The invitation expires after 30 minutes at most. A new confirmed invitation replaces the previous one for that card. If the prompt expires or its delivery could not be confirmed, open **Ещё** again and use a fresh invitation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
 
-The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis. Screenshot intake and lookup of earlier decisions are still pending.
+The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis. Screenshot intake is still pending.
 
 Run `uv run --frozen pytest tests/test_personal_input.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify text capture, replay, and the matching entry in Web.
+
+## Find an earlier decision in Telegram
+
+Open **Ещё**, then **Найти прошлую причину**. Select **Найти по этому проекту** for the project on the card. To look up another project, reply to the bot with its full confirmed name. The search ignores case and surrounding spaces. A name shared by multiple projects produces the empty state.
+
+The bot shows the latest decision in that project whose evidence is still available. It includes the saved edition, a short reason and return condition, and a code. Enter that code in the **Решения** search in Web to open the full receipt. Codes are scoped to the issuing pairing, even when the decision belongs to another idea.
+
+Stop the API and bot before applying `021_personal_history`. Resume them together on the updated version. The migration preserves previous receipt codes and blocks downgrade while codes for other ideas exist.
+
+Run `uv run --frozen pytest tests/test_personal_history.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify the lookup and open the exact edition in Web.

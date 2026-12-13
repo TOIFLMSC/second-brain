@@ -17,13 +17,14 @@ DRAFT_ACTION_TTL = timedelta(minutes=30)
 def action_button(
     db: Session, delivery: PersonalBotDelivery, kind: str, label: str, now: datetime,
     *, draft: PersonalBotDraft | None = None, choice: int | None = None, version: int | None = None,
+    ttl: timedelta = CARD_ACTION_TTL,
 ) -> dict[str, str]:
     action_id = uuid4()
     db.add(PersonalBotAction(
         id=action_id, delivery_id=delivery.id, kind=kind,
         version=version if version is not None else draft.version if draft else delivery.version,
         draft_id=draft.id if draft else None, step=draft.step if draft else None, choice=choice,
-        expires_at=draft.expires_at if draft else now + CARD_ACTION_TTL,
+        expires_at=draft.expires_at if draft else now + ttl,
     ))
     return {"text": label, "callback_data": action_id.hex}
 

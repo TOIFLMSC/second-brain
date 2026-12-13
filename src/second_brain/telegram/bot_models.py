@@ -157,5 +157,6 @@ class PersonalBotReceiptCode(Base):
     delivery_id: Mapped[UUID] = mapped_column(
         ForeignKey("personal_bot_deliveries.id", ondelete="CASCADE"), primary_key=True,
     )
+    idea_id: Mapped[UUID] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     code: Mapped[str] = mapped_column(String(15))

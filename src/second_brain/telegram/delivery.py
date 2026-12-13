@@ -291,13 +291,13 @@ def visible_reference(
     return None
 
 
-def receipt_code(db: Session, delivery: PersonalBotDelivery, version: int) -> str | None:
-    saved = db.get(PersonalBotReceiptCode, (delivery.id, version))
+def receipt_code(db: Session, delivery: PersonalBotDelivery, idea_id: UUID, version: int) -> str | None:
+    saved = db.get(PersonalBotReceiptCode, (delivery.id, idea_id, version))
     if saved is not None:
         return saved.code
     for _ in range(3):
         code = db.scalar(insert(PersonalBotReceiptCode).values(
-            delivery_id=delivery.id, version=version, code=f"RD-{uuid4().hex[:12].upper()}",
+            delivery_id=delivery.id, idea_id=idea_id, version=version, code=f"RD-{uuid4().hex[:12].upper()}",
         ).on_conflict_do_nothing().returning(PersonalBotReceiptCode.code))
         if code is not None:
             return code
@@ -344,9 +344,7 @@ def card_code(
                     scopes.where(PersonalBotDelivery.id == PersonalBotReceiptCode.delivery_id).exists(),
                 ))
                 if alias is not None:
-                    entry = db.get(PersonalBotDelivery, alias.delivery_id)
-                    if entry is not None:
-                        location = visible_reference(db, journal, identity.workspace_id, entry.idea_id, alias.version)
+                    location = visible_reference(db, journal, identity.workspace_id, alias.idea_id, alias.version)
             if location is not None:
                 active_owner_session(db, identity.token_digest)
                 response.headers["Cache-Control"] = "no-store"
