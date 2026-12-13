@@ -135,10 +135,14 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "brief_event_links": "SELECT, INSERT",
         "brief_schedules": "SELECT, INSERT, UPDATE (version, local_time, state, bot_id, link_id, next_due_at, last_run_day)",
         "brief_schedule_actions": "SELECT, INSERT",
-        "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id)",
+        "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id, delivered_at)",
         "brief_restore_fences": "SELECT",
         "brief_feedback": "SELECT, INSERT",
         "brief_grouping_actions": "SELECT, INSERT",
+        "pilot_comparisons": "SELECT, INSERT",
+        "pilot_ballots": "SELECT, INSERT",
+        "pilot_window_importance": "SELECT, INSERT, UPDATE (recorded_at, important)",
+        "pilot_observations": "SELECT, INSERT",
         "rss_subscriptions": (
             "SELECT, UPDATE (generation, paused, redirect_blocked, state, sequence, first_success, last_success, last_attempt, "
             "due_at, lease_id, lease_until, sample_keys, etag, last_modified)"

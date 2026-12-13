@@ -27,7 +27,9 @@ from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognit
 from second_brain.app import create_app
 from second_brain.auth import MutationIdentity
 from second_brain.capture_models import Grant, Source
+from second_brain.comparison_models import PilotComparison
 from second_brain.db import Owner, grant_runtime_privileges
+from second_brain.decision_models import ProposalContent
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings, local_database_url
@@ -239,6 +241,27 @@ def main() -> None:
                     raise HTTPException(409, "The fixture clock already advanced")
                 FixtureClock.offset = timedelta(days=7)
                 return {"now": FixtureClock.now(UTC).isoformat()}
+
+            @app.post("/testing/compare-fixture", include_in_schema=False)
+            def compare_fixture(idea: UUID, identity: MutationIdentity) -> dict[str, str]:
+                now = datetime.now(UTC)
+                day = now.date() - timedelta(days=1)
+                with Session(engine) as db, db.begin():
+                    proposal = db.get(ProposalContent, (identity.workspace_id, idea, 1))
+                    if proposal is None:
+                        raise HTTPException(404, "Missing synthetic proposal")
+                    event_id = str(uuid4())
+                    slots = [{
+                        "id": str(uuid4()), "arm": arm, "event_id": event_id, "source_id": str(proposal.source_id),
+                        "revision_id": str(proposal.revision_id), "policy_ref": str(proposal.policy_ref),
+                        "idea_id": str(idea) if arm == "a" else None, "version": 1 if arm == "a" else None,
+                    } for arm in ("a", "b")]
+                    db.add(PilotComparison(
+                        workspace_id=identity.workspace_id, day=day, id=uuid4(), timezone="Europe/Moscow", created_at=now,
+                        cutoff=now - timedelta(days=1), state="ready", project_first=True,
+                        coverage_complete=True, corpus_digest="0" * 64, slots=slots,
+                    ))
+                return {"day": day.isoformat()}
 
             @app.post("/testing/personal-bot-update", include_in_schema=False)
             def personal_bot_update(body: dict, _: MutationIdentity) -> dict[str, list[int]]:

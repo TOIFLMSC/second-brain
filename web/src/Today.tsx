@@ -183,6 +183,10 @@ export function Today({ query }: { query: URLSearchParams }) {
         История обратной связи
       </Link>
       <Link className="source-link" id="brief-schedule-link" href={locationFor("schedule", filters)}>Расписание обзора</Link>
+      <Link className="source-link" id="brief-comparison-link" href={locationFor("brief-comparison", {
+        ...filters, returnDay: day,
+        day: day === today ? new Date(Date.parse(`${day}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10) : day,
+      })}>Сравнить обзоры</Link>
     </div>} />
     <div className="form brief-filters">
       <div className="field"><label htmlFor="brief-day">День обзора</label>

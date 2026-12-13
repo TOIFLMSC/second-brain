@@ -165,6 +165,7 @@ class PersonalBotPoller:
         download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None,
         pilot: PilotPollMode | None = None, send_brief: SendBrief | None = None,
         require_worker: Callable[[], None] | None = None, clock: Callable[[], datetime] | None = None,
+        comparison_origin: str | None = None,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
@@ -177,6 +178,7 @@ class PersonalBotPoller:
         self.pilot = pilot
         self.send_brief = send_brief
         self.require_worker = require_worker
+        self.comparison_origin = comparison_origin
         self.clock = clock or (lambda: datetime.now(UTC))
         self.brief_poll: tuple[datetime, float] | None = None
         self.offset: int | None = None
@@ -252,6 +254,7 @@ class PersonalBotPoller:
             dispatch_brief(
                 self.factory, self.journal, self.workspace_id, self.config, PollWindow(checked_at, prior),
                 self.send_brief, require_worker=self.require_worker, clock=self.clock, check_window=check_window,
+                comparison_origin=self.comparison_origin,
             )
             self.brief_poll = checked_at, checked_monotonic
 
@@ -319,6 +322,7 @@ def main() -> None:
                         sessionmaker(engine), workspace_id, config, transport,
                         journal=settings.revocations, send_card=send_card,
                         send_brief=send_brief, require_worker=verify,
+                        comparison_origin=os.environ.get("SECOND_BRAIN_COMPARISON_WEB_ORIGIN") or None,
                         download=download if ocr is not None else None,
                         recognize=recognize if ocr is not None else None,
                     )

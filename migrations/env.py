@@ -8,6 +8,7 @@ from second_brain.analysis.budget import AnalysisBudget  # noqa: F401
 from second_brain.analysis.ocr_models import OCRSnapshot  # noqa: F401
 from second_brain.brief_models import EventLink  # noqa: F401
 from second_brain.capture_models import Base
+from second_brain.comparison_models import PilotComparison  # noqa: F401
 from second_brain.decision_models import Decision
 from second_brain.revocation_models import RevocationReceipt  # noqa: F401
 from second_brain.rss_models import RssSubscription  # noqa: F401

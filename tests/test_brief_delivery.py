@@ -15,6 +15,7 @@ from second_brain import brief_delivery
 from second_brain.brief_delivery import dispatch_brief
 from second_brain.brief_models import BriefRun, TelegramVerifiedWindow
 from second_brain.brief_windows import PollWindow
+from second_brain.comparison_models import PilotComparison
 from second_brain.db import Owner
 from second_brain.telegram import bot_poll
 from second_brain.telegram.bot_poll import BotTransportError, PersonalBotPoller, send_proposal_card
@@ -33,11 +34,11 @@ def activate(context):
     return factory, client.app.state.settings.revocations, workspace, due
 
 
-def send_at_due(schedule, send, clock=None):
+def send_at_due(schedule, send, clock=None, comparison_origin=None):
     factory, journal, workspace, due = schedule
     at = due + timedelta(seconds=2)
     dispatch_brief(factory, journal, workspace, BOT, PollWindow(at, due - timedelta(seconds=2)),
-                   send, require_worker=lambda: None, clock=clock or (lambda: at))
+                   send, require_worker=lambda: None, clock=clock or (lambda: at), comparison_origin=comparison_origin)
 
 
 def run_state(schedule):
@@ -74,6 +75,46 @@ def test_scheduled_brief_sends_only_one_guarded_message(decision_context):
     send_at_due(schedule, send)
     assert calls == ["/sendMessage"]
     assert run_state(schedule) == ("sent", 81, False)
+
+
+def test_comparison_mode_sends_a_single_private_link_without_review_content(decision_context):
+    publish(decision_context, new_project(decision_context), title="Synthetic project information")
+    schedule = activate(decision_context)
+    messages = []
+
+    def send(chat, message, before_body):
+        before_body()
+        assert chat == CHAT
+        messages.append(message)
+        return 81
+
+    send_at_due(schedule, send, comparison_origin="https://private.example.test/")
+    send_at_due(schedule, send, comparison_origin="https://private.example.test/")
+    with schedule[0]() as db:
+        row = db.scalars(select(BriefRun)).one()
+        pair = db.scalars(select(PilotComparison)).one()
+        assert row.day == pair.day and row.delivered_at == schedule[3] + timedelta(seconds=2)
+        assert messages == [f"Second Brain · Сравнение обзоров\nhttps://private.example.test/?view=brief-comparison&day={pair.day}"]
+        assert row.state == "sent"
+
+
+def test_comparison_stays_frozen_when_private_link_acknowledgement_is_lost(capture_context):
+    schedule = activate(capture_context)
+    attempts = []
+
+    def send(chat, message, before_body):
+        before_body()
+        attempts.append(message)
+        raise BotSendUnknown("Synthetic lost acknowledgement")
+
+    for _ in range(2):
+        send_at_due(schedule, send, comparison_origin="https://private.example.test")
+    with schedule[0]() as db:
+        row = db.scalars(select(BriefRun)).one()
+        pair = db.scalars(select(PilotComparison)).one()
+        assert row.state == "unknown" and row.day == pair.day and len(attempts) == 1
+    result = capture_context[0].get(f"/brief/comparisons/{pair.day}")
+    assert result.status_code == 200 and result.json()["id"] == str(pair.id)
 
 
 @pytest.mark.parametrize("complete", [True, False])

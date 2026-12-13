@@ -285,3 +285,21 @@ h3 { font-size: 1rem; }
 .codex-draft-text { border-block: 1px solid var(--rule); padding-block: 1rem; }
 .codex-draft-text section + section { margin-top: 1rem; }
 .codex-draft-text h4 { margin: 0 0 .25rem; }
+.pilot-comparison { max-width: 62rem; overflow-wrap: anywhere; }
+.pilot-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }
+.pilot-variant { border-block: 1px solid var(--rule); padding-block: 1rem; }
+.pilot-jump a { display: inline-flex; min-height: 2rem; align-items: center; }
+.pilot-card { padding-block: .45rem; }
+.pilot-card + .pilot-card { border-top: 1px solid var(--rule); }
+.pilot-ratings, .pilot-choice { padding: .6rem 0 0; min-inline-size: 0; border: 0; border-top: 1px solid var(--rule); margin: .55rem 0 0; }
+.pilot-ratings legend, .pilot-choice legend { font-weight: 650; max-inline-size: 100%; }
+.pilot-ratings label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: .45rem; margin-block: .25rem; }
+.pilot-choice label { display: flex; align-items: center; gap: .35rem; min-height: 2rem; }
+.pilot-comparison select { min-inline-size: 0; max-inline-size: 100%; }
+.pilot-stats { display: grid; gap: .45rem; margin-block: .6rem; }
+.pilot-stats div { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 1fr); gap: .4rem; }
+.pilot-stats dd { margin: 0; }
+@media (max-width: 48rem) {
+  .pilot-columns, .pilot-ratings label, .pilot-stats div { grid-template-columns: minmax(0, 1fr); }
+  .pilot-comparison form > div > button { width: 100%; }
+}

@@ -16,6 +16,7 @@ import { BriefFeedbackHistory } from "./BriefFeedback";
 import { Grouping } from "./Grouping";
 import { BriefSchedule } from "./BriefSchedule";
 import { Search } from "./Search";
+import { PilotComparison } from "./Compare";
 import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./navigation";
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
 import type { Draft } from "./state";
@@ -67,7 +68,7 @@ function App() {
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
     : view === "schedule" ? "telegram"
-    : view === "feedback-history" || view === "grouping" ? "today"
+    : view === "feedback-history" || view === "grouping" || view === "brief-comparison" ? "today"
     : ["sources", "source", "source-add", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
@@ -141,6 +142,7 @@ function App() {
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {view === "today" && <Today key={location} query={query} />}
         {view === "grouping" && <Grouping query={query} />}
+        {view === "brief-comparison" && <PilotComparison key={location} query={query} />}
         {view === "feedback-history" && <BriefFeedbackHistory key={location} home={locationFor("today", {
           day: query.get("day"), project: query.get("project"),
         })} />}
