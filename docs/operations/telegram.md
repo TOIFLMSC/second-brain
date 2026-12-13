@@ -39,7 +39,7 @@ To turn off the pilot, stop the reader and restart the owner API without the two
 
 ## Personal bot pairing
 
-Personal pairing, proposal delivery and decisions use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic. Personal note and screenshot intake and prior-decision lookup from the chat remain subsequent steps.
+Personal pairing, proposal delivery, decisions and text intake use a dedicated Bot API account and the local owner session. The source reader can continue independently. The tested path uses synthetic Bot API traffic.
 
 1. Apply the latest migration and rerun `python tools/grant_db_runtime.py`.
 2. Give the Web API and poller the same restricted `SECOND_BRAIN_DATABASE_URL`. Set `SECOND_BRAIN_PERSONAL_BOT_ID`, `SECOND_BRAIN_PERSONAL_BOT_USERNAME` and `SECOND_BRAIN_PERSONAL_BOT_OWNER_ID` for both processes. Use the bot's numeric ID, its username without `@`, and the numeric Telegram user ID of the intended owner. The poller verifies the bot ID and username against the supplied credential. [Telegram getMe](https://core.telegram.org/bots/api#getme)
@@ -70,3 +70,13 @@ The bot and Web use one decision per edition. Concurrent confirmed actions retur
 Card buttons have a seven-day lifetime. Draft steps use a 30-minute rolling lifetime and require a reply to the current bot message. If the bot cannot confirm delivery of a reply prompt, open **Отклонить** again to replace that prompt. Unlinking or restoring clears the draft. Revoked evidence blocks future reads and actions.
 
 Run `uv run --frozen pytest tests/test_personal_actions.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` for the synthetic Telegram and real Web acceptance path.
+
+## Capture a personal note or question
+
+For an existing installation, stop the API, bot and workers before applying migration `020_personal_input`. Resume these processes together on the updated version after refreshing the runtime grants. The migration preserves the local processing marker by blocking downgrades while local-only captures exist.
+
+Open **Ещё** on a delivered card and select **Ответить боту**. Reply with your own text to the invitation from the linked bot. The invitation expires after 30 minutes at most. A new confirmed invitation replaces the previous one for that card. If the prompt expires or its delivery could not be confirmed, open **Ещё** again and use a fresh invitation. [Telegram ForceReply](https://core.telegram.org/bots/api#forcereply)
+
+The workspace needs exactly one active manual source with an analyze grant, as it does for the Web capture form. The bot saves the text under the card's project. Its receipt includes the state of preparation and the same capture ID shown by Web. A repeated delivery within the two-day update retention window returns that ID while the grants and pairing remain valid. Forwarded messages and replies outside the linked chat are ignored. Personal replies use a local preparation job even when the manual source is enabled for hosted analysis. Screenshot intake and lookup of earlier decisions are still pending.
+
+Run `uv run --frozen pytest tests/test_personal_input.py` and `pnpm --dir web exec playwright test cross-channel.spec.ts` to verify text capture, replay, and the matching entry in Web.

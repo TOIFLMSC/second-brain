@@ -261,13 +261,22 @@ def main() -> None:
                     record_poll_success(db, workspace_id, PERSONAL_BOT, datetime.now(UTC) + timedelta(hours=26))
 
             @app.post("/testing/personal-delivery-source", include_in_schema=False)
-            def personal_delivery_source(identity: MutationIdentity) -> dict[str, UUID]:
+            def personal_delivery_source(identity: MutationIdentity, reuse: bool = False) -> dict[str, UUID | bool]:
                 # The decision scenario revokes its own fixture. This scenario uses a separate public source.
                 source_id, grant_id = uuid4(), uuid4()
                 with Session(engine) as db, db.begin():
+                    now = datetime.now(UTC)
+                    if reuse:
+                        existing = db.execute(select(Grant.source_id, Grant.id).join(
+                            Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id),
+                        ).where(
+                            Grant.workspace_id == identity.workspace_id, Source.kind == "manual", Source.enabled,
+                            Grant.mode == "analyze", Grant.revoked_at.is_(None), Grant.expires_at > now,
+                        )).one_or_none()
+                        if existing is not None:
+                            return {"source_id": existing[0], "policy_ref": existing[1], "reused": True}
                     db.add(Source(workspace_id=identity.workspace_id, id=source_id, kind="manual", enabled=True, is_public=True))
                     db.flush()
-                    now = datetime.now(UTC)
                     db.add(Grant(
                         workspace_id=identity.workspace_id, source_id=source_id, id=grant_id,
                         mode="analyze", starts_at=now - timedelta(days=1), expires_at=now + timedelta(days=30),

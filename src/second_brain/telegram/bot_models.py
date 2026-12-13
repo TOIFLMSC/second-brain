@@ -122,6 +122,7 @@ class PersonalBotAction(Base):
     step: Mapped[int | None]
     choice: Mapped[int | None]
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class PersonalBotDraft(Base):

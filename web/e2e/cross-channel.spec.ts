@@ -21,9 +21,9 @@ test("shares one receipt when an owner confirms in Telegram and Web together", a
     name: "Совместное решение", question: "Переносятся ли исключения?", constraints: ["Проверить два часовых пояса"],
   }, 201);
   await post(`/projects/${project.id}/confirm`, undefined, 201);
-  const source = await post("/testing/personal-delivery-source");
+  const { source_id, policy_ref, reused } = await post("/testing/personal-delivery-source?reuse=true");
   const capture = await post("/captures", {
-    ...source, project_id: project.id, external_key: "synthetic-cross-channel", delivery_key: crypto.randomUUID(),
+    source_id, policy_ref, project_id: project.id, external_key: "synthetic-cross-channel", delivery_key: crypto.randomUUID(),
     source_order: 1, occurred_at: new Date().toISOString(), origin: "https://example.test/decision-delivery",
     operation: "analyze", owner_selected: true, note: "Два исключения сохранились в первом опыте.",
   }, 201);
@@ -50,6 +50,31 @@ test("shares one receipt when an owner confirms in Telegram and Web together", a
   const basis = await run(callback(card, "Посмотреть основание"));
   expect(basis.callbacks).toHaveLength(1);
   expect(basis.messages[0].text).toContain("Два исключения сохранились");
+  const [menu]: TelegramMessage[] = (await run(callback(card, "Ещё"))).messages;
+  const [intake]: TelegramMessage[] = (await run(callback(menu, "Ответить боту"))).messages;
+  expect(intake.reply_markup?.force_reply).toBe(true);
+  const note = "Стоит ли повторить проверку с двумя часовыми поясами?";
+  const incoming = {
+    update_id: ++updateId,
+    message: { message_id: 50120, from: user, chat, reply_to_message: intake, text: note },
+  };
+  expect((await run({
+    ...incoming, update_id: ++updateId,
+    message: { ...incoming.message, message_id: 50121, forward_origin: { type: "hidden_user" } },
+  })).messages).toEqual([]);
+  const [received]: TelegramMessage[] = (await run(incoming)).messages;
+  expect(received.text).toContain("Вопрос из Telegram");
+  expect(received.text).not.toContain(note);
+  expect((await run({ ...incoming, update_id: ++updateId })).messages[0].text).toBe(received.text);
+
+  await page.goto(`/?view=inbox&project=${project.id}`);
+  const capturedNote = page.getByRole("link", { name: /Вопрос из Telegram/ });
+  await expect(capturedNote).toHaveCount(1);
+  await capturedNote.click();
+  await expect(page.getByText(note, { exact: true })).toBeVisible();
+  await expect(page.getByText("Ожидает обработки", { exact: true }).last()).toBeVisible();
+  expect(received.text).toContain(new URL(page.url()).searchParams.get("id"));
+
   const started = await run(callback(card, "Отклонить"));
   const causePrompt = started.messages.find((message: TelegramMessage) => message.reply_markup?.force_reply);
   expect(causePrompt.text).toBe("Почему отклоняете предложение?");
@@ -80,7 +105,7 @@ test("shares one receipt when an owner confirms in Telegram and Web together", a
   expect(repeated.messages.map((message: TelegramMessage) => message.text).join("\n")).toContain(webReceipt.id);
   expect((await (await page.request.get("/decisions")).json()).filter((row: { idea_id: string }) => row.idea_id === proposal.idea_id))
     .toEqual([webReceipt]);
-  await post(`/sources/${source.source_id}/revoke`);
+  if (!reused) await post(`/sources/${source_id}/revoke`);
   const unlinked = await page.request.delete("/owner/telegram/connection", {
     headers, data: { link_id: pairing.link_id, action: "unlink" },
   });

@@ -55,11 +55,31 @@ class BotMessageReference(BaseModel):
 
 
 class BotMessage(BaseModel):
+    message_id: MessageId | None = None
     sender: BotUser | None = Field(default=None, alias="from")
     chat: BotChat
     text: str | None = None
     forward_origin: object = None
+    forward_from: object = None
+    forward_from_chat: object = None
+    forward_from_message_id: object = None
+    forward_sender_name: object = None
+    forward_date: object = None
+    is_automatic_forward: bool = False
+    sender_chat: object = None
+    via_bot: object = None
+    sender_business_bot: object = None
+    external_reply: object = None
+    quote: object = None
     reply_to_message: BotMessageReference | None = None
+
+    @property
+    def own_message(self) -> bool:
+        return not self.is_automatic_forward and all(field is None for field in (
+            self.forward_origin, self.forward_from, self.forward_from_chat, self.forward_from_message_id,
+            self.forward_sender_name, self.forward_date, self.sender_chat, self.via_bot, self.sender_business_bot,
+            self.external_reply, self.quote,
+        ))
 
 
 class BotCallbackMessage(BotMessageReference):

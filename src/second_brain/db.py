@@ -133,7 +133,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "personal_bot_updates": "SELECT, INSERT, DELETE",
         "personal_bot_deliveries": "SELECT, INSERT, UPDATE (state, attempted_at, message_id, observed_card_message_id)",
         "personal_bot_poll_health": "SELECT, INSERT, UPDATE (last_success, gap_after, gap_until)",
-        "personal_bot_actions": "SELECT, INSERT, DELETE",
+        "personal_bot_actions": "SELECT, INSERT, UPDATE (prompt_message_id, expires_at), DELETE",
         "personal_bot_receipt_codes": "SELECT, INSERT",
         "personal_bot_drafts": (
             "SELECT, INSERT, UPDATE (version, stage, step, prompt_message_id, reason, constraint_index, "

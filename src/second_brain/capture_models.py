@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -143,6 +144,7 @@ class Revision(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     mode: Mapped[str] = mapped_column(String(16))
     origin: Mapped[str] = mapped_column(String(2048))
+    local_only: Mapped[bool] = mapped_column(server_default=false())
     body: Mapped[str | None] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
 

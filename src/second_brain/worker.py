@@ -12,7 +12,7 @@ from second_brain.analysis.processor import analyze_lease
 from second_brain.analysis.provider import AnalysisRuntime, ProviderUnavailable
 from second_brain.analysis.recheck import RecheckRuntime, run_recheck_once
 from second_brain.db import Owner
-from second_brain.jobs import Lease, claim, complete, retry, settle
+from second_brain.jobs import LOCAL_PREPARATION, Lease, claim, complete, retry, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import can_publish, checked_journal
@@ -55,7 +55,7 @@ def run_once(
     if lease is None:
         return False
     try:
-        if analysis is not None and (
+        if lease.stage != LOCAL_PREPARATION and analysis is not None and (
             analysis.hosted_sources is None or lease.source_id in analysis.hosted_sources
         ):
             analyze_lease(factory, lease, config, analysis)

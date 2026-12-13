@@ -256,7 +256,7 @@ def analyze_lease(
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         revision = db.get(Revision, revision_key)
-        if revision is None or revision.body is None or not eligible_revision(db, revision):
+        if revision is None or revision.body is None or revision.local_only or not eligible_revision(db, revision):
             complete(db, lease)
             return
         if native_pdf:

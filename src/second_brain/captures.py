@@ -21,7 +21,12 @@ from sqlalchemy.orm import Session
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Capture, Document, Job, Revision
 from second_brain.db import Db
-from second_brain.jobs import enqueue_telegram_pdf, enqueue_telegram_photo, failed_jobs
+from second_brain.jobs import (
+    LOCAL_PREPARATION,
+    enqueue_telegram_pdf,
+    enqueue_telegram_photo,
+    failed_jobs,
+)
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project, require_active_project
 from second_brain.revocation_journal import JournalConfig
@@ -33,6 +38,9 @@ from second_brain.telegram.normalize import PdfReference, PhotoReference
 
 router = APIRouter(prefix="/captures")
 OpaqueKey = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[ -~]+$")]
+
+
+PERSONAL_INPUT_HOST = "telegram-input.invalid"
 
 
 class Envelope(BaseModel):
@@ -101,7 +109,7 @@ def enqueue_preparation(db: Session, revision: Revision, *, now: datetime) -> No
             source_id=revision.source_id,
             revision_id=revision.id,
             policy_ref=revision.policy_ref,
-            stage="prepare",
+            stage=LOCAL_PREPARATION if revision.local_only else "prepare",
             state="ready",
             attempts=0,
             available_at=now,
@@ -119,6 +127,7 @@ def matches(revision: Revision, content_key: str, policy_ref: UUID) -> bool:
 def capture(
     db: Session, workspace_id: UUID, envelope: Envelope, config: JournalConfig | None,
     *, manual_request_id: UUID | None = None,
+    local_only: bool = False,
     source_kind: Literal["manual", "telegram"] = "manual",
     delivery_provenance: str | None = None,
     content_provenance: str | None = None,
@@ -169,6 +178,8 @@ def capture(
     occurred = envelope.occurred_at.astimezone(UTC)
     title = envelope.title if admission.mode is AccessMode.ANALYZE else None
     content_key = digest(admission.mode.value, origin, body)
+    if local_only:
+        content_key = digest(content_key, "local_only")
     if content_provenance is not None:
         content_key = digest(content_key, content_provenance)
     if photos:
@@ -244,6 +255,7 @@ def capture(
             observed_at=now,
             mode=admission.mode.value,
             origin=origin,
+            local_only=local_only,
             body=body,
             digest=content_key,
         )

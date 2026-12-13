@@ -4,14 +4,15 @@ import re
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import delete, select
+from pydantic import HttpUrl, SecretStr, TypeAdapter, ValidationError
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from second_brain.capture_models import Revision
+from second_brain.capture_models import Capture, ManualCaptureBinding, Revision
+from second_brain.captures import PERSONAL_INPUT_HOST
 from second_brain.db import ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.decisions import (
@@ -21,13 +22,27 @@ from second_brain.decisions import (
     view_decision,
 )
 from second_brain.ideas import Description, idea_proposals, proposal_fragments, readable_content
+from second_brain.inbox import (
+    ManualCapture,
+    capture_view,
+    lock_manual_request,
+    manual_scope,
+    save_manual_capture,
+)
 from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import lock_project
 from second_brain.proposal_store import current_evidence
 from second_brain.revocation_journal import Journal, JournalConfig, JournalUnavailable
 from second_brain.revoke import checked_journal
 from second_brain.source_access import load_grant, lock_source
-from second_brain.telegram.bot import BotCallback, BotMessage, BotUpdate, lock_link, mark_update
+from second_brain.telegram.bot import (
+    UPDATE_HISTORY,
+    BotCallback,
+    BotMessage,
+    BotUpdate,
+    lock_link,
+    mark_update,
+)
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bot_models import (
     PersonalBotAction,
@@ -40,6 +55,12 @@ from second_brain.telegram.delivery import BotSendUnknown, SendCard, confirmed, 
 DESCRIPTION = TypeAdapter(Description)
 BUTTON_ID = re.compile(r"[0-9a-f]{32}")
 NEUTRAL = "Действие недоступно."
+INPUT_STATUS = {
+    "pending": "Ожидает обработки.",
+    "processing": "Идёт подготовка.",
+    "prepared": "Материал подготовлен.",
+    "failed": "Подготовку можно повторить в Web.",
+}
 
 
 @dataclass(frozen=True)
@@ -69,6 +90,8 @@ class Effect:
     kind: str
     draft_id: UUID | None = None
     step: int | None = None
+    input_action: UUID | None = None
+    input_request: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -98,19 +121,28 @@ def load_context(
     return CardContext(idea, proposal, content, journal, snapshot.epoch, original_scope)
 
 
-def pin_guard(db: Session, stack: ExitStack, context: CardContext, expires_at: datetime) -> None:
+def pin_guard(
+    db: Session, stack: ExitStack, context: CardContext, expires_at: datetime, *additional_scopes: CaptureScope,
+) -> None:
     db.flush()
     stack.enter_context(context.journal.guard_epoch(context.epoch))
     now = datetime.now(UTC)
-    if expires_at <= now or any(admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in context.scopes):
+    if expires_at <= now or not grants_available(db, (*context.scopes, *additional_scopes), now):
         raise JournalUnavailable("Source grant expired before this action")
+
+
+def grants_available(db: Session, scopes: tuple[CaptureScope, ...], now: datetime) -> bool:
+    return all(not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in scopes)
 
 
 def action_matches_message(callback: BotCallback, action: PersonalBotAction, delivery: PersonalBotDelivery) -> bool:
     message = callback.message
     if message is None:
         return False
-    if action.draft_id is None and (expected := delivery.message_id or delivery.observed_card_message_id) is not None:
+    if (
+        action.draft_id is None and action.kind != "personal_input"
+        and (expected := delivery.message_id or delivery.observed_card_message_id) is not None
+    ):
         return message.message_id == expected
     keyboard = (message.reply_markup or {}).get("inline_keyboard")
     return isinstance(keyboard, list) and any(
@@ -182,11 +214,15 @@ def receive_callback(
     now = datetime.now(UTC)
     if action.expires_at <= now:
         return Interaction(answer="Срок кнопки истёк. Откройте свежую карточку в Web.")
-    if action.draft_id is None and delivery.message_id is None:
+    if action.draft_id is None and action.kind != "personal_input" and delivery.message_id is None:
         delivery.observed_card_message_id = message.message_id
 
     if action.kind in ("basis", "more"):
         return Interaction(Effect(delivery.id, action.version, action.kind))
+    if action.kind == "personal_input":
+        if action.prompt_message_id is not None:
+            return Interaction(answer="Ответьте на сообщение бота с приглашением.")
+        return Interaction(Effect(delivery.id, action.version, "input_prompt", input_action=action.id))
     draft = draft_for(db, delivery)
     if action.kind in ("decline", "confirm"):
         resolved = existing_receipt(db, delivery, action.version, draft)
@@ -264,25 +300,35 @@ def receive_callback(
     return Interaction(draft_effect(delivery, draft))
 
 
+def reply_link(
+    db: Session, workspace_id: UUID, bot: BotConfig, message: BotMessage,
+) -> UUID | None:
+    reference = message.reply_to_message
+    if (
+        message.chat.type != "private" or message.sender is None or message.sender.is_bot
+        or message.sender.id != bot.owner_user_id or not message.own_message
+        or reference is None or reference.sender is None or not reference.sender.is_bot or reference.sender.id != bot.bot_id
+    ):
+        return None
+    link = confirmed(lock_link(db, workspace_id, bot), bot)
+    return link.link_id if link is not None and link.chat_id == message.chat.id else None
+
+
 def receive_draft_text(
     db: Session, stack: ExitStack, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
     message: BotMessage, now: datetime,
 ) -> Interaction:
     reference = message.reply_to_message
-    if (
-        message.chat.type != "private" or message.sender is None or message.sender.is_bot
-        or message.sender.id != bot.owner_user_id or message.forward_origin is not None
-        or reference is None or reference.sender is None or not reference.sender.is_bot or reference.sender.id != bot.bot_id
-    ):
+    if reference is None:
         return Interaction()
-    link = confirmed(lock_link(db, workspace_id, bot), bot)
-    if link is None or link.chat_id != message.chat.id:
+    link_id = reply_link(db, workspace_id, bot, message)
+    if link_id is None:
         return Interaction()
     pair = db.execute(select(PersonalBotDraft, PersonalBotDelivery).join(
         PersonalBotDelivery, PersonalBotDelivery.id == PersonalBotDraft.delivery_id,
     ).where(
         PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == bot.bot_id,
-        PersonalBotDelivery.link_id == link.link_id, PersonalBotDraft.prompt_message_id == reference.message_id,
+        PersonalBotDelivery.link_id == link_id, PersonalBotDraft.prompt_message_id == reference.message_id,
         PersonalBotDraft.expires_at > now,
     )).one_or_none()
     if pair is None:
@@ -317,6 +363,71 @@ def receive_draft_text(
     return Interaction(draft_effect(delivery, draft))
 
 
+def lock_input_sources(db: Session, delivery: PersonalBotDelivery, scope: CaptureScope) -> bool:
+    idea = db.get(Idea, (delivery.workspace_id, delivery.idea_id))
+    if idea is None:
+        return False
+    for source_id in sorted({idea.source_id, scope.source_id}):
+        lock_source(db, delivery.workspace_id, source_id)
+    return True
+
+
+def receive_personal_input(
+    db: Session, stack: ExitStack, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
+    message: BotMessage, now: datetime, *, fresh_update: bool,
+) -> Interaction:
+    reference = message.reply_to_message
+    if reference is None or message.message_id is None:
+        return Interaction()
+    link_id = reply_link(db, workspace_id, bot, message)
+    if link_id is None:
+        return Interaction()
+    pair = db.execute(select(PersonalBotAction, PersonalBotDelivery).join(
+        PersonalBotDelivery, PersonalBotDelivery.id == PersonalBotAction.delivery_id,
+    ).where(
+        PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == bot.bot_id,
+        PersonalBotDelivery.link_id == link_id, PersonalBotAction.kind == "personal_input",
+        PersonalBotAction.prompt_message_id == reference.message_id,
+    )).one_or_none()
+    if pair is None:
+        return Interaction()
+    action, delivery = pair
+    request_id = uuid5(workspace_id, f"telegram-input:{bot.bot_id}:{link_id}:{message.chat.id}:{message.message_id}")
+    lock_manual_request(db, workspace_id, request_id)
+    binding = db.get(ManualCaptureBinding, (workspace_id, request_id))
+    if binding is not None:
+        return Interaction(Effect(
+            delivery.id, action.version, "input_receipt", input_action=action.id, input_request=request_id,
+        ))
+    if not fresh_update or action.expires_at <= now:
+        return Interaction()
+    note = (message.text or "").strip()
+    if not note or len(note) > 4096 or "\0" in note or re.match(r"^/start(?:@|\s|$)", note, re.IGNORECASE):
+        return Interaction(Effect(delivery.id, action.version, "invalid_input", input_action=action.id))
+    try:
+        scope = manual_scope(db, config, workspace_id, None)
+    except HTTPException as error:
+        if error.status_code != 409:
+            raise
+        return Interaction(Effect(delivery.id, action.version, "input_unavailable", input_action=action.id))
+    if not lock_input_sources(db, delivery, scope):
+        return Interaction()
+    context = load_context(db, config, delivery, action.version)
+    if context is None:
+        return Interaction()
+    body = ManualCapture(
+        request_id=request_id,
+        title="Вопрос из Telegram" if note.endswith("?") else "Заметка из Telegram",
+        origin=HttpUrl(f"https://{PERSONAL_INPUT_HOST}/{request_id}/{action.id}"),
+        note=SecretStr(note), project_id=context.idea.project_id,
+    )
+    save_manual_capture(db, config, workspace_id, body, scope, local_only=True)
+    pin_guard(db, stack, context, action.expires_at, scope)
+    return Interaction(Effect(
+        delivery.id, action.version, "input_receipt", input_action=action.id, input_request=request_id,
+    ))
+
+
 def process_interaction(
     factory: sessionmaker[Session], config: JournalConfig | None, workspace_id: UUID,
     bot: BotConfig, update: BotUpdate, now: datetime,
@@ -324,12 +435,17 @@ def process_interaction(
     try:
         # The database commits before the independent deletion journal guard is released.
         with ExitStack() as stack, factory.begin() as db:
-            if not mark_update(db, workspace_id, bot, update, now):
-                return Interaction()
+            fresh = mark_update(db, workspace_id, bot, update, now)
             if update.callback_query is not None:
-                return receive_callback(db, stack, config, workspace_id, bot, update.callback_query, now)
+                return receive_callback(db, stack, config, workspace_id, bot, update.callback_query, now) if fresh else Interaction()
             if update.message is not None:
-                return receive_draft_text(db, stack, config, workspace_id, bot, update.message, now)
+                if fresh:
+                    draft = receive_draft_text(db, stack, config, workspace_id, bot, update.message, now)
+                    if draft.effect is not None or draft.answer is not None:
+                        return draft
+                return receive_personal_input(
+                    db, stack, config, workspace_id, bot, update.message, now, fresh_update=fresh,
+                )
             return Interaction()
     except (HTTPException, JournalUnavailable):
         with factory.begin() as retry:
@@ -347,7 +463,14 @@ def cleanup_expired(db: Session, workspace_id: UUID, bot: BotConfig, now: dateti
         PersonalBotDraft.delivery_id.in_(deliveries), PersonalBotDraft.expires_at <= now,
     ))
     db.execute(delete(PersonalBotAction).where(
-        PersonalBotAction.delivery_id.in_(deliveries), PersonalBotAction.expires_at <= now - DRAFT_ACTION_TTL,
+        PersonalBotAction.delivery_id.in_(deliveries),
+        or_(
+            PersonalBotAction.expires_at <= now - UPDATE_HISTORY,
+            and_(
+                or_(PersonalBotAction.kind != "personal_input", PersonalBotAction.prompt_message_id.is_(None)),
+                PersonalBotAction.expires_at <= now - DRAFT_ACTION_TTL,
+            ),
+        ),
     ))
 
 
@@ -360,11 +483,61 @@ def value_chunks(value: str) -> list[str]:
     return [value[index:index + 1800] for index in range(0, len(value), 1800)]
 
 
+def send_input_receipt(
+    db: Session, config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
+    effect: Effect, send_card: SendCard,
+) -> None:
+    if effect.input_request is None:
+        return
+    link = confirmed(lock_link(db, workspace_id, bot), bot)
+    delivery = db.get(PersonalBotDelivery, effect.delivery_id)
+    binding = db.get(ManualCaptureBinding, (workspace_id, effect.input_request))
+    if (
+        link is None or link.chat_id is None or delivery is None or binding is None
+        or delivery.workspace_id != workspace_id or delivery.bot_id != bot.bot_id or delivery.link_id != link.link_id
+    ):
+        return
+    scope = CaptureScope(workspace_id, binding.source_id, binding.policy_ref)
+    if not lock_input_sources(db, delivery, scope):
+        return
+    context = load_context(db, config, delivery, effect.version)
+    if context is None:
+        return
+    row = db.scalar(select(Capture).where(
+        Capture.workspace_id == workspace_id, Capture.source_id == scope.source_id,
+        Capture.policy_ref == scope.policy_ref, Capture.manual_request_id == effect.input_request,
+    ))
+    if row is None:
+        return
+    revision = db.get(Revision, (workspace_id, scope.source_id, row.revision_id))
+    origin = f"https://{PERSONAL_INPUT_HOST}/{effect.input_request}/{effect.input_action}"
+    if revision is None or not revision.local_only or revision.origin != origin:
+        return
+    snapshot = context.journal.snapshot(minimum_epoch=context.epoch)
+    if snapshot.epoch != context.epoch:
+        return
+    view = capture_view(db, snapshot, row)
+    if view is None or view[0].title is None:
+        return
+    status = INPUT_STATUS.get(view[0].status, "Запись сохранена.")
+    with context.journal.guard_epoch(context.epoch):
+        if grants_available(db, (*context.scopes, scope), datetime.now(UTC)):
+            send_card(
+                link.chat_id,
+                f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web.",
+                None,
+            )
+
+
 def deliver_effect(
     factory: sessionmaker[Session], config: JournalConfig | None, workspace_id: UUID, bot: BotConfig,
     effect: Effect, send_card: SendCard,
 ) -> None:
     try:
+        if effect.kind == "input_receipt":
+            with factory.begin() as db:
+                send_input_receipt(db, config, workspace_id, bot, effect, send_card)
+            return
         with factory.begin() as db:
             resolved = effect_context(db, config, workspace_id, bot, effect)
             if resolved is None:
@@ -399,6 +572,18 @@ def deliver_effect(
                     message_id = send_card(chat_id, body, markup)
                 if prompt and draft is not None:
                     draft.prompt_message_id = message_id
+                elif prompt and effect.input_action is not None:
+                    action = db.get(PersonalBotAction, effect.input_action)
+                    if action is not None:
+                        now = datetime.now(UTC)
+                        # A lost acknowledgement must leave the previous invitation usable.
+                        db.execute(update(PersonalBotAction).where(
+                            PersonalBotAction.delivery_id == delivery.id, PersonalBotAction.id != action.id,
+                            PersonalBotAction.kind == "personal_input", PersonalBotAction.prompt_message_id.is_not(None),
+                            PersonalBotAction.expires_at > now,
+                        ).values(expires_at=now))
+                        action.prompt_message_id = message_id
+                        action.expires_at = min(action.expires_at, now + DRAFT_ACTION_TTL)
     except (BotSendUnknown, JournalUnavailable):
         return
 
@@ -421,6 +606,14 @@ def effect_context(
         draft is None or draft.id != effect.draft_id or draft.step != effect.step or draft.expires_at <= datetime.now(UTC)
     ):
         return None
+    if effect.input_action is not None:
+        action = db.get(PersonalBotAction, effect.input_action)
+        if (
+            action is None or action.delivery_id != delivery.id or action.kind != "personal_input"
+            or action.version != effect.version or action.expires_at <= datetime.now(UTC)
+            or (effect.kind == "input_prompt" and action.prompt_message_id is not None)
+        ):
+            return None
     if draft is not None and db.get(Decision, (workspace_id, delivery.idea_id, draft.version)) is not None:
         db.delete(draft)
         return None
@@ -441,7 +634,14 @@ def render_effect(
         quote = "\n".join(fragment.quote for fragment in fragments[:2]) or evidence.body or ""
         return [(f"Основание · редакция {version}\n\n{quote[:650]}\n\n{evidence.origin if len(evidence.origin) <= 500 else code}", None, False)]
     if kind == "more":
-        return [(f"{code}\nНа компьютере откройте «Решения» и введите код.", None, False)]
+        keyboard = actionable_markup([[action_button(db, delivery, "personal_input", "Ответить боту", now)]])
+        return [(f"{code}\nНа компьютере откройте «Решения» и введите код.", keyboard, False)]
+    if kind == "input_prompt":
+        return [("Ответить на карточку\nПришлите свою заметку или вопрос.", {"force_reply": True}, True)]
+    if kind == "invalid_input":
+        return [("Ответьте на приглашение своим текстом до 4096 символов.", None, False)]
+    if kind == "input_unavailable":
+        return [("Запись не сохранена. Для ручного захвата нужен один источник с действующим допуском.", None, False)]
     if kind == "receipt":
         stored = db.get(Decision, (idea.workspace_id, idea.id, version))
         if stored is None:

@@ -95,10 +95,10 @@ class BotEmulator:
     def prompt(self):
         return next(message for message in reversed(self.messages) if (message["reply_markup"] or {}).get("force_reply"))
 
-    def reply(self, text, prompt=None):
+    def reply(self, text, prompt=None, **extra):
         return self.run(message={
             "from": {"id": BOT.owner_user_id, "is_bot": False}, "chat": {"type": "private", "id": CHAT},
-            "text": text, "reply_to_message": prompt or self.prompt(),
+            "message_id": 1000 + self.serial, "text": text, "reply_to_message": prompt or self.prompt(), **extra,
         })
 
 
