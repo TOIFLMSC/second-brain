@@ -1,10 +1,15 @@
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
+from telethon import types
+from test_album_verification import AlbumRpc, channel_messages
 from test_decisions import new_project
 from test_inbox import fixture_admin
 from test_preflight import selection_for
@@ -17,9 +22,16 @@ from second_brain.db import ProjectSnapshot
 from second_brain.pilot_approval import PilotApproval, source_scope
 from second_brain.pilot_grant import PilotGrantUnavailable, issue_grant
 from second_brain.projects import project_digest
+from second_brain.revocation_journal import Journal, JournalUnavailable
 from second_brain.source_access import PilotIntake
 from second_brain.telegram.models import TelegramBinding
+from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.passive import admitted_targets
+from second_brain.telegram.pilot_intake import (
+    PilotIntakeUnavailable,
+    read_approved_posts,
+    store_approved_posts,
+)
 from second_brain.telegram.reader import ReadBatch, read_batch
 
 directory_fixture = sources
@@ -192,3 +204,75 @@ def test_exact_pilot_intake_denies_context_drift_and_preserves_receipt(capture_c
         })
         assert capture(db, selection.workspace_id, other, config, source_kind="telegram",
                        pilot=PilotIntake(105, approval.digest))[0].status == "denied"
+
+
+def point_observations(approval, *, edit_at=None, second_body="Synthetic second post", through=80):
+    posts = [types.Message(
+        message_id, types.PeerChannel(approval.selection.peer_id), date=approval.approved_at,
+        message=second_body if message_id == 105 else "Synthetic first post", from_id=types.PeerUser(17),
+        reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=41),
+        edit_date=edit_at if message_id == 105 else None,
+    ) for message_id in approval.message_ids]
+    transport = AlbumRpc(channel_messages(posts, through=through), ids=approval.message_ids)
+
+    async def allowed():
+        return True
+
+    return asyncio.run(read_approved_posts(MtprotoDirectory(transport, 17), approval, allowed))
+
+
+def test_point_snapshots_keep_stable_receipts_and_separate_edits(capture_context, pilot_setup):
+    _, _, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    factory = sessionmaker(engine)
+    initial = store_approved_posts(factory, config, approval, point_observations(approval))
+    replay = store_approved_posts(factory, config, approval, point_observations(approval, through=90))
+    assert [entry[0] for entry in replay] == [entry[0] for entry in initial] and all(entry[1] for entry in replay)
+
+    edit = approval.approved_at + timedelta(days=7)
+    changed = point_observations(approval, edit_at=edit, second_body="Synthetic revised post", through=99)
+    updated = store_approved_posts(factory, config, approval, changed)
+    assert updated[0] == replay[0] and updated[1][0].capture_id != initial[1][0].capture_id and not updated[1][1]
+    conflicting = point_observations(approval, edit_at=edit, second_body="Different text for the same edit")
+    with pytest.raises(HTTPException) as conflict:
+        store_approved_posts(factory, config, approval, conflicting)
+    assert conflict.value.status_code == 409
+    with factory() as db:
+        edits = db.scalars(select(Revision).where(Revision.source_id == selection.source_id)).all()
+        assert len(edits) == 3 and sorted(item.source_order for item in edits) == [1, 1, int(edit.timestamp())]
+        cursor = db.get(Cursor, (selection.workspace_id, selection.source_id))
+        assert cursor.confirmed_through is None and cursor.transport_through is None and cursor.checked_at is None
+
+
+def test_point_write_rolls_back_if_journal_changes_before_commit(capture_context, pilot_setup, monkeypatch):
+    _, _, engine, _ = capture_context
+    selection, approval, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    guard = Journal.guard_epoch
+
+    def after_write(self, epoch):
+        self.record_publication("supergroup", selection.peer_id, 105, (), now=datetime.now(UTC))
+        return guard(self, epoch)
+
+    monkeypatch.setattr(Journal, "guard_epoch", after_write)
+    factory = sessionmaker(engine)
+    with pytest.raises(JournalUnavailable):
+        store_approved_posts(factory, config, approval, point_observations(approval))
+    with factory() as db:
+        assert not db.scalars(select(Revision.id)).all() and not db.scalars(select(Job.id)).all()
+
+
+def test_point_write_rejects_mixed_topic_and_older_observations(capture_context, pilot_setup):
+    _, _, engine, _ = capture_context
+    _, approval, config = pilot_setup
+    assert activate(capture_context, pilot_setup)
+    factory = sessionmaker(engine)
+    first, second = point_observations(approval)
+    for altered in (
+        replace(second, topic_id=42), replace(second, occurred_at=approval.source_scope.since - timedelta(seconds=1)),
+    ):
+        with pytest.raises(PilotIntakeUnavailable, match="pilot_message_changed"):
+            store_approved_posts(factory, config, approval, (first, altered))
+    with factory() as db:
+        assert not db.scalars(select(Revision.id)).all() and not db.scalars(select(Job.id)).all()

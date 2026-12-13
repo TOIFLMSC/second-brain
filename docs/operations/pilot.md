@@ -78,6 +78,8 @@ uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json
 
 This command runs locally and records the allowed message IDs, project snapshot and expiry. It keeps the ordinary registry grant at `deny`. The restricted peer is excluded from manual coverage and passive reading, including other registrations of that peer. The exact-post capture path leaves coverage untouched and prepares captured evidence locally until the pilot runner verifies live dispatch. Repeating the same active approval returns the existing result. A different approval or a changed binding requires a new decision before the scope can be used.
 
+Use original text posts published within the binding's `since` window. The point reader checks the reader account, public peer, ownership and current permission before requesting the exact message IDs. It retains the text and original link. For an edit, its Telegram timestamp determines the edition regardless of channel coverage. The storage transaction repeats the approval checks and rolls back if the journal advances. Run `uv run --frozen pytest tests/test_pilot_intake.py tests/test_pilot_grant.py` for the emulated Telegram reads and local capture. Live startup and outbound model verification are separate gates.
+
 ## Prove recovery and run the check
 
 Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore.
