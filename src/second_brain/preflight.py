@@ -29,6 +29,7 @@ from second_brain.db import Owner
 from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.restore_proof import read_restore_proof
 from second_brain.revocation_journal import JournalSnapshot, JournalUnavailable
+from second_brain.revocation_models import RetentionApprovalReceipt
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
 from second_brain.source_access import load_grant
@@ -179,6 +180,9 @@ def inspect_database(
                     AND NOT has_any_column_privilege(rolname, 'public.capture_grants', 'INSERT,UPDATE')
                     AND NOT has_table_privilege(rolname, 'public.capture_sources', 'DELETE,TRUNCATE')
                     AND NOT has_any_column_privilege(rolname, 'public.capture_sources', 'INSERT,UPDATE')
+                    AND has_table_privilege(rolname, 'public.retention_approval_receipts', 'SELECT')
+                    AND NOT has_table_privilege(rolname, 'public.retention_approval_receipts', 'DELETE,TRUNCATE')
+                    AND NOT has_any_column_privilege(rolname, 'public.retention_approval_receipts', 'INSERT,UPDATE')
                 FROM pg_roles WHERE rolname = current_user AND rolname = 'sb_runtime'
             """))
             heads = MigrationContext.configure(db.connection()).get_current_heads()
@@ -192,6 +196,11 @@ def inspect_database(
             except JournalUnavailable:
                 return [*results, check("revocation_journal", False)], None
             results.append(check("revocation_journal", True))
+            approval = snapshot.retention[-1] if snapshot.retention else None
+            witnessed = approval is not None and db.get(
+                RetentionApprovalReceipt, (selection.workspace_id, approval.version),
+            ) is not None
+            results.append(check("retention_policy_approval", witnessed))
             results.append(check("telegram_scope_grant", source_ready(db, selection, snapshot, now=now)))
             for name, sources in (
                 ("photo_scope", settings.telegram_photo_sources),

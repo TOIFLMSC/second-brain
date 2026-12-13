@@ -34,6 +34,12 @@ from second_brain.proposal_store import (
     obsolete_linked_documents,
     ocr_superseded,
 )
+from second_brain.retention_access import (
+    evidence_retained,
+    proposal_uses_media,
+    retention_observed,
+    retention_visible,
+)
 from second_brain.revocation_journal import JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.source_access import load_grant, lock_source
@@ -215,7 +221,10 @@ def capture_view(
     scope = CaptureScope(row.workspace_id, row.source_id, row.policy_ref)
     grant = load_grant(db, scope)
     now = datetime.now(UTC)
-    if admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
+    ref = EvidenceRef(scope, row.revision_id)
+    if admit(scope, AccessMode.REFERENCE, grant, now=now).denied or not evidence_retained(
+        db, snapshot, ref, "material", now=now,
+    ):
         return None
     evidence = db.execute(
         select(Revision.mode, Revision.origin, Revision.digest, Revision.local_only).where(
@@ -274,8 +283,8 @@ def capture_view(
                     Revision.id == row.revision_id,
                 )
             )
-            if evidence.local_only:
-                original = db.scalar(snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1))
+            if evidence.local_only and evidence_retained(db, snapshot, ref, "media_derived", now=now):
+                original = db.scalar(snapshots(ref).where(OCRSnapshot.version == 1))
                 if original is not None:
                     lines = [OCRLine.model_validate(line) for line in original.lines]
                     photo_ocr = [PhotoOCRLine(text=line.text, needs_review=line.state == "needs_review") for line in lines]
@@ -400,6 +409,7 @@ def inbox_candidates(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot,
     project_id: UUID | None, cursor: Cursor | None, limit: int,
 ):
+    now = datetime.now(UTC)
     grants = active_grants(workspace_id, snapshot).cte("active_inbox_grants")
     versions = (
         select(Proposal.idea_id, func.max(Proposal.version).label("version"))
@@ -409,7 +419,7 @@ def inbox_candidates(
     proposal_evidence = aliased(Revision)
     capture_evidence = aliased(Revision)
     later_evidence = aliased(Revision)
-    visible_ideas = (
+    ideas_query = (
         select(
             Idea.id.label("id"), Idea.source_id, Idea.project_id, Idea.document_id, Proposal.version,
             Proposal.published_at.label("observed_at"), ProposalContent.revision_id,
@@ -447,13 +457,21 @@ def inbox_candidates(
                    ~ocr_superseded(ProposalContent),
                    ~obsolete_linked_documents(ProposalContent),
                )))
-    ).cte("visible_inbox_ideas")
+    )
+    if snapshot.retention:
+        observed = retention_observed(snapshot, proposal_evidence)
+        ideas_query = ideas_query.where(
+            retention_visible(snapshot, observed, grants.c.kind, now=now, use="derived"),
+            or_(~proposal_uses_media(), retention_visible(snapshot, observed, grants.c.kind, now=now, use="media")),
+        )
+    visible_ideas = ideas_query.cte("visible_inbox_ideas")
     latest = (
         select(
             Capture.id, Capture.source_id, Capture.project_id, Capture.policy_ref,
             Capture.revision_id, Capture.observed_at, Capture.document_id, Capture.status,
             Capture.source_order,
             Capture.title.is_not(None).label("has_title"), capture_evidence.digest,
+            retention_observed(snapshot, capture_evidence).label("retention_start"),
             func.row_number().over(
                 partition_by=(Capture.source_id, Capture.document_id, Capture.project_id),
                 order_by=(Capture.source_order.desc(), Capture.observed_at.desc(), Capture.id.desc()),
@@ -491,7 +509,10 @@ def inbox_candidates(
         .join(grants, and_(
             grants.c.source_id == latest.c.source_id, grants.c.id == latest.c.policy_ref,
         ))
-        .where(latest.c.position == 1, ~select(visible_ideas.c.id).where(
+        .where(
+            latest.c.position == 1,
+            retention_visible(snapshot, latest.c.retention_start, grants.c.kind, now=now, use="material"),
+            ~select(visible_ideas.c.id).where(
             visible_ideas.c.source_id == latest.c.source_id,
             or_(
                 visible_ideas.c.revision_id == latest.c.revision_id,

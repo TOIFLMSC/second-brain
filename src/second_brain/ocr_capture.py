@@ -87,7 +87,7 @@ def allowed_capture(
     ref = EvidenceRef(
         CaptureScope(workspace_id, capture.source_id, capture.policy_ref), capture.revision_id,
     )
-    if not can_publish(db, config, [ref], AccessMode.ANALYZE):
+    if not can_publish(db, config, [ref], AccessMode.ANALYZE, use="media_derived"):
         raise HTTPException(404, "Capture unavailable for OCR")
     if current:
         if not current_binding(db, ref.scope):

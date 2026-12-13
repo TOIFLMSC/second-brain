@@ -18,6 +18,7 @@ from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import AlbumAttempt, Capture, Cursor, Grant, Revision, Source
 from second_brain.db import Db
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
+from second_brain.retention_access import retention_observed, retention_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
@@ -701,12 +702,14 @@ def preview_source(
     _, snapshot = checked_journal(db, config(request).revocations, workspace_id)
     binding = binding_for(db, workspace_id, source_id)
     scope = CaptureScope(workspace_id, source_id, binding.policy_ref)
-    mode = permitted_mode(scope, load_grant(db, scope), datetime.now(UTC))
+    now = datetime.now(UTC)
+    mode = permitted_mode(scope, load_grant(db, scope), now)
     if mode is AccessMode.DENY or is_revoked(snapshot, source_id):
         raise HTTPException(404, "Source preview unavailable")
     body = Revision.body if mode is AccessMode.ANALYZE else literal(None)
     ranked = select(
         Revision.id, Revision.origin, body.label("body"), Revision.observed_at,
+        retention_observed(snapshot, Revision).label("retention_start"),
         func.row_number().over(
             partition_by=Revision.document_id, order_by=(Revision.source_order.desc(), Revision.id),
         ).label("position"),
@@ -715,8 +718,12 @@ def preview_source(
         Revision.policy_ref == scope.policy_ref,
         tuple_(Revision.source_id, Revision.document_id).not_in(snapshot.document_denials),
     ).subquery()
-    rows = db.execute(select(ranked).where(ranked.c.position == 1)
-        .order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20))
+    rows = db.execute(
+        select(ranked).where(
+            ranked.c.position == 1,
+            retention_visible(snapshot, ranked.c.retention_start, literal("telegram"), now=now, use="material"),
+        ).order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20)
+    )
     response.headers["Cache-Control"] = "no-store"
     return Preview(items=[PreviewItem(
         revision_id=row.id, origin=row.origin, body=row.body, observed_at=row.observed_at.astimezone(UTC),

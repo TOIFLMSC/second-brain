@@ -17,12 +17,11 @@ from second_brain.auth import (
 from second_brain.db import Db, ProjectSnapshot
 from second_brain.decision_models import Decision, DecisionDetail, Idea, Proposal, ProposalContent
 from second_brain.ideas import Description, idea_proposals, readable_content, settings_for
-from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import lock_project, require_active_project
 from second_brain.proposal_store import current_grounded_proposal
 from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import checked_journal
-from second_brain.source_access import load_grant, lock_source
+from second_brain.revoke import checked_journal, proposal_available
+from second_brain.source_access import lock_source
 
 router = APIRouter(prefix="/decisions")
 
@@ -149,10 +148,9 @@ def decline_proposal(
     content = db.get(ProposalContent, (identity.workspace_id, result.idea_id, result.version))
     if content is None:
         raise HTTPException(404, "Proposal unavailable")
-    scope = CaptureScope(identity.workspace_id, content.source_id, content.policy_ref)
     with journal.guard_epoch(snapshot.epoch):
         active_owner_session(db, identity.token_digest)
-        if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
+        if not proposal_available(db, snapshot, content, now=datetime.now(UTC)):
             raise HTTPException(404, "Proposal unavailable")
         if created:
             db.commit()

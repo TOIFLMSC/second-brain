@@ -9,7 +9,12 @@ from second_brain.backup import backup_url, create_key, read_key, restore_backup
 from second_brain.db import Owner, OwnerSession
 from second_brain.revocation_journal import Journal, JournalUnavailable
 from second_brain.revocation_models import PublicationDeletionReceipt, RevocationReceipt
-from second_brain.revoke import apply_publication_deletion, apply_tombstone, trusted_snapshot
+from second_brain.revoke import (
+    apply_publication_deletion,
+    apply_tombstone,
+    record_retention_receipts,
+    trusted_snapshot,
+)
 from second_brain.settings import configured_journal
 from second_brain.telegram.bot_models import PersonalBotDraft, PersonalBotLink
 
@@ -39,6 +44,7 @@ def replay(
     for entry in sorted(snapshot.entries, key=lambda value: value.source_id):
         if entry.source_id not in applied:
             apply_tombstone(db, journal, entry)
+    record_retention_receipts(db, journal, snapshot)
     if reset_sessions:
         db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.workspace_id == workspace_id))
         db.execute(delete(PersonalBotLink).where(PersonalBotLink.workspace_id == workspace_id))

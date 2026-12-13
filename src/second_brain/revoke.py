@@ -7,12 +7,16 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel
 from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import Revision, Source
 from second_brain.db import Db
+from second_brain.decision_models import ProposalContent
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
+from second_brain.retention_access import evidence_retained, proposal_retained
+from second_brain.retention_policy import RetentionUse
 from second_brain.revocation_journal import (
     Journal,
     JournalConfig,
@@ -21,7 +25,11 @@ from second_brain.revocation_journal import (
     PublicationDeletion,
     Tombstone,
 )
-from second_brain.revocation_models import PublicationDeletionReceipt, RevocationReceipt
+from second_brain.revocation_models import (
+    PublicationDeletionReceipt,
+    RetentionApprovalReceipt,
+    RevocationReceipt,
+)
 from second_brain.settings import Settings
 from second_brain.source_access import load_grant, lock_source, telegram_scope_id
 from second_brain.telegram.models import TelegramBinding
@@ -56,8 +64,12 @@ def trusted_snapshot(db: Session, journal: Journal, *, minimum_epoch: int = 0) -
     publications = db.scalars(select(PublicationDeletionReceipt).where(
         PublicationDeletionReceipt.workspace_id == journal.workspace_id,
     )).all()
+    retention = db.scalars(select(RetentionApprovalReceipt).where(
+        RetentionApprovalReceipt.workspace_id == journal.workspace_id,
+    )).all()
     required = max(minimum_epoch, max((row.epoch for row in recorded), default=0),
-                   max((row.epoch for row in publications), default=0))
+                   max((row.epoch for row in publications), default=0),
+                   max((row.epoch for row in retention), default=0))
     snapshot = journal.snapshot(minimum_epoch=required)
     entries = {entry.epoch: replace(entry, source_scope_id=None) for entry in snapshot.entries}
     if any(
@@ -82,7 +94,27 @@ def trusted_snapshot(db: Session, journal: Journal, *, minimum_epoch: int = 0) -
         for row in publications
     ):
         raise JournalUnavailable("Revocation journal differs from recorded publication deletions")
+    retention_by_version = {
+        entry.version: (entry.receipt_id, entry.epoch, entry.approved_at, entry.rules.digest)
+        for entry in snapshot.retention
+    }
+    if any(row.journal_id != journal.journal_id or retention_by_version.get(row.version) != (
+        row.receipt_id, row.epoch, row.approved_at, row.rules_digest,
+    ) for row in retention):
+        raise JournalUnavailable("Revocation journal differs from recorded retention approvals")
     return snapshot
+
+
+def record_retention_receipts(db: Session, journal: Journal, snapshot: JournalSnapshot) -> None:
+    if snapshot.retention:
+        db.execute(insert(RetentionApprovalReceipt).values([
+            {
+                "workspace_id": journal.workspace_id, "version": entry.version, "receipt_id": entry.receipt_id,
+                "journal_id": journal.journal_id, "epoch": entry.epoch, "approved_at": entry.approved_at,
+                "rules_digest": entry.rules.digest,
+            }
+            for entry in snapshot.retention
+        ]).on_conflict_do_nothing(index_elements=["workspace_id", "version"])).close()
 
 
 def checked_journal(
@@ -149,6 +181,7 @@ def can_publish(
     operation: AccessMode,
     *,
     epoch: int | None = None,
+    use: RetentionUse = "material",
 ) -> bool:
     """Check current rights and retain source locks until the caller's transaction ends."""
     if not refs:
@@ -161,7 +194,14 @@ def can_publish(
     _, snapshot = checked_journal(db, config, workspace_id)
     if epoch is not None and snapshot.epoch != epoch:
         return False
-    now = datetime.now(UTC)
+    return evidence_available(db, snapshot, refs, operation, now=datetime.now(UTC), use=use)
+
+
+def evidence_available(
+    db: Session, snapshot: JournalSnapshot, refs: list[EvidenceRef], operation: AccessMode,
+    *, now: datetime, use: RetentionUse = "material",
+) -> bool:
+    """Recheck exact revisions with their sources locked and an already verified journal."""
     for ref in refs:
         scope = ref.scope
         if is_revoked(snapshot, scope.source_id):
@@ -170,7 +210,7 @@ def can_publish(
             return False
         revision = db.execute(
             select(Revision.mode, Revision.document_id).where(
-                Revision.workspace_id == workspace_id,
+                Revision.workspace_id == scope.workspace_id,
                 Revision.source_id == scope.source_id,
                 Revision.id == ref.revision_id,
                 Revision.policy_ref == scope.policy_ref,
@@ -180,7 +220,16 @@ def can_publish(
             return False
         if operation is AccessMode.ANALYZE and revision.mode != AccessMode.ANALYZE.value:
             return False
+        if not evidence_retained(db, snapshot, ref, use, now=now):
+            return False
     return True
+
+
+def proposal_available(db: Session, snapshot: JournalSnapshot, content: ProposalContent, *, now: datetime) -> bool:
+    scope = CaptureScope(content.workspace_id, content.source_id, content.policy_ref)
+    return evidence_available(
+        db, snapshot, [EvidenceRef(scope, content.revision_id)], AccessMode.ANALYZE, now=now,
+    ) and proposal_retained(db, snapshot, content, now=now)
 
 
 def apply_tombstone(db: Session, journal: Journal, entry: Tombstone) -> RevocationResult:
@@ -265,6 +314,8 @@ def get_evidence(
     grant = load_grant(db, scope)
     now = datetime.now(UTC)
     if admit(scope, AccessMode.REFERENCE, grant, now=now).denied:
+        raise HTTPException(404, "Evidence unavailable")
+    if not evidence_retained(db, snapshot, EvidenceRef(scope, revision_id), "material", now=now):
         raise HTTPException(404, "Evidence unavailable")
     include_body = (
         mode is AccessMode.ANALYZE and not admit(scope, AccessMode.ANALYZE, grant, now=now).denied

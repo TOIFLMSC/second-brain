@@ -506,6 +506,9 @@ def read_batch(
             photos=(item.photo,) if item.photo is not None else (),
             pdfs=(item.pdf,) if item.pdf is not None else (),
         )
+        if result.status == "expired":
+            repeats += 1
+            continue
         if result.capture_id is None:
             raise CoverageChanged("Source grant changed while applying the batch")
         db.flush()

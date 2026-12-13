@@ -23,12 +23,12 @@ from second_brain.capture_models import Revision
 from second_brain.db import Db
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.ideas import IdeaView, idea_proposals, idea_view, readable_content, settings_for
-from second_brain.policy import AccessMode, CaptureScope, admit
+from second_brain.policy import AccessMode, CaptureScope
 from second_brain.projects import lock_project
 from second_brain.proposal_store import current_evidence, current_grounded_proposal
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
-from second_brain.revoke import checked_journal
-from second_brain.source_access import current_binding, load_grant, lock_source
+from second_brain.revoke import checked_journal, proposal_available
+from second_brain.source_access import current_binding, lock_source
 from second_brain.sources import source_views
 from second_brain.telegram.bot import (
     TelegramId,
@@ -239,11 +239,10 @@ def _send_reserved(
     ))
     if origin is None:
         return False
-    scope = CaptureScope(idea.workspace_id, content.source_id, content.policy_ref)
     message = render_card(view, urlsplit(origin).hostname or "Публикация", delivery.code)
     # Independent publication deletions can advance this file without taking a PostgreSQL lock.
     with store.guard_epoch(snapshot.epoch):
-        if admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
+        if not proposal_available(db, snapshot, content, now=datetime.now(UTC)):
             return False
         message_id = send_card(link.chat_id, message, markup)
     delivery.state = "sent"
@@ -280,8 +279,7 @@ def visible_reference(
     decision = db.get(Decision, (workspace_id, idea_id, version))
     try:
         with store.guard_epoch(snapshot.epoch):
-            scope = CaptureScope(workspace_id, content.source_id, content.policy_ref)
-            if not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied:
+            if proposal_available(db, snapshot, content, now=datetime.now(UTC)):
                 return CardLocation(
                     idea_id=idea_id, version=version, title=content.title,
                     decision_id=decision.id if decision else None,

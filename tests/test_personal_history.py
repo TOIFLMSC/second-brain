@@ -17,6 +17,7 @@ from test_revocation import journal_for
 from test_sources import FixtureDirectory, change, grant, register
 
 from second_brain.capture_models import Capture, ManualCaptureBinding
+from second_brain.db import grant_runtime_privileges
 from second_brain.telegram import interactions
 from second_brain.telegram.bot_models import (
     PersonalBotAction,
@@ -200,7 +201,9 @@ def test_lost_ack_keeps_old_style_code_through_upgrade(linked_scenario):
             config = Config("alembic.ini")
             config.attributes["connection"] = conn
             command.downgrade(config, "020_personal_input")
-            command.upgrade(config, "021_personal_history")
+            command.upgrade(config, "head")
+            schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+            grant_runtime_privileges(conn, "sb_runtime", schema)
     finally:
         admin.dispose()
     assert client.get(CODE, params={"code": code}).json()["decision_id"] == saved["id"]

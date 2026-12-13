@@ -34,8 +34,9 @@ from second_brain.proposal_store import (
     eligible_revision,
     write_proposal,
 )
+from second_brain.retention_access import proposal_retained
 from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import can_publish, checked_journal
+from second_brain.revoke import can_publish, checked_journal, evidence_available
 from second_brain.settings import Settings
 from second_brain.source_access import lock_source
 
@@ -174,9 +175,12 @@ def readable_content(
         CaptureScope(idea.workspace_id, idea.source_id, metadata.policy_ref),
         metadata.revision_id,
     )
-    if not can_publish(db, config, [reference], AccessMode.ANALYZE):
+    _, snapshot = checked_journal(db, config, idea.workspace_id)
+    now = datetime.now(UTC)
+    if not evidence_available(db, snapshot, [reference], AccessMode.ANALYZE, now=now):
         return None
-    return db.get(ProposalContent, key)
+    content = db.get(ProposalContent, key)
+    return content if content is not None and proposal_retained(db, snapshot, content, now=now) else None
 
 
 def proposal_fragments(db: Session, content: ProposalContent) -> list[FragmentView]:
@@ -410,6 +414,7 @@ def publish_synthetic_proposal(
         config,
         [EvidenceRef(CaptureScope(workspace_id, source_id, capture.policy_ref), capture.revision_id)],
         AccessMode.ANALYZE,
+        use="derived",
     ):
         raise HTTPException(404, "Capture unavailable")
 

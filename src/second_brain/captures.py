@@ -29,6 +29,7 @@ from second_brain.jobs import (
 )
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project, require_active_project
+from second_brain.retention_access import evidence_retained
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
@@ -64,6 +65,11 @@ class Receipt(BaseModel):
     capture_id: UUID | None
     status: str
     late: bool
+
+
+def expired_receipt(source_kind: Literal["manual", "telegram"]) -> tuple[Receipt, bool]:
+    # The reader must keep advancing a verified range even when a replay has expired.
+    return Receipt(capture_id=None, status="expired" if source_kind == "telegram" else "denied", late=False), False
 
 
 class FailedCaptureJob(BaseModel):
@@ -199,6 +205,9 @@ def capture(
     if delivery_provenance is not None:
         receipt_key = digest(receipt_key, delivery_provenance)
     if existing is not None:
+        original_scope = CaptureScope(workspace_id, scope.source_id, existing.policy_ref)
+        if not evidence_retained(db, snapshot, EvidenceRef(original_scope, existing.revision_id), "material", now=now):
+            return expired_receipt(source_kind)
         if existing.receipt_digest != receipt_key or existing.manual_request_id != manual_request_id:
             raise HTTPException(409, "Delivery key was already used")
         return Receipt(capture_id=existing.id, status=existing.status, late=existing.late), True
@@ -206,7 +215,8 @@ def capture(
     if envelope.project_id is not None:
         require_active_project(lock_project(db, workspace_id, envelope.project_id))
         _, snapshot = checked_journal(db, config, workspace_id)
-        admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=datetime.now(UTC))
+        now = datetime.now(UTC)
+        admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
         if admission.denied or is_revoked(snapshot, scope.source_id):
             return Receipt(capture_id=None, status="denied", late=False), False
     document = db.scalar(
@@ -231,6 +241,10 @@ def capture(
     existing_order = db.scalar(
         same_order.order_by(Revision.observed_at.desc(), Revision.id).limit(1)
     )
+    if existing_order is not None:
+        original_scope = CaptureScope(workspace_id, scope.source_id, existing_order.policy_ref)
+        if not evidence_retained(db, snapshot, EvidenceRef(original_scope, existing_order.id), "material", now=now):
+            return expired_receipt(source_kind)
     if existing_order is not None and (
         existing_order.digest != content_key or existing_order.occurred_at != occurred
     ):

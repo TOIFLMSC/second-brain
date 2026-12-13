@@ -32,7 +32,7 @@ from second_brain.telegram.interactions import (
     CardContext,
     Effect,
     Interaction,
-    grants_available,
+    context_available,
     input_origin,
     input_request_id,
     load_context,
@@ -109,7 +109,7 @@ def authorize_photo(
         return Interaction()
     context = load_context(db, config, delivery, action.version)
     now = datetime.now(UTC)
-    if context is None or action.expires_at <= now or not grants_available(db, (*context.scopes, scope), now):
+    if context is None or action.expires_at <= now or not context_available(db, context, now, scope):
         return Interaction()
     target = PhotoTarget(delivery.id, action.version, action.id, request_id, scope, context.idea.project_id, context.epoch)
     project = db.get(Project, (workspace_id, context.idea.project_id))
@@ -159,7 +159,7 @@ def process_photo_reply(
                 return False
             with state.context.journal.guard_epoch(state.context.epoch):
                 now = datetime.now(UTC)
-                if state.expires_at <= now or not grants_available(db, (*state.context.scopes, state.target.scope), now):
+                if state.expires_at <= now or not context_available(db, state.context, now, state.target.scope):
                     return False
                 if announce and send is not None:
                     try:

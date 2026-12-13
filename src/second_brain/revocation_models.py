@@ -54,3 +54,19 @@ class PublicationDeletionReceipt(Base):
     epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     revoked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     standalone: Mapped[bool]
+
+
+class RetentionApprovalReceipt(Base):
+    __tablename__ = "retention_approval_receipts"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "epoch"),
+        CheckConstraint("version > 0 AND epoch > 0", name="retention_approval_identity"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    receipt_id: Mapped[UUID] = mapped_column(unique=True)
+    journal_id: Mapped[UUID]
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    rules_digest: Mapped[str] = mapped_column(String(64))

@@ -35,8 +35,13 @@ from second_brain.inbox import (
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project
 from second_brain.proposal_store import current_evidence
-from second_brain.revocation_journal import Journal, JournalConfig, JournalUnavailable
-from second_brain.revoke import checked_journal
+from second_brain.revocation_journal import (
+    Journal,
+    JournalConfig,
+    JournalSnapshot,
+    JournalUnavailable,
+)
+from second_brain.revoke import checked_journal, evidence_available, proposal_available
 from second_brain.source_access import load_grant, lock_source
 from second_brain.telegram.bot import (
     UPDATE_HISTORY,
@@ -76,18 +81,12 @@ class CardContext:
     proposal: Proposal
     content: ProposalContent
     journal: Journal
-    epoch: int
-    original_scope: CaptureScope | None = None
+    snapshot: JournalSnapshot
+    original: ProposalContent | None = None
 
     @property
-    def scope(self) -> CaptureScope:
-        return CaptureScope(self.idea.workspace_id, self.content.source_id, self.content.policy_ref)
-
-    @property
-    def scopes(self) -> tuple[CaptureScope, ...]:
-        if self.original_scope is not None and self.original_scope != self.scope:
-            return (self.scope, self.original_scope)
-        return (self.scope,)
+    def epoch(self) -> int:
+        return self.snapshot.epoch
 
 
 @dataclass(frozen=True)
@@ -123,17 +122,16 @@ def load_context(
         return None
     lock_source(db, idea.workspace_id, idea.source_id)
     journal, snapshot = checked_journal(db, config, idea.workspace_id)
-    original_scope = None
+    original = None
     if version != delivery.version:
         original = readable_content(db, config, idea, delivery.version)
         if original is None:
             return None
-        original_scope = CaptureScope(idea.workspace_id, original.source_id, original.policy_ref)
     proposal = db.get(Proposal, (idea.workspace_id, idea.id, version))
     content = readable_content(db, config, idea, version) if proposal else None
     if proposal is None or content is None:
         return None
-    return CardContext(idea, proposal, content, journal, snapshot.epoch, original_scope)
+    return CardContext(idea, proposal, content, journal, snapshot, original)
 
 
 def pin_guard(
@@ -142,12 +140,16 @@ def pin_guard(
     db.flush()
     stack.enter_context(context.journal.guard_epoch(context.epoch))
     now = datetime.now(UTC)
-    if expires_at <= now or not grants_available(db, (*context.scopes, *additional_scopes), now):
+    if expires_at <= now or not context_available(db, context, now, *additional_scopes):
         raise JournalUnavailable("Source grant expired before this action")
 
 
-def grants_available(db: Session, scopes: tuple[CaptureScope, ...], now: datetime) -> bool:
-    return all(not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in scopes)
+def context_available(db: Session, context: CardContext, now: datetime, *scopes: CaptureScope) -> bool:
+    return (
+        proposal_available(db, context.snapshot, context.content, now=now)
+        and (context.original is None or proposal_available(db, context.snapshot, context.original, now=now))
+        and all(not admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=now).denied for scope in scopes)
+    )
 
 
 def action_matches_message(callback: BotCallback, action: PersonalBotAction, delivery: PersonalBotDelivery) -> bool:
@@ -582,8 +584,9 @@ def prepare_history(
         if content is None:
             return None
         code = receipt_code(db, delivery, idea.id, decision.version)
-        scope = CaptureScope(workspace_id, content.source_id, content.policy_ref)
-        pin_guard(db, stack, context, action.expires_at, scope)
+        pin_guard(db, stack, context, action.expires_at)
+        if not proposal_available(db, context.snapshot, content, now=datetime.now(UTC)):
+            raise JournalUnavailable("Decision evidence expired before this action")
         return HistoryTarget(idea.id, decision.version, code) if code is not None else None
     return None
 
@@ -602,7 +605,7 @@ def send_history(
     context = load_context(db, config, delivery, effect.version)
     if context is None:
         return
-    scopes = context.scopes
+    content = None
     body = "Решений по запросу нет\nПроверьте название проекта или измените запрос."
     if target is not None and idea is not None:
         decision = db.get(Decision, (workspace_id, idea.id, target.version))
@@ -615,7 +618,6 @@ def send_history(
         content = db.get(ProposalContent, (workspace_id, idea.id, target.version))
         if found.evidence_status != "available" or found.reason is None or found.return_condition is None or content is None:
             return
-        scopes += (CaptureScope(workspace_id, content.source_id, content.policy_ref),)
         reason = found.reason if len(found.reason) <= 600 else f"{found.reason[:599]}…"
         condition = found.return_condition if len(found.return_condition) <= 600 else f"{found.return_condition[:599]}…"
         body = (
@@ -624,7 +626,10 @@ def send_history(
         )
     with context.journal.guard_epoch(context.epoch):
         now = datetime.now(UTC)
-        if action.expires_at > now and grants_available(db, scopes, now):
+        if (
+            action.expires_at > now and context_available(db, context, now)
+            and (content is None or proposal_available(db, context.snapshot, content, now=now))
+        ):
             send_card(chat_id, body, None)
 
 
@@ -655,15 +660,13 @@ def send_input_receipt(
     origin = f"https://{PERSONAL_INPUT_HOST}/{effect.input_request}/{effect.prompt_action}"
     if revision is None or not revision.local_only or revision.origin != origin:
         return
-    snapshot = context.journal.snapshot(minimum_epoch=context.epoch)
-    if snapshot.epoch != context.epoch:
-        return
-    view = capture_view(db, snapshot, row)
+    view = capture_view(db, context.snapshot, row)
     if view is None or view[0].title is None:
         return
     status = INPUT_STATUS.get(view[0].status, "Запись сохранена.")
+    ref = EvidenceRef(scope, row.revision_id)
     line_count = db.scalar(
-        snapshots(EvidenceRef(scope, row.revision_id)).where(OCRSnapshot.version == 1)
+        snapshots(ref).where(OCRSnapshot.version == 1)
         .with_only_columns(func.jsonb_array_length(OCRSnapshot.lines))
     )
     body = f"Ответ получен\n{view[0].title} · {row.id}\n{status}\nЗапись доступна во «Входящих» в Web."
@@ -673,7 +676,11 @@ def send_input_receipt(
         where = f" в проекте «{project.name}»" if project is not None else ""
         body = f"Снимок принят\n{status}\nКвитанция {row.id}\nВо «Входящих» в Web откройте «{view[0].title}»{where}."
     with context.journal.guard_epoch(context.epoch):
-        if grants_available(db, (*context.scopes, scope), datetime.now(UTC)):
+        now = datetime.now(UTC)
+        if context_available(db, context, now) and evidence_available(
+            db, context.snapshot, [ref], AccessMode.ANALYZE, now=now,
+            use="media_derived" if line_count is not None else "material",
+        ):
             send_card(chat_id, body, None)
 
 
@@ -717,17 +724,19 @@ def deliver_effect(
             chat_id, delivery, context, draft = resolved
             if context.epoch != prepared_epoch:
                 return
-            scopes = set(context.scopes)
+            comparison = None
             if compare_version is not None:
                 if latest_version(db, context.idea) != compare_version:
                     return
                 comparison = load_context(db, config, delivery, compare_version)
                 if comparison is None or comparison.epoch != prepared_epoch:
                     return
-                scopes.update(comparison.scopes)
             for body, markup, prompt in prepared:
                 with context.journal.guard_epoch(context.epoch):
-                    if any(admit(scope, AccessMode.ANALYZE, load_grant(db, scope), now=datetime.now(UTC)).denied for scope in scopes):
+                    now = datetime.now(UTC)
+                    if not context_available(db, context, now) or (
+                        comparison is not None and not context_available(db, comparison, now)
+                    ):
                         return
                     message_id = send_card(chat_id, body, markup)
                 if prompt and draft is not None:

@@ -102,6 +102,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "revocation_receipts": "SELECT",
         "publication_deletion_receipts": "SELECT",
+        "retention_approval_receipts": "SELECT",
         "ideas": "SELECT, INSERT",
         "proposals": "SELECT, INSERT",
         "proposal_contents": "SELECT, INSERT",

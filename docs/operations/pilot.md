@@ -24,6 +24,18 @@ The checked runtime database uses the restricted API role and the current migrat
 
 The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
 
+## Record retention approval
+
+Agree on a duration for Telegram text, manual captures, media, derived analysis and operational metadata. The policy JSON requires the five positive integer fields `telegram_text_seconds`, `manual_capture_seconds`, `media_seconds`, `derived_seconds` and `operational_seconds`. There are no default durations. Keep the approved file under `.local`.
+
+```shell
+uv run --frozen python -m second_brain.retention approve --policy-file .local/pilot-retention.json --expected-version 0
+```
+
+Use the local migration database account and the configured revocation journal. Version zero creates the first approval. To replace it, provide the currently approved version. A shorter duration takes effect for existing material. A longer duration applies to new observations. Replays of the same source revision keep its first observation time across grants.
+
+Preflight checks that the current approval receipt is present in PostgreSQL and agrees with the independent journal. The restore procedure reapplies the receipt before the restored database becomes available. The B4 gate for complete enforcement stays pending until the cleanup and remaining processing paths are verified.
+
 ## Prove recovery and run the check
 
 Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore.

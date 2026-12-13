@@ -1,7 +1,7 @@
 import asyncio
 import os
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
@@ -12,6 +12,7 @@ from alembic import command
 from alembic.config import Config
 from conftest import seeded_capture
 from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 from test_analysis import (
     BODY,
     QUOTE,
@@ -29,6 +30,7 @@ from test_ocr import screenshot
 from test_ocr_analysis import CAPTION, OCRFixture, OCRProvider, ocr_runtime, step, upload_ocr
 from test_pdf_ocr import FixturePdfOcr, ScannedProvider, make_scan_reader, raster_pdf
 from test_reader import FEED, apply, event, register
+from test_revocation import stored_reference
 from test_telegram_pdfs import FixturePdfTransport, PageProvider, make_pdf_reader, pdf_wire
 
 from second_brain.analysis.provider import AnalysisRuntime
@@ -47,9 +49,13 @@ from second_brain.backup import (
     write_backup,
 )
 from second_brain.db import grant_runtime_privileges
+from second_brain.policy import AccessMode
 from second_brain.preflight import PilotSelection, inspect_database, recovery_ready
 from second_brain.restore_proof import read_restore_proof
+from second_brain.retention import approve
+from second_brain.retention_policy import RetentionRules
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
+from second_brain.revoke import can_publish
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.normalize import EventKind
@@ -105,7 +111,7 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "album_source", "album_publication", "linked", "pdf", "native_pdf",
+@pytest.mark.parametrize("kind", ["manual", "retention", "album_source", "album_publication", "linked", "pdf", "native_pdf",
                                  "native_scan", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
@@ -245,6 +251,12 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             else:
                 assert send(context, note="synthetic restore body").status_code == 201
                 source_id = context[3]["source_id"]
+                if kind == "retention":
+                    retained_ref = stored_reference(context)
+                    with source_engine.begin() as conn:
+                        conn.execute(text("UPDATE capture_revisions SET observed_at = :old"), {
+                            "old": datetime.now(UTC) - timedelta(minutes=5),
+                        })
             journal = context[0].app.state.settings.revocations
             if kind == "album_publication":
                 # Create an archive from the schema immediately before publication receipts existed.
@@ -276,6 +288,13 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 assert outcome.coverage and outcome.coverage.through == 16
                 assert original.epoch == 1 and [entry.grouped_ids for entry in ledger.snapshot().deletions] == [(), (71,)]
                 expected_epoch = 2
+            elif kind == "retention":
+                with Session(source_engine) as db, db.begin():
+                    accepted_policy = approve(db, journal, manifest.workspace_id, RetentionRules(
+                        telegram_text_seconds=60, manual_capture_seconds=60, media_seconds=30,
+                        derived_seconds=60, operational_seconds=600,
+                    ), expected_version=0)
+                    assert accepted_policy.epoch == expected_epoch
             else:
                 response = context[0].post(f"/sources/{source_id}/revoke", headers=context[1])
                 response.raise_for_status()
@@ -309,6 +328,14 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             assert witness.archive_digest == sha256(artifact.read_bytes()).hexdigest()
             assert witness.epoch == expected_epoch and witness.workspace_id == manifest.workspace_id
             assert witness.journal_id == manifest.journal_id
+            if kind == "retention":
+                with Session(target_engine) as db:
+                    assert db.scalar(text("SELECT count(*) FROM capture_revisions")) == 1
+                    assert db.scalar(text("SELECT epoch FROM retention_approval_receipts")) == expected_epoch
+                    assert not can_publish(db, journal, [retained_ref], AccessMode.ANALYZE)
+                    with pytest.raises(JournalUnavailable):
+                        can_publish(db, old, [retained_ref], AccessMode.ANALYZE)
+                return
             if kind == "manual":
                 assert manifest.created_at is not None
                 selection = PilotSelection(

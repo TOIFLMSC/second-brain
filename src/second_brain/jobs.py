@@ -1,13 +1,14 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Job, Revision
+from second_brain.capture_models import Job, Revision, Source
 from second_brain.policy import EvidenceRef
+from second_brain.retention_access import retention_observed, retention_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.telegram.models import TelegramBinding
 
@@ -35,14 +36,33 @@ class Lease:
     generation: int = 0
 
 
-def visible_job(snapshot: JournalSnapshot) -> ColumnElement[bool]:
+def visible_job(snapshot: JournalSnapshot, *, now: datetime) -> ColumnElement[bool]:
     denied_sources = {entry.source_id for entry in snapshot.entries} | snapshot.scope_denials
     denied_documents = select(Revision.id).where(
         Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
         Revision.id == Job.revision_id,
         tuple_(Revision.source_id, Revision.document_id).in_(snapshot.document_denials),
     ).correlate(Job).exists()
-    return and_(Job.source_id.not_in(denied_sources), ~denied_documents)
+    allowed = and_(Job.source_id.not_in(denied_sources), ~denied_documents)
+    if not snapshot.retention:
+        return allowed
+    observed = retention_observed(snapshot, Revision)
+    media_stage = or_(
+        Job.stage == OCR_ANALYSIS,
+        Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
+        Job.stage.startswith(TELEGRAM_PDF_PREFIX, autoescape=True),
+        Job.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX, autoescape=True),
+    )
+    retained = select(Revision.id).join(
+        Source, (Source.workspace_id == Revision.workspace_id) & (Source.id == Revision.source_id),
+    ).where(
+        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
+        Revision.id == Job.revision_id,
+        retention_visible(snapshot, observed, Source.kind, now=now, use="material"),
+        or_(~media_stage, retention_visible(snapshot, observed, Source.kind, now=now, use="media_derived")),
+        or_(Job.stage != LINKED_ANALYSIS, retention_visible(snapshot, observed, Source.kind, now=now, use="derived")),
+    ).correlate(Job).exists()
+    return and_(allowed, retained)
 
 
 def enqueue_ocr_analysis(db: Session, ref: EvidenceRef, *, now: datetime) -> None:
@@ -148,7 +168,7 @@ def claim(
         .with_for_update(skip_locked=True)
     )
     if snapshot is not None:
-        row_query = row_query.where(visible_job(snapshot))
+        row_query = row_query.where(visible_job(snapshot, now=now))
     while row := db.scalar(row_query):
         if row.state == "failed":
             row.attempts = 0  # The source newly permits an OCR attempt for this text-only failure.
@@ -241,7 +261,7 @@ def failed_jobs(db: Session, workspace_id: UUID, snapshot: JournalSnapshot, *, l
     return list(
         db.scalars(
             select(Job)
-            .where(Job.workspace_id == workspace_id, Job.state == "failed", visible_job(snapshot))
+            .where(Job.workspace_id == workspace_id, Job.state == "failed", visible_job(snapshot, now=datetime.now(UTC)))
             .order_by(Job.available_at.desc(), Job.id)
             .limit(limit)
         )

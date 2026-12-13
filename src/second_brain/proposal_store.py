@@ -35,6 +35,7 @@ class ProposalText:
     revisit_state: str | None = None
     previous_decision_id: UUID | None = None
     return_proof_ordinal: int | None = None
+    media_input: bool = False
 
 
 def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:

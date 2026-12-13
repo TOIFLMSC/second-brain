@@ -44,7 +44,7 @@ def media_scope(
     db: Session, config: JournalConfig | None, lease: Lease, allowed_sources: frozenset[UUID],
 ) -> MediaScope | None:
     ref = EvidenceRef(CaptureScope(lease.workspace_id, lease.source_id, lease.policy_ref), lease.revision_id)
-    if lease.source_id not in allowed_sources or not can_publish(db, config, [ref], AccessMode.ANALYZE):
+    if lease.source_id not in allowed_sources or not can_publish(db, config, [ref], AccessMode.ANALYZE, use="media_derived"):
         return None
     binding = db.get(TelegramBinding, (lease.workspace_id, lease.source_id), populate_existing=True)
     if binding is None or binding.policy_ref != lease.policy_ref or binding.paused:

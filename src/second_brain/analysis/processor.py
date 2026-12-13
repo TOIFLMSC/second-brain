@@ -46,6 +46,7 @@ from second_brain.jobs import (
 )
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.proposal_store import ProposalText, eligible_revision, write_proposal
+from second_brain.retention_policy import RetentionUse
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import can_publish
 from second_brain.source_access import current_binding
@@ -55,8 +56,16 @@ from second_brain.telegram.models import TelegramBinding, TelegramPdfSnapshot
 logger = logging.getLogger(__name__)
 
 
-def can_analyze(db: Session, config: JournalConfig, evidence: EvidenceRef) -> bool:
-    return can_publish(db, config, [evidence], AccessMode.ANALYZE) and current_binding(db, evidence.scope)
+def can_analyze(
+    db: Session, config: JournalConfig, evidence: EvidenceRef, *, use: RetentionUse = "derived",
+) -> bool:
+    return can_publish(db, config, [evidence], AccessMode.ANALYZE, use=use) and current_binding(db, evidence.scope)
+
+
+def analysis_use(request: AnalysisInput) -> RetentionUse:
+    if request.ocr_fragments or any(document.snapshot.media_type == PDF_TYPE for document in request.documents):
+        return "media_derived"
+    return "derived"
 
 
 def defer_paused_linked_update(db: Session, lease: Lease, automatic: bool) -> bool:
@@ -199,6 +208,7 @@ def store_grounded(
                 counterargument=None if reference_only else draft.counterargument,
                 uncertainty=None if reference_only else draft.uncertainty,
                 analysis_provider=runtime.provider.name, analysis_model=result.model, analysis_schema=SCHEMA_VERSION,
+                media_input=analysis_use(request) == "media_derived",
                 ocr_generation=published_ocr_generation,
                 revisit_state=revisit.state if revisit is not None else None,
                 previous_decision_id=revisit.decision_id if revisit is not None else None,
@@ -252,7 +262,9 @@ def analyze_lease(
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
-        if not can_analyze(db, config, evidence):
+        if not can_analyze(
+            db, config, evidence, use="media_derived" if native_pdf or lease.stage == OCR_ANALYSIS else "derived",
+        ):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         revision = db.get(Revision, revision_key)
@@ -363,6 +375,13 @@ def analyze_lease(
         if not can_analyze(db, config, evidence):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
+        if analysis_use(request) == "media_derived" and not can_analyze(db, config, evidence, use="media_derived"):
+            if linked_update or native_pdf or request.ocr_fragments:
+                settle(db, lease, state="failed", reason="grant_unavailable")
+                return
+            request = inline.with_documents(tuple(
+                item.snapshot for item in request.documents if item.snapshot.media_type != PDF_TYPE
+            ))
         if defer_paused_linked_update(db, lease, automatic):
             return
         if not native_scope_current(db, config, lease, runtime, native_generation):
@@ -408,7 +427,7 @@ def analyze_lease(
                 settle(db, lease, state="ready", reason="analysis_budget", delay=tomorrow-now, refund_attempt=True)
                 return
         same_projects = confirmed_projects(db, lease) == request.projects
-        granted = can_analyze(db, config, evidence)
+        granted = can_analyze(db, config, evidence, use=analysis_use(request))
         lease_current = owns_lease(db, lease)
         if not lease_current or not granted or not same_projects:
             if reservation is not None:
@@ -430,7 +449,7 @@ def analyze_lease(
     with factory.begin() as db:
         if not owns_lease(db, lease):
             return
-        if not can_analyze(db, config, evidence):
+        if not can_analyze(db, config, evidence, use=analysis_use(request)):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         if defer_paused_linked_update(db, lease, automatic):
@@ -445,7 +464,7 @@ def analyze_lease(
         db.execute(select(Project.id).where(
             Project.workspace_id == lease.workspace_id, Project.id.in_([project.id for project in request.projects]),
         ).order_by(Project.id).with_for_update()).all()
-        if not can_analyze(db, config, evidence):
+        if not can_analyze(db, config, evidence, use=analysis_use(request)):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         current = confirmed_projects(db, lease)

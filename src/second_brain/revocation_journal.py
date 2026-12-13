@@ -6,9 +6,12 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from json import dumps, loads
 from pathlib import Path
 from uuid import UUID, uuid4
+
+from second_brain.retention_policy import RetentionApproval, RetentionConflict, RetentionRules
 
 
 class JournalUnavailable(RuntimeError):
@@ -56,6 +59,7 @@ class JournalSnapshot:
     deletions: tuple[PublicationDeletion, ...] = ()
     document_denials: frozenset[tuple[UUID, UUID]] = frozenset()
     album_denials: frozenset[tuple[str, int, int]] = frozenset()
+    retention: tuple[RetentionApproval, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,8 @@ class Journal:
         entries = "SELECT epoch, receipt_id FROM tombstones"
         if self._has_deletions(conn):
             entries += " UNION ALL SELECT epoch, receipt_id FROM publication_deletions"
+        if self._has_retention(conn):
+            entries += " UNION ALL SELECT epoch, receipt_id FROM retention_approvals"
         count, epochs, receipts, newest = conn.execute(
             f"SELECT COUNT(*), COUNT(DISTINCT epoch), COUNT(DISTINCT receipt_id), MAX(epoch) FROM ({entries})"
         ).fetchone()
@@ -154,7 +160,8 @@ class Journal:
                     "SELECT peer_kind, peer_id, message_id, grouped_ids, receipt_id, epoch, revoked_at, standalone "
                     "FROM publication_deletions ORDER BY epoch"
                 )) if self._has_deletions(conn) else ()
-                return JournalSnapshot(epoch, entries, deletions=deletions)
+                retention = self._retention_approvals(conn)
+                return JournalSnapshot(epoch, entries, deletions=deletions, retention=retention)
         except (sqlite3.Error, ValueError, TypeError):
             raise JournalUnavailable("Revocation journal could not be read") from None
 
@@ -216,6 +223,73 @@ class Journal:
     @staticmethod
     def _has_deletions(conn: sqlite3.Connection) -> bool:
         return conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'publication_deletions'").fetchone() is not None
+
+    @staticmethod
+    def _has_retention(conn: sqlite3.Connection) -> bool:
+        return conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retention_approvals'").fetchone() is not None
+
+    @classmethod
+    def _retention_approvals(cls, conn: sqlite3.Connection) -> tuple[RetentionApproval, ...]:
+        if not cls._has_retention(conn):
+            return ()
+        approvals = tuple(
+            RetentionApproval(UUID(receipt), epoch, version, datetime.fromisoformat(when), RetentionRules.model_validate_json(rules))
+            for receipt, epoch, version, when, rules in conn.execute(
+                "SELECT receipt_id, epoch, version, approved_at, rules FROM retention_approvals ORDER BY epoch",
+            )
+        )
+        if any(entry.version != index for index, entry in enumerate(approvals, 1)) or any(
+            current.approved_at > next_entry.approved_at for current, next_entry in pairwise(approvals)
+        ):
+            raise JournalUnavailable("Retention approvals are out of sequence")
+        return approvals
+
+    def approve_retention(
+        self, rules: RetentionRules, *, expected_version: int, now: datetime | None = None,
+    ) -> RetentionApproval:
+        if expected_version < 0 or (now is not None and now.utcoffset() is None):
+            raise ValueError("A version and a timezone-aware approval time are required")
+        try:
+            with closing(self._connect(writable=True)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now(UTC) if now is None else now
+                epoch = self._epoch(conn)
+                if not self._has_retention(conn):
+                    conn.execute("""
+                        CREATE TABLE retention_approvals (
+                            epoch INTEGER PRIMARY KEY CHECK (epoch > 0),
+                            receipt_id TEXT NOT NULL UNIQUE,
+                            version INTEGER NOT NULL UNIQUE CHECK (version > 0),
+                            approved_at TEXT NOT NULL,
+                            rules TEXT NOT NULL
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER retention_no_update BEFORE UPDATE ON retention_approvals
+                        BEGIN SELECT RAISE(ABORT, 'retention approvals are immutable'); END
+                    """)
+                    conn.execute("""
+                        CREATE TRIGGER retention_no_delete BEFORE DELETE ON retention_approvals
+                        BEGIN SELECT RAISE(ABORT, 'retention approvals are immutable'); END
+                    """)
+                approvals = self._retention_approvals(conn)
+                latest = approvals[-1] if approvals else None
+                version = latest.version if latest is not None else 0
+                if latest is not None and rules == latest.rules and expected_version in (version, version - 1):
+                    return latest
+                if expected_version != version or (latest is not None and now < latest.approved_at):
+                    raise RetentionConflict("Retention approval requires the current version and time")
+                entry = RetentionApproval(uuid4(), epoch + 1, version + 1, now.astimezone(UTC), rules)
+                conn.execute(
+                    "INSERT INTO retention_approvals VALUES (?, ?, ?, ?, ?)",
+                    (entry.epoch, entry.receipt_id.hex, entry.version, entry.approved_at.isoformat(), rules.model_dump_json()),
+                )
+                conn.execute("UPDATE identity SET epoch = ? WHERE singleton = 1", (entry.epoch,))
+                return entry
+        except RetentionConflict:
+            raise
+        except (sqlite3.Error, ValueError, TypeError):
+            raise JournalUnavailable("Revocation journal could not record the retention approval") from None
 
     def record_publication(
         self, peer_kind: str, peer_id: int, message_id: int, grouped_ids: tuple[int, ...], *,

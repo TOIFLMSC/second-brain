@@ -103,6 +103,7 @@ class ProposalContent(Base):
     workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
     idea_id: Mapped[UUID] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True)
+    media_input: Mapped[bool | None]
     source_id: Mapped[UUID]
     revision_id: Mapped[UUID]
     policy_ref: Mapped[UUID]
