@@ -38,6 +38,7 @@ class Fragment:
     text: str
     ocr: OCRReference | None = None
     masked_text: str | None = None
+    message_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,13 @@ class ProposalDraft(BaseModel):
 class AnalysisOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     proposals: list[ProposalDraft] = Field(max_length=16)
+
+
+def safe_output(output: AnalysisOutput) -> bool:
+    return all(text is None or text == redacted(text) for proposal in output.proposals for text in (
+        proposal.title, proposal.benefit, proposal.counterargument, proposal.check, proposal.uncertainty,
+        proposal.missing_evidence,
+    ))
 
 
 @dataclass(frozen=True)

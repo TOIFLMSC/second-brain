@@ -13,6 +13,8 @@ from second_brain.decision_models import Decision
 from second_brain.revocation_models import RevocationReceipt  # noqa: F401
 from second_brain.rss_models import RssSubscription  # noqa: F401
 from second_brain.settings import local_database_url
+from second_brain.telegram.batch_analysis_models import BatchAnalysisAttempt  # noqa: F401
+from second_brain.telegram.batch_models import BatchVersion  # noqa: F401
 from second_brain.telegram.bot_models import PersonalBotLink  # noqa: F401
 from second_brain.telegram.models import TelegramBinding  # noqa: F401
 

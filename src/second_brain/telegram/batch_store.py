@@ -63,7 +63,7 @@ def open_scope(db: Session, workspace_id: UUID, source_id: UUID, snapshot: Journ
 
 
 def messages_for(
-    db: Session, scope: BatchScope, *, current: bool, capture_ids: set[UUID] | None = None,
+    db: Session, scope: BatchScope, *, current: bool, capture_ids: set[UUID] | None = None, derived: bool = False,
 ) -> dict[UUID, BatchMessage]:
     """Historical versions revalidate all exact material without substituting a newer edition."""
     pilot, snapshot = scope.grant, scope.snapshot
@@ -92,6 +92,10 @@ def messages_for(
         edition = RemovalKey.for_value(source_id, "edition", external_key, revision.source_order)
         delivery = RemovalKey.for_value(source_id, "delivery", capture.delivery_key)
         retained_until = deadline(snapshot.retention, oldest_observation, "telegram", "material")
+        if derived:
+            derived_until = deadline(snapshot.retention, oldest_observation, "telegram", "derived")
+            if derived_until is not None and (retained_until is None or derived_until < retained_until):
+                retained_until = derived_until
         if (
             external_key != f"telegram:{message_id}" or capture.delivery_key != f"telegram:{message_id}:{revision.source_order}"
             or revision.origin != expected_origin or not revision.body or not revision.body.strip()
@@ -99,6 +103,8 @@ def messages_for(
             or (source_id, revision.document_id) in snapshot.document_denials
             or edition in snapshot.removed or delivery in snapshot.removed
             or retained_until is not None and retained_until <= scope.now
+            or current and any(snapshot.removal_bounds.get((source_id, kind, edition.digest), -1) > revision.source_order
+                               for kind in ("edition", "observation"))
             or current and not current_evidence(db, pilot.workspace_id, source_id, revision.id, exact=True)
         ):
             continue

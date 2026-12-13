@@ -27,6 +27,7 @@ from second_brain.ideas import settings_for
 from second_brain.retention_access import lock_retention_policy
 from second_brain.revoke import checked_journal
 from second_brain.source_access import lock_source
+from second_brain.telegram.batch_evidence import ResultView, load_result
 from second_brain.telegram.batch_models import BatchOperation, BatchVersion
 from second_brain.telegram.batch_planning import Member, split_members, split_points, time_order
 from second_brain.telegram.batch_store import (
@@ -386,3 +387,13 @@ def get_batch(source_id: UUID, batch_id: UUID, db: Db, identity: OwnerIdentity, 
         if not members:
             raise unavailable()
         return Batch(batch_id, row.version, members).view(scope, current=current)
+
+
+@router.get("/{source_id}/{batch_id}/analysis")
+def get_analysis(source_id: UUID, batch_id: UUID, db: Db, identity: OwnerIdentity, request: Request, response: Response,
+                 version: Annotated[int, Query(gt=0, le=2**31 - 1)]) -> ResultView:
+    with owner_scope(db, identity, request, response, source_id) as scope:
+        result = load_result(db, scope, batch_id, version)
+        if result is None:
+            raise unavailable()
+        return result

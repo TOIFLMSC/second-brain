@@ -211,6 +211,16 @@ The command reserves tokens before sending. A confirmed local denial releases th
 
 The attempt ledger survives process restarts on the same database history. An older restore can rewind the attempt ledger and daily token total. Keep the pilot stopped after restoring a live database until the operator reconciles external usage and uncertain attempts and confirms a fresh approved scope.
 
+## Analyze one approved private batch
+
+Select the exact batch ID and version from `GET /telegram-batches` or the batch view. Confirm the local approval covers hosted text analysis for every message in that version. Use the same preflight files and the private topic's endpoint proof.
+
+```shell
+uv run --frozen python -m second_brain.pilot_analysis --confirm-network-analysis --batch-id <batch-uuid> --version <version> --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The provider receives the messages in order under one request with batch-local numbers. The local owner API returns the result at `GET /telegram-batches/{source_id}/{batch_id}/analysis?version=<version>`. Each quote points to its exact Telegram message, source revision and text range. The result remains in this private endpoint. A change before saving discards the pending result. An earlier saved result can be read by its prior version while all input editions and the result remain available. The same version and project snapshot share one attempt ledger. An uncertain submission requires operator reconciliation before any recovery action.
+
 ## Send one approved card to the paired chat
 
 After the owner authorizes the delivery, use the same message ID and the proposal UUID printed by the analysis command. The command checks the exact source edition, the current approval and the private-chat pairing. It sends a protected message with the proposal title and a code. The card's copy button copies the code. The printed code can also be entered manually. Open **Решения** in Second Brain and use the field **Причина решения или код** to open the corresponding edition or decision. [Telegram CopyTextButton](https://core.telegram.org/bots/api#copytextbutton)
