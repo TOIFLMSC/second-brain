@@ -371,9 +371,13 @@ def recheck_documents(
             with factory.begin() as db:
                 return recheck_allowed(db)
 
+        def pdf_allowed() -> bool:
+            with factory.begin() as db:
+                return can_analyze(db, config, ref, use="media_derived")
+
         observed = {item.requested_url: item for item in fetcher.collect_urls(
             (document.requested_url for document in documents if fetcher.supports(document.media_type)), still_readable,
-            source_id=ref.scope.source_id,
+            source_id=ref.scope.source_id, pdf_allowed=pdf_allowed,
         )}
         with factory.begin() as db:
             if not recheck_allowed(db):

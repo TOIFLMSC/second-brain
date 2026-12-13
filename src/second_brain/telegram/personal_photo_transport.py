@@ -61,7 +61,9 @@ def select_photo(value: object) -> PhotoSize:
     return max(usable, key=lambda item: (item.width * item.height, item.width, item.file_unique_id))
 
 
-async def read_bounded(response: httpx.Response, limit: int, expected: int | None = None) -> bytearray:
+async def read_bounded(
+    response: httpx.Response, limit: int, expected: int | None = None, *, allowed: Callable[[], bool],
+) -> bytearray:
     if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
         raise PhotoUnavailable("Unexpected Telegram file response")
     advertised = response.headers.get("content-length")
@@ -71,7 +73,13 @@ async def read_bounded(response: httpx.Response, limit: int, expected: int | Non
     if declared is not None and (declared > limit or (expected is not None and declared != expected)):
         raise PhotoUnavailable("Telegram file exceeds the download limits")
     body = bytearray()
-    async for chunk in response.aiter_raw(chunk_size=64 * 1024):
+    chunks = response.aiter_raw()
+    while True:
+        if not allowed():
+            raise PhotoAccessChanged
+        chunk = await anext(chunks, None)
+        if chunk is None:
+            break
         if len(body) + len(chunk) > limit:
             raise PhotoUnavailable("Telegram file exceeds the download limits")
         body.extend(chunk)
@@ -108,14 +116,14 @@ async def download_photo(
             async with api.stream(
                 "POST", "getFile", json={"file_id": photo.file_id}, headers=headers, follow_redirects=False,
             ) as response:
-                body = await read_bounded(response, MAX_METADATA_BYTES)
+                body = await read_bounded(response, MAX_METADATA_BYTES, allowed=allowed)
             metadata = read_metadata(body, photo)
             if not allowed():
                 raise PhotoAccessChanged
             async with files.stream(
                 "GET", metadata.file_path, headers=headers, follow_redirects=False,
             ) as response:
-                return await read_bounded(response, MAX_IMAGE_BYTES, metadata.file_size or photo.file_size)
+                return await read_bounded(response, MAX_IMAGE_BYTES, metadata.file_size or photo.file_size, allowed=allowed)
     except PhotoUnavailable:
         raise
     except (httpx.HTTPError, TimeoutError, ValueError, RecursionError):

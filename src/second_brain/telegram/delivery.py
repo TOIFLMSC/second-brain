@@ -26,7 +26,8 @@ from second_brain.ideas import IdeaView, idea_proposals, idea_view, readable_con
 from second_brain.policy import AccessMode, CaptureScope
 from second_brain.projects import lock_project
 from second_brain.proposal_store import current_evidence, current_grounded_proposal
-from second_brain.revocation_journal import JournalConfig, JournalUnavailable
+from second_brain.retention_access import operational_expired, operational_visible
+from second_brain.revocation_journal import JournalConfig, JournalSnapshot, JournalUnavailable
 from second_brain.revoke import checked_journal, proposal_available
 from second_brain.source_access import current_binding, lock_source
 from second_brain.sources import source_views
@@ -122,9 +123,14 @@ def eligible_proposal(
     return idea, content
 
 
-def display_delivery(delivery: PersonalBotDelivery, card: CardLocation | None = None) -> DeliveryView:
+def display_delivery(
+    delivery: PersonalBotDelivery, card: CardLocation | None = None, snapshot: JournalSnapshot | None = None,
+) -> DeliveryView:
+    state = cast(DeliveryState, delivery.state)
+    if state == "queued" and snapshot is not None and operational_expired(snapshot, delivery.queued_at, now=datetime.now(UTC)):
+        state = "unavailable"
     return DeliveryView(
-        id=delivery.id, state=cast(DeliveryState, delivery.state), attempted_at=delivery.attempted_at, card=card,
+        id=delivery.id, state=state, attempted_at=delivery.attempted_at, card=card,
     )
 
 
@@ -159,11 +165,16 @@ def enqueue_delivery(
     raise HTTPException(503, "Could not assign a card code")
 
 
-def reserve_delivery(db: Session, workspace_id: UUID, config: BotConfig, now: datetime) -> UUID | None:
-    row = db.scalar(select(PersonalBotDelivery).where(
+def reserve_delivery(
+    db: Session, workspace_id: UUID, config: BotConfig, now: datetime, snapshot: JournalSnapshot | None = None,
+) -> UUID | None:
+    query = select(PersonalBotDelivery).where(
         PersonalBotDelivery.workspace_id == workspace_id, PersonalBotDelivery.bot_id == config.bot_id,
         PersonalBotDelivery.state == "queued",
-    ).order_by(PersonalBotDelivery.queued_at, PersonalBotDelivery.id).limit(1).with_for_update(skip_locked=True))
+    )
+    if snapshot is not None:
+        query = query.where(operational_visible(snapshot, PersonalBotDelivery.queued_at, now=now))
+    row = db.scalar(query.order_by(PersonalBotDelivery.queued_at, PersonalBotDelivery.id).limit(1).with_for_update(skip_locked=True))
     if row is None:
         return None
     row.state = "unknown"
@@ -192,7 +203,11 @@ def dispatch_next(
     send_card: SendCard,
 ) -> None:
     with factory.begin() as db:
-        delivery_id = reserve_delivery(db, workspace_id, config, datetime.now(UTC))
+        try:
+            _, snapshot = checked_journal(db, journal, workspace_id)
+        except JournalUnavailable:
+            snapshot = None
+        delivery_id = reserve_delivery(db, workspace_id, config, datetime.now(UTC), snapshot)
         reserved = db.get(PersonalBotDelivery, delivery_id) if delivery_id else None
         markup = None
         if reserved is not None:
@@ -228,6 +243,8 @@ def _send_reserved(
     if proposal is None:
         return False
     store, snapshot = checked_journal(db, journal, delivery.workspace_id)
+    if operational_expired(snapshot, delivery.queued_at, now=datetime.now(UTC)):
+        return False
     result = eligible_proposal(db, journal, proposal)
     if result is None:
         return False
@@ -242,7 +259,10 @@ def _send_reserved(
     message = render_card(view, urlsplit(origin).hostname or "Публикация", delivery.code)
     # Independent publication deletions can advance this file without taking a PostgreSQL lock.
     with store.guard_epoch(snapshot.epoch):
-        if not proposal_available(db, snapshot, content, now=datetime.now(UTC)):
+        now = datetime.now(UTC)
+        if not proposal_available(db, snapshot, content, now=now):
+            return False
+        if operational_expired(snapshot, delivery.queued_at, now=datetime.now(UTC)):
             return False
         message_id = send_card(link.chat_id, message, markup)
     delivery.state = "sent"
@@ -308,9 +328,11 @@ def queue_card(
 ) -> DeliveryView:
     config = configured_bot(request)
     lock_owner_session(db, identity.token_digest)
-    entry = enqueue_delivery(db, settings_for(request).revocations, identity.workspace_id, config, body)
+    journal = settings_for(request).revocations
+    entry = enqueue_delivery(db, journal, identity.workspace_id, config, body)
     active_owner_session(db, identity.token_digest)
-    view = display_delivery(entry)
+    _, snapshot = checked_journal(db, journal, identity.workspace_id)
+    view = display_delivery(entry, snapshot=snapshot)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     return view
@@ -360,13 +382,7 @@ def delivery_status(db: Db, identity: OwnerIdentity, request: Request, response:
     journal = settings_for(request).revocations
     lock_owner_session(db, identity.token_digest)
     status = StatusView()
-    health = db.get(PersonalBotPollHealth, (workspace_id, config.bot_id))
-    if health is not None:
-        status.last_poll = health.last_success
-        if datetime.now(UTC) - health.last_success > POLL_HISTORY_WINDOW:
-            status.gap_after = health.last_success
-        else:
-            status.gap_after, status.gap_until = health.gap_after, health.gap_until
+    snapshot = None
     try:
         _, snapshot = checked_journal(db, journal, workspace_id)
     except JournalUnavailable:
@@ -376,6 +392,14 @@ def delivery_status(db: Db, identity: OwnerIdentity, request: Request, response:
             source.coverage.checked_at for source in source_views(db, workspace_id, snapshot)
             if source.mode != AccessMode.DENY and not source.paused and source.coverage and source.coverage.checked_at
         ), default=None)
+    health = db.get(PersonalBotPollHealth, (workspace_id, config.bot_id))
+    now = datetime.now(UTC)
+    if health is not None and (snapshot is None or not operational_expired(snapshot, health.last_success, now=now)):
+        status.last_poll = health.last_success
+        if now - health.last_success > POLL_HISTORY_WINDOW:
+            status.gap_after = health.last_success
+        elif health.gap_until is not None and (snapshot is None or not operational_expired(snapshot, health.gap_until, now=now)):
+            status.gap_after, status.gap_until = health.gap_after, health.gap_until
     link = confirmed(lock_link(db, workspace_id, config), config)
     if link is not None:
         entry = db.scalar(select(PersonalBotDelivery).where(
@@ -394,6 +418,6 @@ def delivery_status(db: Db, identity: OwnerIdentity, request: Request, response:
                     location = visible_card(db, journal, entry)
                 except JournalUnavailable:
                     pass
-            status.delivery = display_delivery(entry, location)
+            status.delivery = display_delivery(entry, location, snapshot)
     active_owner_session(db, identity.token_digest)
     return status

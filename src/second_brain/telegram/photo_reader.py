@@ -139,7 +139,7 @@ class TelegramPhotoReader:
             result = await asyncio.to_thread(self.engine.recognize, image)
             if not await allowed():
                 raise MediaUnavailable("photo_grant_changed")
-            await asyncio.wait_for(self.transport.current_photo(target.rule, target.peer, target.photo), timeout=15)
+            await asyncio.wait_for(self.transport.current_photo(target.rule, target.peer, target.photo, allowed), timeout=15)
             await asyncio.to_thread(self.save_result, lease, target, sha256(data).hexdigest(), media_type, image, result)
         except MediaUnavailable as exc:
             await asyncio.to_thread(self.fail, lease, str(exc))

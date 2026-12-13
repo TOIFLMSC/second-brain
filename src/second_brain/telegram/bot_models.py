@@ -10,6 +10,7 @@ from sqlalchemy import (
     Index,
     String,
     UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -58,6 +59,18 @@ class PersonalBotUpdate(Base):
     bot_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PersonalBotUpdateFence(Base):
+    __tablename__ = "personal_bot_update_fences"
+    __table_args__ = (
+        Index("ix_personal_bot_update_fence_expiry", "workspace_id", "bot_id", "replay_until"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    bot_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    update_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    replay_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class PersonalBotDelivery(Base):
@@ -122,6 +135,7 @@ class PersonalBotAction(Base):
     step: Mapped[int | None]
     choice: Mapped[int | None]
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.clock_timestamp())
     prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
@@ -148,6 +162,7 @@ class PersonalBotDraft(Base):
     constraint_index: Mapped[int | None]
     return_condition: Mapped[str | None] = mapped_column(String(2000))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.clock_timestamp())
 
 
 class PersonalBotReceiptCode(Base):

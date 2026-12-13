@@ -96,11 +96,12 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "capture_revisions": "SELECT, INSERT",
         "capture_retired_positions": "SELECT",
         "capture_retired_deliveries": "SELECT",
+        "capture_retired_job_stages": "SELECT",
         "capture_ocr_snapshots": "SELECT, INSERT",
         "captures": "SELECT, INSERT",
         "capture_jobs": (
             "SELECT, INSERT, UPDATE (state, attempts, available_at, lease_until, "
-            "lease_key, last_error, generation)"
+            "lease_key, last_error, generation, created_at)"
         ),
         "revocation_receipts": "SELECT",
         "publication_deletion_receipts": "SELECT",
@@ -136,6 +137,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "telegram_pdf_snapshots": "SELECT, INSERT",
         "personal_bot_links": "SELECT, INSERT, UPDATE (challenge_digest, session_digest, expires_at, user_id, chat_id), DELETE",
         "personal_bot_updates": "SELECT, INSERT, DELETE",
+        "personal_bot_update_fences": "SELECT, INSERT, DELETE",
         "personal_bot_deliveries": "SELECT, INSERT, UPDATE (state, attempted_at, message_id, observed_card_message_id)",
         "personal_bot_poll_health": "SELECT, INSERT, UPDATE (last_success, gap_after, gap_until)",
         "personal_bot_actions": "SELECT, INSERT, UPDATE (prompt_message_id, expires_at), DELETE",

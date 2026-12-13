@@ -15,14 +15,12 @@ from pydantic import (
     StringConstraints,
 )
 from sqlalchemy import Select, select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import (
     Capture,
     Document,
-    Job,
     RetiredDelivery,
     RetiredPosition,
     Revision,
@@ -30,6 +28,7 @@ from second_brain.capture_models import (
 from second_brain.db import Db
 from second_brain.jobs import (
     LOCAL_PREPARATION,
+    enqueue_once,
     enqueue_telegram_pdf,
     enqueue_telegram_photo,
     failed_jobs,
@@ -123,23 +122,8 @@ def predecessor_as_of(db: Session, revision: Revision, *, as_of: datetime) -> Re
 def enqueue_preparation(db: Session, revision: Revision, *, now: datetime) -> None:
     if revision.mode != AccessMode.ANALYZE.value:
         return
-    db.execute(
-        insert(Job)
-        .values(
-            id=uuid4(),
-            workspace_id=revision.workspace_id,
-            source_id=revision.source_id,
-            revision_id=revision.id,
-            policy_ref=revision.policy_ref,
-            stage=LOCAL_PREPARATION if revision.local_only else "prepare",
-            state="ready",
-            attempts=0,
-            available_at=now,
-        )
-        .on_conflict_do_nothing(
-            index_elements=["workspace_id", "source_id", "revision_id", "stage"],
-        )
-    )
+    ref = EvidenceRef(CaptureScope(revision.workspace_id, revision.source_id, revision.policy_ref), revision.id)
+    enqueue_once(db, ref, LOCAL_PREPARATION if revision.local_only else "prepare", now=now)
 
 
 def matches(revision: Revision, content_key: str, policy_ref: UUID) -> bool:

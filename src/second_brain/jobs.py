@@ -6,9 +6,9 @@ from sqlalchemy import ColumnElement, and_, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from second_brain.capture_models import Job, Revision, Source
+from second_brain.capture_models import Job, RetiredJobStage, Revision, Source
 from second_brain.policy import EvidenceRef
-from second_brain.retention_access import retention_observed, retention_visible
+from second_brain.retention_access import operational_visible, retention_observed, retention_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.telegram.models import TelegramBinding
 
@@ -65,46 +65,54 @@ def visible_job(snapshot: JournalSnapshot, *, now: datetime) -> ColumnElement[bo
         or_(~media_job(), retention_visible(snapshot, observed, Source.kind, now=now, use="media_derived")),
         or_(Job.stage != LINKED_ANALYSIS, retention_visible(snapshot, observed, Source.kind, now=now, use="derived")),
     ).correlate(Job).exists()
-    return and_(allowed, retained)
+    return and_(allowed, retained, operational_visible(snapshot, Job.created_at, now=now))
 
 
 def enqueue_ocr_analysis(db: Session, ref: EvidenceRef, *, now: datetime) -> None:
     enqueue_analysis_update(db, ref, OCR_ANALYSIS, now=now)
 
 
+def retired_job_key(ref: EvidenceRef, stage: str) -> tuple[UUID, UUID, UUID, str]:
+    return ref.scope.workspace_id, ref.scope.source_id, ref.revision_id, stage
+
+
 def enqueue_analysis_update(db: Session, ref: EvidenceRef, stage: str, *, now: datetime) -> None:
     scope = ref.scope
+    retired = db.get(RetiredJobStage, retired_job_key(ref, stage))
     db.execute(insert(Job).values(
         workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
         revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=stage,
-        state="ready", attempts=0, generation=1, available_at=now,
+        state="ready", attempts=0, generation=1 if retired is None else retired.generation + 1,
+        available_at=now, created_at=now,
     ).on_conflict_do_update(
         index_elements=["workspace_id", "source_id", "revision_id", "stage"],
         set_={
-            "generation": Job.generation + 1, "state": "ready", "attempts": 0, "available_at": now,
+            "generation": Job.generation + 1, "state": "ready", "attempts": 0, "available_at": now, "created_at": now,
             "lease_key": None, "lease_until": None, "last_error": None,
         },
     )).close()
 
 
 def enqueue_telegram_photo(db: Session, ref: EvidenceRef, message_id: int, *, now: datetime) -> None:
-    scope = ref.scope
-    db.add(Job(
-        workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
-        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=f"{TELEGRAM_PHOTO_PREFIX}{message_id}",
-        state="ready", attempts=0, available_at=now,
-    ))
+    enqueue_once(db, ref, f"{TELEGRAM_PHOTO_PREFIX}{message_id}", now=now)
 
 
 def enqueue_telegram_pdf(
     db: Session, ref: EvidenceRef, message_id: int, *, now: datetime, analysis: bool = False,
 ) -> None:
-    scope = ref.scope
     prefix = TELEGRAM_PDF_ANALYSIS_PREFIX if analysis else TELEGRAM_PDF_PREFIX
+    enqueue_once(db, ref, f"{prefix}{message_id}", now=now)
+
+
+def enqueue_once(db: Session, ref: EvidenceRef, stage: str, *, now: datetime) -> None:
+    """The caller holds the source lock shared with retention cleanup."""
+    scope = ref.scope
+    if db.get(RetiredJobStage, retired_job_key(ref, stage)) is not None:
+        return
     db.execute(insert(Job).values(
         workspace_id=scope.workspace_id, id=uuid4(), source_id=scope.source_id,
-        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=f"{prefix}{message_id}",
-        state="ready", attempts=0, available_at=now,
+        revision_id=ref.revision_id, policy_ref=scope.policy_ref, stage=stage,
+        state="ready", attempts=0, available_at=now, created_at=now,
     ).on_conflict_do_nothing(index_elements=["workspace_id", "source_id", "revision_id", "stage"])).close()
 
 
@@ -240,12 +248,25 @@ def settle(
     return result is not None
 
 
-def owns_lease(db: Session, lease: Lease) -> bool:
-    return db.scalar(select(Job.id).where(
+def owns_lease(db: Session, lease: Lease, snapshot: JournalSnapshot | None = None, *, now: datetime | None = None) -> bool:
+    timepoint = now if now is not None else datetime.now(UTC)
+    query = select(Job.id).where(
         Job.workspace_id == lease.workspace_id, Job.id == lease.job_id,
         Job.source_id == lease.source_id, Job.revision_id == lease.revision_id, Job.policy_ref == lease.policy_ref,
         Job.stage == lease.stage, Job.generation == lease.generation,
         Job.state == "running", Job.lease_key == lease.token, Job.lease_until > func.clock_timestamp(),
+    )
+    if snapshot is not None:
+        query = query.where(operational_visible(snapshot, Job.created_at, now=timepoint))
+    return db.scalar(query) is not None
+
+
+def job_operation_visible(db: Session, lease: Lease, snapshot: JournalSnapshot, *, now: datetime) -> bool:
+    if not snapshot.retention:
+        return True
+    return db.scalar(select(Job.id).where(
+        Job.workspace_id == lease.workspace_id, Job.id == lease.job_id,
+        operational_visible(snapshot, Job.created_at, now=now),
     )) is not None
 
 

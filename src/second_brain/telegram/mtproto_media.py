@@ -24,6 +24,7 @@ from second_brain.telegram.normalize import (
     SourceRule,
     normalize,
 )
+from second_brain.telegram.scoped_client import media_request_guard
 
 CHUNK_SIZE = 128 * 1024
 DOWNLOAD_SECONDS = 35
@@ -47,6 +48,11 @@ class MediaClient(Protocol):
     def iter_download(
         self, file: object, *, limit: int, request_size: int, file_size: int, dc_id: int,
     ) -> MediaStream: ...
+
+
+async def require_media_access(allowed: Callable[[], Awaitable[bool]], kind: str) -> None:
+    if not await allowed():
+        raise MediaUnavailable(f"{kind}_grant_changed")
 
 
 def photo_size(photo: types.Photo) -> tuple[str, int]:
@@ -76,14 +82,20 @@ class MtprotoMedia:
 
     async def current_publication(
         self, rule: SourceRule, peer: Peer, message_id: int, grouped_id: int | None, kind: str,
+        allowed: Callable[[], Awaitable[bool]],
     ) -> tuple[types.Message, Observation]:
+        async def before_rpc() -> None:
+            await require_media_access(allowed, kind)
+
+        await before_rpc()
         channel = await self.directory.album_channel(rule, peer)
         if rule.role is Role.COLLECTION and rule.owner_id != self.directory.account_id:
             raise DirectoryError("scope_unavailable")
         if rule.topic_id is not None or rule.allowed_authors:
-            found = await self.directory.describe(channel, rule.username)
+            found = await self.directory.describe(channel, rule.username, before_rpc=before_rpc)
             if access_reason(rule, peer.kind, found) is not None:
                 raise DirectoryError("scope_unavailable")
+        await before_rpc()
         response = await self.directory.call(functions.channels.GetMessagesRequest(
             self.directory.input_channel(channel), [types.InputMessageID(message_id)],
         ))
@@ -105,23 +117,29 @@ class MtprotoMedia:
             raise MediaUnavailable(f"{kind}_message_changed")
         return message, observation
 
-    async def current_photo(self, rule: SourceRule, peer: Peer, ref: PhotoReference) -> types.Photo:
-        message, observation = await self.current_publication(rule, peer, ref.message_id, ref.grouped_id, "photo")
+    async def current_photo(
+        self, rule: SourceRule, peer: Peer, ref: PhotoReference, allowed: Callable[[], Awaitable[bool]],
+    ) -> types.Photo:
+        message, observation = await self.current_publication(rule, peer, ref.message_id, ref.grouped_id, "photo", allowed)
         if (
             observation.photo != ref or not isinstance(message.media, types.MessageMediaPhoto)
             or not isinstance(message.media.photo, types.Photo)
         ):
             raise MediaUnavailable("photo_message_changed")
+        await require_media_access(allowed, "photo")
         await self.directory.album_channel(rule, peer)
         return message.media.photo
 
-    async def current_pdf(self, rule: SourceRule, peer: Peer, ref: PdfReference) -> types.Document:
-        message, observation = await self.current_publication(rule, peer, ref.message_id, ref.grouped_id, "pdf")
+    async def current_pdf(
+        self, rule: SourceRule, peer: Peer, ref: PdfReference, allowed: Callable[[], Awaitable[bool]],
+    ) -> types.Document:
+        message, observation = await self.current_publication(rule, peer, ref.message_id, ref.grouped_id, "pdf", allowed)
         if (
             observation.pdf != ref or not isinstance(message.media, types.MessageMediaDocument)
             or not isinstance(message.media.document, types.Document)
         ):
             raise MediaUnavailable("pdf_message_changed")
+        await require_media_access(allowed, "pdf")
         await self.directory.album_channel(rule, peer)
         return message.media.document
 
@@ -130,12 +148,9 @@ class MtprotoMedia:
     ) -> bytearray:
         async with asyncio.timeout(DOWNLOAD_SECONDS):
             for attempt in range(2):
-                if not await allowed():
-                    raise MediaUnavailable("photo_grant_changed")
-                photo = await self.current_photo(rule, peer, ref)
+                photo = await self.current_photo(rule, peer, ref, allowed)
                 thumbnail, expected = photo_size(photo)
-                if not await allowed():
-                    raise MediaUnavailable("photo_grant_changed")
+                await require_media_access(allowed, "photo")
                 try:
                     return await self.download(photo, thumbnail, expected, allowed)
                 except REFERENCE_ERRORS:
@@ -148,11 +163,8 @@ class MtprotoMedia:
     ) -> bytearray:
         async with asyncio.timeout(DOWNLOAD_SECONDS):
             for attempt in range(2):
-                if not await allowed():
-                    raise MediaUnavailable("pdf_grant_changed")
-                document = await self.current_pdf(rule, peer, ref)
-                if not await allowed():
-                    raise MediaUnavailable("pdf_grant_changed")
+                document = await self.current_pdf(rule, peer, ref, allowed)
+                await require_media_access(allowed, "pdf")
                 location = types.InputDocumentFileLocation(
                     document.id, document.access_hash, document.file_reference, "",
                 )
@@ -176,14 +188,22 @@ class MtprotoMedia:
     ) -> bytearray:
         limit = (expected + CHUNK_SIZE - 1) // CHUNK_SIZE
         data = bytearray()
+
+        async def before_rpc() -> None:
+            await require_media_access(allowed, kind)
+
+        prior_guard = media_request_guard.set(before_rpc)
         try:
             stream = self.client.iter_download(
                 location, limit=limit, request_size=CHUNK_SIZE, file_size=expected, dc_id=dc_id,
             )
             try:
-                async for chunk in stream:
-                    if not await allowed():
-                        raise MediaUnavailable(f"{kind}_grant_changed")
+                iterator = aiter(stream)
+                while True:
+                    await require_media_access(allowed, kind)
+                    chunk = await anext(iterator, None)
+                    if chunk is None:
+                        break
                     if len(data) + len(chunk) > expected:
                         raise MediaUnavailable(f"{kind}_size_mismatch")
                     data.extend(chunk)
@@ -209,6 +229,8 @@ class MtprotoMedia:
             raise DirectoryError("unavailable") from None
         except (errors.RPCError, errors.AuthKeyNotFound, errors.TypeNotFoundError, OSError, KeyError, ValueError):
             raise DirectoryError("unavailable") from None
+        finally:
+            media_request_guard.reset(prior_guard)
         if len(data) != expected:
             raise MediaUnavailable(f"{kind}_size_mismatch")
         return data

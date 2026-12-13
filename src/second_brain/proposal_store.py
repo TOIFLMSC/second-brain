@@ -8,7 +8,7 @@ from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from second_brain.analysis.ocr_models import OCRSnapshot
-from second_brain.capture_models import Job, Revision
+from second_brain.capture_models import Job, RetiredJobStage, Revision
 from second_brain.db import Project
 from second_brain.decision_models import (
     Idea,
@@ -62,14 +62,15 @@ def eligible_revision(db: Session, revision: Revision) -> bool:
     if not current_evidence(db, revision.workspace_id, revision.source_id, revision.id):
         return False
     # An out-of-order duplicate can have another prepare job even with identical text.
-    return db.scalar(select(Job.id).join(Revision, and_(
-        Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
-        Revision.id == Job.revision_id, Revision.policy_ref == Job.policy_ref,
-    )).where(
-        Job.workspace_id == revision.workspace_id, Job.source_id == revision.source_id,
-        Job.stage == "prepare", Revision.document_id == revision.document_id,
-        Revision.source_order > revision.source_order,
-    ).limit(1)) is None
+    successor = select(Revision.id).where(
+        Revision.workspace_id == revision.workspace_id, Revision.source_id == revision.source_id,
+        Revision.document_id == revision.document_id, Revision.source_order > revision.source_order,
+    )
+    stages = [select(stage.revision_id).where(
+        stage.workspace_id == Revision.workspace_id, stage.source_id == Revision.source_id,
+        stage.revision_id == Revision.id, stage.stage == "prepare",
+    ).correlate(Revision).exists() for stage in (Job, RetiredJobStage)]
+    return db.scalar(successor.where(or_(*stages)).limit(1)) is None
 
 
 def ocr_superseded(content: type[ProposalContent]) -> ColumnElement[bool]:

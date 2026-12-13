@@ -1,10 +1,13 @@
 """Ground and publish analysis under the existing capture job lease."""
 
 import logging
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, time, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import and_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.budget import record_usage, remaining, reserve
@@ -23,7 +26,12 @@ from second_brain.analysis.linked import linked_observations, links_to_reanalyze
 from second_brain.analysis.ocr_evidence import screenshot_fragments
 from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.analysis.pdf_ocr import PdfOcrPage
-from second_brain.analysis.provider import AnalysisRuntime, ProviderResult
+from second_brain.analysis.provider import (
+    AnalysisRuntime,
+    OpenAIProvider,
+    ProviderResult,
+    SubmissionDenied,
+)
 from second_brain.analysis.revisit import revisit_decision
 from second_brain.capture_models import Capture, Revision, Source
 from second_brain.db import Project, ProjectSnapshot
@@ -40,16 +48,18 @@ from second_brain.jobs import (
     TELEGRAM_PDF_ANALYSIS_PREFIX,
     Lease,
     complete,
+    job_operation_visible,
     owns_lease,
+    retry,
     settle,
     telegram_job_message,
 )
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.proposal_store import ProposalText, eligible_revision, write_proposal
 from second_brain.retention_policy import RetentionUse
-from second_brain.revocation_journal import JournalConfig
-from second_brain.revoke import can_publish
-from second_brain.source_access import current_binding
+from second_brain.revocation_journal import JournalConfig, JournalUnavailable
+from second_brain.revoke import can_publish, checked_journal, evidence_available
+from second_brain.source_access import current_binding, lock_source
 from second_brain.telegram.media_jobs import media_scope
 from second_brain.telegram.models import TelegramBinding, TelegramPdfSnapshot
 
@@ -66,6 +76,13 @@ def analysis_use(request: AnalysisInput) -> RetentionUse:
     if request.ocr_fragments or any(document.snapshot.media_type == PDF_TYPE for document in request.documents):
         return "media_derived"
     return "derived"
+
+
+def live_analysis_lease(db: Session, config: JournalConfig, lease: Lease) -> bool:
+    if not owns_lease(db, lease):
+        return False
+    _, snapshot = checked_journal(db, config, lease.workspace_id)
+    return job_operation_visible(db, lease, snapshot, now=datetime.now(UTC))
 
 
 def defer_paused_linked_update(db: Session, lease: Lease, automatic: bool) -> bool:
@@ -260,7 +277,7 @@ def analyze_lease(
     native_generation: int | None = None
     native_documents: tuple[FetchedDocument, ...] = ()
     with factory.begin() as db:
-        if not owns_lease(db, lease):
+        if not live_analysis_lease(db, config, lease):
             return
         if not can_analyze(
             db, config, evidence, use="media_derived" if native_pdf or lease.stage == OCR_ANALYSIS else "derived",
@@ -355,17 +372,24 @@ def analyze_lease(
         linked_batch = {document.requested_url for document in selected}
         request = inline.with_documents(selected, allow_pdf_ocr=allow_pdf_ocr)
     if fetch_documents and runtime.fetcher is not None:
-        def capture_still_readable() -> bool:
+        def capture_still_readable(*, use: RetentionUse = "derived") -> bool:
             with factory.begin() as db:
-                if not can_analyze(db, config, evidence):
+                lock_source(db, lease.workspace_id, lease.source_id)
+                if not current_binding(db, evidence.scope):
                     return False
                 current = db.get(Revision, revision_key)
-                return current is not None and eligible_revision(db, current) and owns_lease(db, lease)
+                if current is None or not eligible_revision(db, current):
+                    return False
+                _, snapshot = checked_journal(db, config, lease.workspace_id)
+                return evidence_available(
+                    db, snapshot, [evidence], AccessMode.ANALYZE, now=datetime.now(UTC), use=use,
+                ) and owns_lease(db, lease, snapshot)
 
         urls = runtime.fetcher.note_urls(body)
         fetched = runtime.fetcher.collect_urls(
             (url for url in urls if url not in observations), capture_still_readable,
             source_id=lease.source_id,
+            pdf_allowed=lambda: capture_still_readable(use="media_derived"),
         )
         snapshots = saved_documents | {item.requested_url: item for item in fetched}
         request = request.with_documents(tuple(snapshots[url] for url in urls if url in snapshots),
@@ -428,7 +452,7 @@ def analyze_lease(
                 return
         same_projects = confirmed_projects(db, lease) == request.projects
         granted = can_analyze(db, config, evidence, use=analysis_use(request))
-        lease_current = owns_lease(db, lease)
+        lease_current = live_analysis_lease(db, config, lease)
         if not lease_current or not granted or not same_projects:
             if reservation is not None:
                 record_usage(db, reservation, 0)
@@ -440,16 +464,71 @@ def analyze_lease(
 
     if reservation is not None and reservation.warn:
         logger.warning("Analysis has reserved 80 percent of its daily token budget")
-    result = runtime.provider.analyze(request)
+
+    @contextmanager
+    def permit_submission() -> Iterator[None]:
+        with factory.begin() as db, ExitStack() as stack:
+            try:
+                lock_source(db, scope.workspace_id, scope.source_id)
+                db.execute(select(Project.id).where(
+                    Project.workspace_id == lease.workspace_id, Project.id.in_([project.id for project in request.projects]),
+                ).order_by(Project.id).with_for_update()).all()
+                journal, snapshot = checked_journal(db, config, scope.workspace_id)
+                stack.enter_context(journal.guard_epoch(snapshot.epoch))
+                binding = db.get(TelegramBinding, (scope.workspace_id, scope.source_id), populate_existing=True)
+                if binding is not None and (
+                    binding.policy_ref != scope.policy_ref
+                    or (automatic or native_generation is not None) and binding.paused
+                    or native_generation is not None and binding.generation != native_generation
+                ):
+                    raise SubmissionDenied("scope_changed")
+                revision = db.get(Revision, revision_key)
+                if revision is None or not eligible_revision(db, revision):
+                    raise SubmissionDenied("edition_changed")
+                if confirmed_projects(db, lease) != request.projects:
+                    raise SubmissionDenied("project_changed")
+                if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
+                    raise SubmissionDenied("linked_evidence_changed")
+                if not evidence_available(
+                    db, snapshot, [evidence], AccessMode.ANALYZE, now=datetime.now(UTC), use=analysis_use(request),
+                ):
+                    raise SubmissionDenied("grant_unavailable")
+                if not owns_lease(db, lease, snapshot, now=datetime.now(UTC)):
+                    raise SubmissionDenied("lease_expired")
+            except JournalUnavailable:
+                raise SubmissionDenied("journal_unavailable") from None
+            except OperationalError:
+                raise SubmissionDenied("submission_unavailable") from None
+            yield
+
+    try:
+        if isinstance(runtime.provider, OpenAIProvider):
+            result = runtime.provider.analyze(request, permit=permit_submission)
+        else:
+            result = runtime.provider.analyze(request)
+    except SubmissionDenied as error:
+        reason = str(error)
+        with factory.begin() as db:
+            if reservation is not None:
+                record_usage(db, reservation, 0)
+            if reason in ("grant_unavailable", "analysis_invalid"):
+                settle(db, lease, state="failed", reason=reason)
+            elif reason == "connection_unavailable":
+                retry(db, lease)
+            elif reason == "edition_changed":
+                complete(db, lease)
+            elif reason != "lease_expired":
+                settle(db, lease, state="ready", reason=reason, delay=timedelta(seconds=5), refund_attempt=True)
+        return
     if reservation is not None and result.used_tokens is not None:
         with factory.begin() as db:
             record_usage(db, reservation, result.used_tokens)
     drafts = verify_output(request, result.output)
 
     with factory.begin() as db:
-        if not owns_lease(db, lease):
+        if not live_analysis_lease(db, config, lease):
             return
-        if not can_analyze(db, config, evidence, use=analysis_use(request)):
+        if not can_analyze(db, config, evidence, use=analysis_use(request)) or not live_analysis_lease(db, config, lease):
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         if defer_paused_linked_update(db, lease, automatic):
@@ -473,6 +552,8 @@ def analyze_lease(
             return
         if request.documents and not native_pdf and not documents_still_current(db, evidence, observations):
             postpone_linked_change(db, lease)
+            return
+        if not live_analysis_lease(db, config, lease):
             return
         settled = settle_linked_batch(db, lease, evidence, pending, linked_batch) if linked_update else complete(db, lease)
         if settled:

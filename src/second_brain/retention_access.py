@@ -4,14 +4,40 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, false, func, or_, select, true
+from sqlalchemy import (
+    ColumnElement,
+    SQLColumnExpression,
+    and_,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+)
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
 from second_brain.capture_models import Document, RetiredPosition, Revision, Source
 from second_brain.decision_models import ProposalContent, ProposalDocument, ProposalFragment
 from second_brain.policy import CaptureScope, EvidenceRef
-from second_brain.retention_policy import MaterialKind, RetentionUse
+from second_brain.retention_policy import MaterialKind, RetentionUse, deadline, expired
 from second_brain.revocation_journal import JournalSnapshot
+
+
+def operational_visible(
+    snapshot: JournalSnapshot, created_at: ColumnElement[datetime] | InstrumentedAttribute[datetime]
+    | InstrumentedAttribute[datetime | None], *, now: datetime,
+) -> ColumnElement[bool]:
+    return retention_visible(snapshot, created_at, literal("manual"), now=now, use="operations")
+
+
+def operational_deadline(snapshot: JournalSnapshot, created_at: datetime, current_deadline: datetime) -> datetime:
+    until = deadline(snapshot.retention, created_at, "manual", "operations")
+    return min(current_deadline, until) if until is not None else current_deadline
+
+
+def operational_expired(snapshot: JournalSnapshot, created_at: datetime, *, now: datetime) -> bool:
+    return expired(snapshot.retention, created_at, "manual", "operations", now=now)
 
 
 def positions_after(
@@ -47,7 +73,7 @@ def retention_observed(
 
 def retention_visible(
     snapshot: JournalSnapshot,
-    observed_at: ColumnElement[datetime] | InstrumentedAttribute[datetime],
+    observed_at: ColumnElement[datetime] | InstrumentedAttribute[datetime] | InstrumentedAttribute[datetime | None],
     source_kind: ColumnElement[str] | InstrumentedAttribute[str],
     *,
     now: datetime,

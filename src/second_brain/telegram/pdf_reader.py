@@ -137,7 +137,7 @@ class TelegramPdfReader:
                 raise MediaUnavailable("pdf_grant_changed")
             if result is None:
                 raise MediaUnavailable("pdf_scan_unavailable" if scanner is not None else "pdf_text_unavailable")
-            await asyncio.wait_for(self.transport.current_pdf(target.scope.rule, target.scope.peer, target.pdf), 15)
+            await asyncio.wait_for(self.transport.current_pdf(target.scope.rule, target.scope.peer, target.pdf, allowed), 15)
             await asyncio.to_thread(self.save, lease, target, result, fetched_at)
         except MediaUnavailable as exc:
             await asyncio.to_thread(self.fail, lease, str(exc))

@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -267,9 +268,27 @@ class Job(Base):
     state: Mapped[str] = mapped_column(String(16))
     attempts: Mapped[int]
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.clock_timestamp())
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_key: Mapped[UUID | None]
     last_error: Mapped[str | None] = mapped_column(String(32))
+
+
+class RetiredJobStage(Base):
+    __tablename__ = "capture_retired_job_stages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "revision_id"],
+            ["capture_revisions.workspace_id", "capture_revisions.source_id", "capture_revisions.id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True)
+    stage: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation: Mapped[int] = mapped_column(BigInteger)
 
 
 class ManualCaptureBinding(Base):

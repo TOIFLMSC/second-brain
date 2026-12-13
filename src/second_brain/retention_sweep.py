@@ -32,6 +32,7 @@ from second_brain.capture_models import (
     Document,
     Job,
     RetiredDelivery,
+    RetiredJobStage,
     RetiredPosition,
     Revision,
     Source,
@@ -43,7 +44,18 @@ from second_brain.decision_models import (
     ProposalDocument,
 )
 from second_brain.jobs import LINKED_ANALYSIS, media_job
-from second_brain.retention_access import proposal_uses_media, retention_observed, retention_visible
+from second_brain.operational_sweep import (
+    operation_bots,
+    sweep_bot_actions,
+    sweep_local_operations,
+    sweep_operational_records,
+)
+from second_brain.retention_access import (
+    operational_visible,
+    proposal_uses_media,
+    retention_observed,
+    retention_visible,
+)
 from second_brain.retention_policy import RemovalKey, RemovalKind, RetentionUse
 from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
 from second_brain.revoke import checked_journal, record_retention_receipts, trusted_snapshot
@@ -294,11 +306,23 @@ def sweep_source(db: Session, source: Source, snapshot: JournalSnapshot, *, now:
     media_derived = expired_revisions(source, snapshot, "media_derived", now)
     workspace_id, source_id = source.workspace_id, source.id
     retire_proposals(db, source, derived, media)
-    db.execute(delete(Job).where(
+    retired_jobs = (
         Job.workspace_id == workspace_id, Job.source_id == source_id,
-        or_(and_(Job.revision_id.in_(media_derived), media_job()),
+        or_(~operational_visible(snapshot, Job.created_at, now=now),
+            and_(Job.revision_id.in_(media_derived), media_job()),
             and_(Job.revision_id.in_(derived), Job.stage == LINKED_ANALYSIS)),
+    )
+    stages = insert(RetiredJobStage).from_select(
+        ["workspace_id", "source_id", "revision_id", "stage", "generation"],
+        select(Job.workspace_id, Job.source_id, Job.revision_id, Job.stage, Job.generation).where(
+            *retired_jobs, Job.revision_id.not_in(material),
+        ),
+    )
+    db.execute(stages.on_conflict_do_update(
+        index_elements=["workspace_id", "source_id", "revision_id", "stage"],
+        set_={"generation": func.greatest(RetiredJobStage.generation, stages.excluded.generation)},
     )).close()
+    db.execute(delete(Job).where(*retired_jobs)).close()
     db.execute(delete(LinkedRecheck).where(
         LinkedRecheck.workspace_id == workspace_id, LinkedRecheck.source_id == source_id,
         or_(LinkedRecheck.revision_id.in_(derived), and_(
@@ -366,6 +390,12 @@ def sweep_local(factory: sessionmaker[Session], config: JournalConfig, workspace
             skipped += 1
         else:
             retired += count
+    try:
+        sweep_local_operations(factory, config, workspace_id, datetime.now(UTC))
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) not in {"55P03", "57014", "40P01", "40001"}:
+            raise
+        skipped += 1
     return retired, skipped
 
 
@@ -403,3 +433,7 @@ def sweep_recovered(db: Session, journal: Journal, snapshot: JournalSnapshot) ->
         lock_source(db, source.workspace_id, source.id)
         restore_positions(db, source, snapshot)
         sweep_source(db, source, snapshot, now=now)
+    # Recovery runs on an isolated database, with no competing bot or reader.
+    sweep_operational_records(db, journal.workspace_id, snapshot, now)
+    for bot_id in operation_bots(db, journal.workspace_id):
+        sweep_bot_actions(db, journal.workspace_id, bot_id, snapshot, now)

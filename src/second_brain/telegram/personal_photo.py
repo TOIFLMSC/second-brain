@@ -24,15 +24,15 @@ from second_brain.db import Project
 from second_brain.inbox import ManualCapture, lock_manual_request, manual_scope, save_manual_capture
 from second_brain.policy import CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
-from second_brain.telegram.bot import UPDATE_HISTORY, BotMessage, BotUpdate, mark_update
+from second_brain.telegram.bot import BotMessage, BotUpdate, mark_update, update_seen
 from second_brain.telegram.bot_config import BotConfig
-from second_brain.telegram.bot_models import PersonalBotUpdate
 from second_brain.telegram.delivery import BotSendUnknown, SendCard
 from second_brain.telegram.interactions import (
     CardContext,
     Effect,
     Interaction,
     context_available,
+    expires_with_policy,
     input_origin,
     input_request_id,
     load_context,
@@ -109,13 +109,16 @@ def authorize_photo(
         return Interaction()
     context = load_context(db, config, delivery, action.version)
     now = datetime.now(UTC)
-    if context is None or action.expires_at <= now or not context_available(db, context, now, scope):
+    if context is None or not context_available(db, context, now, scope):
+        return Interaction()
+    expires_at = expires_with_policy(context, action)
+    if expires_at <= now:
         return Interaction()
     target = PhotoTarget(delivery.id, action.version, action.id, request_id, scope, context.idea.project_id, context.epoch)
     project = db.get(Project, (workspace_id, context.idea.project_id))
     if project is None or project.archived_at is not None:
         return target.effect("photo_archived")
-    return AuthorizedPhoto(target, context, action.expires_at)
+    return AuthorizedPhoto(target, context, expires_at)
 
 
 def save_photo(
@@ -147,8 +150,7 @@ def process_photo_reply(
         return Interaction()
 
     def was_unseen(db: Session) -> bool:
-        seen = db.get(PersonalBotUpdate, (workspace_id, bot.bot_id, update.update_id))
-        return seen is None or seen.received_at <= datetime.now(UTC) - UPDATE_HISTORY
+        return not update_seen(db, workspace_id, bot.bot_id, update.update_id, datetime.now(UTC))
 
     target: PhotoTarget | None = None
 

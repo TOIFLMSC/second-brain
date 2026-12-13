@@ -183,7 +183,8 @@ def inspect_database(
                     AND NOT EXISTS (
                         SELECT 1 FROM unnest(ARRAY[
                             'public.retention_approval_receipts', 'public.retention_sweep_receipts',
-                            'public.capture_retired_positions', 'public.capture_retired_deliveries'
+                            'public.capture_retired_positions', 'public.capture_retired_deliveries',
+                            'public.capture_retired_job_stages'
                         ]) AS tables(name)
                         WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
                            OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')

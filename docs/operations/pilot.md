@@ -20,7 +20,7 @@ Keep the selection file under `.local`. Populate it from the actual workspace, t
 }
 ```
 
-The checked runtime database uses the restricted API role and the current migrations. Run the existing runtime grant tool after upgrading. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. The owner must separately confirm the permissions for the actual source and processing operations, including any external model use. Consult the current platform terms before granting those permissions. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
+The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. The owner must separately confirm the permissions for the actual source and processing operations, including any external model use. Consult the current platform terms before granting those permissions. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
 
 The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
 
@@ -45,7 +45,9 @@ uv run --frozen python -m second_brain.retention sweep --interval-seconds <appro
 
 Each pass uses the current approved policy. It defers a busy source to a later pass and reports aggregate counts. It removes expired material and dependent evidence, then preserves opaque replay markers so older imports cannot recreate it. Independent decision receipts and delivery state remain available according to their existing access rules. An album edition keeps the earliest observation time of its included members. For earlier albums whose member observation times were unavailable, migration uses the earliest recorded observation of their document.
 
-The restore procedure reapplies approvals and cleanup before the restored database becomes available. Operational metadata and the remaining external processing checks are still part of the B4 gate for complete enforcement.
+The operational lifetime starts at creation for tasks, invitations, and drafts. Retrying a failed task or continuing a draft keeps that start time. Cleanup removes expired records and closes an expired waiting delivery. While the underlying revision remains, a record of each retired task stage prevents replay and keeps the generation number for a newly observed OCR or linked change. A delivery receipt keeps its original identifier and outcome to prevent a second send after an uncertain acknowledgment. Telegram update receipts expire according to the policy. Their hashed replay keys remain through the bot's two-day replay window. Daily token counters stay active through the end of their UTC day. Linked rechecks keep their schedule and discard expired diagnostic results.
+
+The restore procedure reapplies approvals and cleanup before the restored database becomes available. The B4 gate still requires the approved live configuration and its acceptance checks.
 
 ## Prove recovery and run the check
 

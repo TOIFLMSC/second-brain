@@ -18,6 +18,8 @@ The worker's ordinary local preparation remains available with no provider confi
 
 Enabling the provider authorizes transmission of approved source text and the current confirmed project names, questions, goals and constraints. The worker also requires a current analyze grant. It keeps the origin URL local and masks links and detected credentials in the submitted text. The API request uses `store=false` and supplies no tools. [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
+The worker checks the lease, grant, retention, and project snapshots again after it builds the exact request. It holds the source and journal guards through response headers and releases them before reading the response body. A request blocked before submission returns its full token reservation.
+
 The local allocation reserves twenty percent for manually selected captures from manual sources. The worker reserves an estimate before each request and reconciles it with reported usage when available. It retains the reservation if the outcome is unknown. This allocation tracks tokens locally. API billing follows the provider's [pricing](https://openai.com/api/pricing/).
 
 Run `uv run --frozen python -m second_brain.worker` to process the queue or add `--once` to process one available job. Previously completed preparation jobs do not replay automatically after enabling analysis.
@@ -27,6 +29,8 @@ Run `uv run --frozen python -m second_brain.worker` to process the queue or add 
 Leave the document host list empty to analyze captured text alone. Populate it with hosts serving content whose public retrieval and processing you have approved. The worker considers up to two explicit links in a permitted note. Links and redirects use HTTPS on port 443, match an approved hostname exactly, and carry no query, credentials or cookies. It checks all resolved addresses and connects directly to a checked public address with TLS verification for the approved hostname. Every redirect repeats the checks. The worker uses at most two redirects per document and an eight-second total network deadline. [HTTPX connection extensions](https://www.python-httpx.org/advanced/extensions/)
 
 The worker accepts uncompressed UTF-8 HTML, plain text and Markdown, up to 128 KiB per response and 16,000 extracted characters. If the note alone exceeds the available daily budget, the worker skips retrieval. If the full request exceeds capacity after retrieval, it falls back to the note when the note fits. Link URLs remain local and the same model input masking applies to extracted text.
+
+The fetcher checks authorization before each network hop and body read. For a PDF response it also checks the media lifetime after identifying the response type and before reading its body.
 
 During initial analysis, the worker saves the extracted text only when a published proposal cites that document. Each citation's offsets identify positions in the note or, when `document_ordinal` is set, in the snapshot returned by `GET /ideas/{idea_id}/documents/{ordinal}?version={version}`. The owner must have access to the proposal. Each snapshot includes its final URL, retrieval time and SHA-256 digest of the stored UTF-8 text. Revoking or deleting the underlying capture also deletes its snapshots. A schema downgrade is blocked while document evidence exists.
 

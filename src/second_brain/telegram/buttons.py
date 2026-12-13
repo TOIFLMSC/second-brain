@@ -25,6 +25,7 @@ def action_button(
         version=version if version is not None else draft.version if draft else delivery.version,
         draft_id=draft.id if draft else None, step=draft.step if draft else None, choice=choice,
         expires_at=draft.expires_at if draft else now + ttl,
+        created_at=now,
     ))
     return {"text": label, "callback_data": action_id.hex}
 

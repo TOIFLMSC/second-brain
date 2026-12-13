@@ -12,7 +12,7 @@ from second_brain.analysis.processor import analyze_lease
 from second_brain.analysis.provider import AnalysisRuntime, ProviderUnavailable
 from second_brain.analysis.recheck import RecheckRuntime, run_recheck_once
 from second_brain.db import Owner
-from second_brain.jobs import LOCAL_PREPARATION, Lease, claim, complete, retry, settle
+from second_brain.jobs import LOCAL_PREPARATION, Lease, claim, complete, owns_lease, retry, settle
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import can_publish, checked_journal
@@ -28,7 +28,9 @@ def prepare(factory: sessionmaker[Session], lease: Lease, config: JournalConfig 
             settle(db, lease, state="failed", reason="grant_unavailable")
             return
         # A4 only verifies that a permitted revision exists. Analysis is a later stage.
-        complete(db, lease)
+        _, snapshot = checked_journal(db, config, lease.workspace_id)
+        if owns_lease(db, lease, snapshot):
+            complete(db, lease)
 
 
 def run_once(

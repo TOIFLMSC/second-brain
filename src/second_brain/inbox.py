@@ -36,6 +36,7 @@ from second_brain.proposal_store import (
 )
 from second_brain.retention_access import (
     evidence_retained,
+    operational_visible,
     positions_after,
     proposal_uses_media,
     retention_observed,
@@ -265,6 +266,7 @@ def capture_view(
                 Job.source_id == row.source_id,
                 Job.policy_ref == row.policy_ref,
                 Job.stage.in_(PREPARATION_STAGES),
+                operational_visible(snapshot, Job.created_at, now=now),
                 Revision.document_id == row.document_id,
                 Revision.source_order <= row.source_order,
                 Revision.digest == evidence.digest,
@@ -489,6 +491,7 @@ def inbox_candidates(
     scheduled = select(Job.id).where(
         Job.workspace_id == workspace_id, Job.source_id == latest.c.source_id,
         Job.revision_id == latest.c.revision_id, Job.stage.in_(PREPARATION_STAGES),
+        operational_visible(snapshot, Job.created_at, now=now),
     ).correlate(latest).exists()
     changed_after_proposal = select(later_evidence.id).where(
         later_evidence.workspace_id == workspace_id,
