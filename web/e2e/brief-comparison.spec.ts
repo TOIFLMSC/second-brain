@@ -68,6 +68,58 @@ test("keeps the modes blind and reconciles a lost comparison rating", async ({ p
   await expect(page.getByRole("heading", { name: "Результаты пилота" })).toBeFocused();
   await expect(page.getByText("Продлить сравнение", { exact: true })).toBeVisible();
   await expect(page.locator(".pilot-stats").getByText("Ничьи", { exact: true }).locator("..")).toContainText("1 из 1");
+
+  const alternate = new Date(Date.parse(`${day}T00:00:00Z`) - 2 * 86_400_000).toISOString().slice(0, 10);
+  const ordinaryRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/brief" && url.searchParams.get("day") === alternate) ordinaryRequests.push(url.href);
+  });
+  const date = page.getByLabel("День сравнения");
+  const openDate = page.getByRole("button", { name: "Открыть день" });
+  const closedLimit = await date.getAttribute("max");
+  expect(closedLimit).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  const notClosed = new Date(Date.parse(`${closedLimit}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  await date.fill(notClosed);
+  await openDate.click();
+  expect(await date.evaluate((input: HTMLInputElement) => input.validity.rangeOverflow)).toBe(true);
+  await expect(page.getByRole("heading", { name: "Оценка сохранена" })).toBeVisible();
+
+  await date.fill(alternate);
+  await date.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`day=${alternate}&returnDay=${day}$`));
+  await expect(page.getByRole("heading", { name: "Сравнение обзоров" })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Сравнение за день ещё не подготовлено" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Оценка сохранена" })).toHaveCount(0);
+  await page.reload();
+  await expect(date).toHaveValue(alternate);
   await page.getByRole("link", { name: "К обзору" }).click();
   await expect(page.getByLabel("День обзора")).toHaveValue(day);
+
+  await opener.click();
+  await expect(page.getByRole("heading", { name: "Оценка сохранена" })).toBeVisible();
+  await date.fill(alternate);
+  await openDate.click();
+  await expect(page.getByRole("heading", { name: "Сравнение за день ещё не подготовлено" })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByLabel("День обзора")).toHaveValue(day);
+  await expect(opener).toBeFocused();
+  expect(ordinaryRequests).toEqual([]);
+
+  const directEntryRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/brief" && url.searchParams.get("day") === day) directEntryRequests.push(url.href);
+  });
+  await page.goto(`/?view=brief-comparison&day=${day}`);
+  await expect(page.getByRole("heading", { name: "Оценка сохранена" })).toBeVisible();
+  await date.fill(alternate);
+  await openDate.click();
+  await expect(page.getByRole("heading", { name: "Сравнение за день ещё не подготовлено" })).toBeVisible();
+  await date.fill(day);
+  await openDate.click();
+  await page.getByRole("link", { name: "К обзору" }).click();
+  await expect(page.getByLabel("День обзора")).toHaveValue(notClosed);
+  expect(directEntryRequests).toEqual([]);
+  expect(ordinaryRequests).toEqual([]);
 });

@@ -49,6 +49,12 @@ def comparison_web_origin(value: str) -> str:
     return f"https://{origin.netloc}"
 
 
+def resolve_comparison_origin(origin: str | None, local_comparison: bool) -> str | None:
+    if local_comparison and origin is not None:
+        raise ValueError("Select one comparison delivery mode")
+    return comparison_web_origin(origin) if origin is not None else None
+
+
 def compact_line(value: str, limit: int) -> str:
     line = " ".join(value.split())
     line = "".join(char for char in line if not category(char).startswith("C"))
@@ -90,9 +96,9 @@ def dispatch_brief(
     factory: sessionmaker[Session], journal_config: JournalConfig | None, workspace: UUID, bot: BotConfig,
     poll: PollWindow, send: SendBrief, *, require_worker: Callable[[], None], clock: Callable[[], datetime],
     check_window: Callable[[], None] | None = None,
-    comparison_origin: str | None = None,
+    comparison_origin: str | None = None, local_comparison: bool = False,
 ) -> None:
-    origin = comparison_web_origin(comparison_origin) if comparison_origin is not None else None
+    origin = resolve_comparison_origin(comparison_origin, local_comparison)
     require_worker()
     with factory.begin() as db:
         day = reserve_window(db, workspace, bot, poll)
@@ -100,6 +106,7 @@ def dispatch_brief(
         _send_reserved_brief(
             factory, journal_config, workspace, bot, day, send,
             require_worker=require_worker, clock=clock, check_window=check_window, comparison_origin=origin,
+            comparison=origin is not None or local_comparison,
         )
 
 
@@ -134,11 +141,11 @@ def prepare_comparison_before_send(
 def _send_reserved_brief(
     factory: sessionmaker[Session], journal_config: JournalConfig | None, workspace: UUID, bot: BotConfig,
     day: date, send: SendBrief, *, require_worker: Callable[[], None], clock: Callable[[], datetime],
-    check_window: Callable[[], None] | None, comparison_origin: str | None,
+    check_window: Callable[[], None] | None, comparison_origin: str | None, comparison: bool,
 ) -> None:
     body_started = False
     try:
-        if comparison_origin is not None:
+        if comparison:
             prepare_comparison_before_send(factory, journal_config, workspace, bot, day, clock, require_worker)
         with factory.begin() as db:
             link = confirmed(lock_link(db, workspace, bot), bot)
@@ -149,7 +156,7 @@ def _send_reserved_brief(
                 or link is None or link.chat_id is None or not pairing_matches(schedule, link)
             ):
                 raise RunUnavailable("The scheduled recipient changed")
-            scopes = delivery_scopes(db, workspace) if comparison_origin is None else set()
+            scopes = set() if comparison else delivery_scopes(db, workspace)
             run = db.get(BriefRun, (workspace, day), with_for_update=True)
             if run is None or run.state != "unknown":
                 return
@@ -163,7 +170,7 @@ def _send_reserved_brief(
             view = None
             expiry = None
             expected_feedback = None
-            if comparison_origin is not None:
+            if comparison:
                 pair = db.get(PilotComparison, (workspace, day))
                 if pair is None:
                     raise RunUnavailable("The scheduled comparison is not saved")
@@ -207,9 +214,16 @@ def _send_reserved_brief(
 
             with journal.guard_epoch(snapshot.epoch):
                 require_current()
-                if pair is not None and comparison_origin is not None:
+                if pair is not None:
                     run.coverage_complete = pair.coverage_complete
-                    message = f"Second Brain · Сравнение обзоров\n{comparison_origin}/?view=brief-comparison&day={day.isoformat()}"
+                    title = "Second Brain · Сравнение обзоров"
+                    if comparison_origin is not None:
+                        message = f"{title}\n{comparison_origin}/?view=brief-comparison&day={day.isoformat()}"
+                    else:
+                        message = (
+                            f"{title}\nДень сравнения · {day:%d.%m.%Y}\n"
+                            "На компьютере откройте «Сегодня» → «Сравнить обзоры» и выберите указанный день."
+                        )
                 elif view is not None:
                     run.coverage_complete = view.coverage_complete
                     if not view.cards:

@@ -14,9 +14,14 @@ Before starting the measured schedule, inspect a closed day under **Сегодн
 
 A fully covered day with no eligible cards is quiet. To rehearse the rating flow, use a synthetic workspace with a closed day, eligible findings and a confirmed project passport. Confirm that both variants have cards, that the saved rating remains available after reload and that the report includes it. `POST /brief/comparisons/{day}` can select an explicit set through `source_ids`. The first preparation freezes that day's comparison. If a rehearsal pair was created in the live workspace, use an explicit `start` in the report API for the measured period.
 
-## Private daily link
+## Private daily reminder
 
-Set `SECOND_BRAIN_COMPARISON_WEB_ORIGIN` for the regular personal bot poller only when the authenticated Web app is reachable at that HTTPS origin. Use the origin without a path. The existing private schedule then sends one comparison link for each released window. It reserves the same window that would otherwise deliver the ordinary brief. The message carries the review date and no card content. Acknowledged delivery time is saved after Telegram confirms the private message. Source and bot permissions are configured separately.
+Choose one setting for the regular personal bot poller:
+
+- `SECOND_BRAIN_COMPARISON_WEB_ORIGIN` enables one private comparison link per released window. Use the HTTPS origin, without a path, of the authenticated Web app.
+- `SECOND_BRAIN_COMPARISON_LOCAL=1` enables one private reminder with the review date for a loopback-only Web app. On the host computer, open **Сегодня → Сравнить обзоры**, enter the reminder date in **День сравнения**, and select **Открыть день**. Choose the date inside the comparison to keep the ordinary review for that day out of the rating path.
+
+Both modes save the blinded pair before sending, use the existing schedule and send only one message without card content. The recorded delivery time comes from the acknowledged private send. If both settings are empty, the normal daily brief continues. The poller rejects a configuration that enables both modes. Source and bot permissions are configured separately.
 
 The comparison excludes local-only captures and uses public sources already registered in the owner's workspace. A local fixture can exercise the entire Web path without an authorized Telegram session. Production comparisons have no sample data or simulated ratings.
 

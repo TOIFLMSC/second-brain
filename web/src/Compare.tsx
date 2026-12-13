@@ -3,6 +3,7 @@ import { ApiError, dateLabel } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
 
+const moscowDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow" });
 const dimensions = [
   ["novelty", "Новизна"], ["correctness", "Верность"],
   ["relevance", "Связь с проектом"], ["actionable", "Возможность действия"],
@@ -340,15 +341,19 @@ function PilotDetails({ endpoint, day }: { endpoint: string; day: string }) {
 }
 
 export function PilotComparison({ query }: { query: URLSearchParams }) {
-  const day = query.get("day") ?? "";
+  const today = moscowDay.format(new Date());
+  const latestClosed = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  const day = query.get("day") || latestClosed;
+  const returnDay = query.get("returnDay");
+  const project = query.get("project");
   const endpoint = `/brief/comparisons/${encodeURIComponent(day)}`;
   const result = useLoad<Comparison>(endpoint, true);
   const mutate = useMutation();
-  const { back } = useNavigation();
+  const { back, go } = useNavigation();
   const [error, setError] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
   const refresh = result.retry;
-  const destination = locationFor("today", { day: query.get("returnDay") ?? day, project: query.get("project") });
+  const destination = locationFor("today", { day: returnDay, project });
   useEffect(() => {
     const check = () => { if (document.visibilityState === "visible") refresh(); };
     const timer = window.setInterval(check, 15_000);
@@ -364,6 +369,19 @@ export function PilotComparison({ query }: { query: URLSearchParams }) {
       if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault(); back(destination, "today");
     }}>К обзору</Link></div>
+    <form className="form comparison-date" onSubmit={(event) => {
+      event.preventDefault();
+      const selected = new FormData(event.currentTarget).get("day");
+      if (typeof selected === "string" && selected && selected !== day && selected <= latestClosed) {
+        go(locationFor("brief-comparison", { day: selected, returnDay, project }), true);
+      }
+    }}>
+      <div className="field">
+        <label htmlFor="comparison-day">День сравнения</label>
+        <input id="comparison-day" name="day" type="date" defaultValue={day} max={latestClosed} required />
+      </div>
+      <button className="button secondary" type="submit">Открыть день</button>
+    </form>
     {result.state === "loading" && <Notice>Загружаем сравнение…</Notice>}
     {missing && <section className="stack" data-page-ready>
       <h2>Сравнение за день ещё не подготовлено</h2>
