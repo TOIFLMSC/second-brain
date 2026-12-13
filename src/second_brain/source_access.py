@@ -1,11 +1,13 @@
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID, uuid5
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import Select, or_, select, text
 from sqlalchemy.orm import Session
 
 from second_brain.capture_models import Grant, PilotSourceGrant, Source
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant
+from second_brain.revocation_journal import JournalSnapshot
 from second_brain.telegram.models import TelegramBinding
 
 
@@ -13,6 +15,17 @@ from second_brain.telegram.models import TelegramBinding
 class PilotIntake:
     message_id: int
     approval_digest: str
+
+
+def manual_analysis_grants(
+    workspace: UUID, snapshot: JournalSnapshot, now: datetime, *, before: datetime | None = None,
+) -> Select[tuple[Grant]]:
+    return select(Grant).join(Source, (Source.workspace_id == Grant.workspace_id) & (Source.id == Grant.source_id)).where(
+        Grant.workspace_id == workspace, Source.kind == "manual", Source.enabled, Source.is_public,
+        Grant.mode == AccessMode.ANALYZE.value, Grant.revoked_at.is_(None), Grant.expires_at > now,
+        Grant.starts_at <= now if before is None else Grant.starts_at < before,
+        Grant.source_id.not_in({entry.source_id for entry in snapshot.entries} | snapshot.scope_denials),
+    )
 
 
 def pilot_restriction(db: Session, binding: TelegramBinding) -> PilotSourceGrant | None:
