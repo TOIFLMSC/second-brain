@@ -50,6 +50,7 @@ button { cursor: pointer; }
 .search-status:not(:empty) { margin-top: .9rem; }
 .search-results { margin-top: .6rem; }
 .workspace { max-width: 1440px; margin: auto; padding: 32px 42px 44px; }
+.workspace:has(.analysis-reading) { container: analysis-workspace / inline-size; }
 header.page {
   display: flex; align-items: baseline; justify-content: space-between;
   gap: 18px; margin-bottom: 24px;
@@ -123,6 +124,18 @@ h3 { font-size: 1rem; }
 .batch-comparison.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .batch-comparison > section { border-top: 2px solid var(--accent); padding-top: 10px; }
 .batch-history > li { padding: 8px 0 12px; }
+.batch-analysis-details dt { font-weight: 650; margin-top: 12px; }
+.batch-analysis-details dd { margin: 3px 0 0; }
+.batch-citations { padding-inline-start: 1.25rem; }
+.batch-citations > li { margin-bottom: .8rem; }
+.batch-citations blockquote { margin: 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--rule); }
+.batch-citations a { display: inline-flex; align-items: center; min-block-size: 32px; }
+@container analysis-workspace (width < 34rem) {
+  .split.analysis-reading { grid-template-columns: minmax(0, 1fr); }
+  .analysis-reading .inbox-list { display: none; }
+  .analysis-reading .case { border-left: none; padding-inline: 16px; }
+  .analysis-reading .mobile-back { display: block; }
+}
 @media (max-width: 760px) {
   .batch-comparison.two { grid-template-columns: minmax(0, 1fr); }
 }

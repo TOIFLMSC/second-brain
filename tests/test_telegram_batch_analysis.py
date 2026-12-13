@@ -1,6 +1,9 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from uuid import UUID
 
 import httpx
@@ -44,6 +47,7 @@ from second_brain.telegram.batch_analysis_models import (
     BatchAnalysisInput,
     BatchAnalysisResult,
 )
+from second_brain.telegram.batch_web import WebBatchRunner
 from second_brain.telegram.bot_models import PersonalBotLink
 
 __all__ = ["directory_fixture", "pilot_setup", "private_batch"]
@@ -89,6 +93,129 @@ def result_bytes(approval, evidence=None):
 
 def run(local, factory, view, require=lambda: None):
     return analyze_approved_batch(local, factory, UUID(view["batch_id"]), view["version"], require)
+
+
+def test_web_analysis_starts_once_and_recovers_exact_status(scoped_batch):
+    client, headers, local, _, url, view = scoped_batch
+    target = f"{url}/{view['batch_id']}/analysis"
+    params = {"version": view["version"]}
+    assert client.get(f"{target}/status", params=params, headers=headers).json() == {"state": "unconfigured", "result": None}
+    released, started = Event(), Event()
+    calls = []
+
+    class HeldBody(httpx.SyncByteStream):
+        def __iter__(self):
+            started.set()
+            assert released.wait(12)
+            yield result_bytes(local.approval)
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, stream=HeldBody())
+
+    @contextmanager
+    def prepare(workspace, source):
+        assert (workspace, source) == (local.approval.selection.workspace_id, local.approval.selection.source_id)
+        yield configured(local, respond), lambda: None
+
+    client.app.state.batch_runner = WebBatchRunner(prepare)
+    assert client.post(target, json=params).status_code == 403
+    with TestClient(client.app, base_url=str(client.base_url)) as other:
+        assert other.get(f"{target}/status", params=params).status_code == 401
+    assert client.get(f"{target}/status", params=params, headers=headers).json() == {"state": "not_started", "result": None}
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(client.post, target, json=params, headers=headers)
+        try:
+            assert started.wait(10)
+            status = client.get(f"{target}/status", params=params, headers=headers)
+            assert status.json() == {"state": "running", "result": None}
+            assert status.headers["Cache-Control"] == "no-store" and status.headers["X-Second-Brain-Access-Until"]
+            assert client.post(target, json=params, headers=headers).json() == {"state": "running"}
+        finally:
+            released.set()
+        assert first.result().json() == {"state": "ready"}
+    saved = client.get(f"{target}/status", params=params, headers=headers).json()
+    assert saved["state"] == "ready" and saved["result"]["current"]
+    assert [citation["message_id"] for citation in saved["result"]["finding"]["evidence"]] == [101, 102]
+    assert client.post(target, json=params, headers=headers).json() == {"state": "ready"}
+    assert len(calls) == 1
+
+
+def test_web_analysis_rechecks_owner_session_after_preflight(scoped_batch):
+    client, headers, local, _, url, view = scoped_batch
+
+    @contextmanager
+    def prepare(workspace, source):
+        assert client.delete("/session", headers=headers).status_code == 204
+        yield configured(local, lambda _: pytest.fail("Sent a batch after checkout session ended")), lambda: None
+
+    client.app.state.batch_runner = WebBatchRunner(prepare)
+    assert client.post(f"{url}/{view['batch_id']}/analysis", json={"version": view["version"]}, headers=headers).status_code == 401
+
+
+def test_web_analysis_distinguishes_preflight_denial_from_uncertain_submission(scoped_batch):
+    client, headers, local, factory, url, view = scoped_batch
+    target = f"{url}/{view['batch_id']}/analysis"
+    params = {"version": view["version"]}
+    sent = []
+
+    def offline(request):
+        sent.append(request)
+        raise httpx.ReadTimeout("Synthetic uncertain model attempt")
+
+    def reject():
+        raise ProbeUnavailable("Synthetic local proof expired")
+
+    @contextmanager
+    def prepare_denied(workspace, source):
+        yield configured(local, offline), reject
+
+    client.app.state.batch_runner = WebBatchRunner(prepare_denied)
+    denied = client.post(target, json=params, headers=headers)
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "analysis_not_started"
+    assert client.get(f"{target}/status", params=params, headers=headers).json()["state"] == "not_started"
+    with factory() as db:
+        assert not db.scalars(select(AnalysisBudget.total)).all()
+    assert len(sent) == 0
+
+    @contextmanager
+    def prepare(workspace, source):
+        yield configured(local, offline), lambda: None
+
+    client.app.state.batch_runner = WebBatchRunner(prepare)
+    assert client.post(target, json=params, headers=headers).json() == {"state": "unknown"}
+    assert client.get(f"{target}/status", params=params, headers=headers).json() == {"state": "unknown", "result": None}
+    assert client.post(target, json=params, headers=headers).json() == {"state": "unknown"}
+    assert len(sent) == 1
+
+
+def test_web_analysis_discards_response_if_owner_logs_out_during_body(scoped_batch):
+    client, headers, local, factory, url, view = scoped_batch
+    began, released = Event(), Event()
+
+    class HeldBody(httpx.SyncByteStream):
+        def __iter__(self):
+            began.set()
+            assert released.wait(12)
+            yield result_bytes(local.approval)
+
+    @contextmanager
+    def prepare(workspace, source):
+        yield configured(local, lambda _: httpx.Response(200, stream=HeldBody())), lambda: None
+
+    client.app.state.batch_runner = WebBatchRunner(prepare)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(client.post, f"{url}/{view['batch_id']}/analysis", json={"version": view["version"]}, headers=headers)
+        try:
+            assert began.wait(10)
+            assert client.delete("/session", headers=headers).status_code == 204
+        finally:
+            released.set()
+        assert first.result().status_code == 401
+    with factory() as db:
+        assert db.scalars(select(BatchAnalysisAttempt.state)).one() == "discarded"
+        assert db.scalars(select(AnalysisBudget.total)).one() == 30
+        assert not db.scalars(select(BatchAnalysisResult.id)).all()
 
 
 def test_joint_analysis_reads_every_message_and_keeps_versioned_citations(scoped_batch, capture_context):

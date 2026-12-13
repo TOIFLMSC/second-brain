@@ -92,10 +92,9 @@ def messages_for(
         edition = RemovalKey.for_value(source_id, "edition", external_key, revision.source_order)
         delivery = RemovalKey.for_value(source_id, "delivery", capture.delivery_key)
         retained_until = deadline(snapshot.retention, oldest_observation, "telegram", "material")
-        if derived:
-            derived_until = deadline(snapshot.retention, oldest_observation, "telegram", "derived")
-            if derived_until is not None and (retained_until is None or derived_until < retained_until):
-                retained_until = derived_until
+        derived_until = deadline(snapshot.retention, oldest_observation, "telegram", "derived")
+        if derived and derived_until is not None and (retained_until is None or derived_until < retained_until):
+            retained_until = derived_until
         if (
             external_key != f"telegram:{message_id}" or capture.delivery_key != f"telegram:{message_id}:{revision.source_order}"
             or revision.origin != expected_origin or not revision.body or not revision.body.strip()
@@ -110,7 +109,7 @@ def messages_for(
             continue
         result[capture.id] = BatchMessage(
             message_id, capture.id, revision.document_id, revision.id, revision.occurred_at.astimezone(UTC), Intent(metadata.intent),
-            metadata.reply_to_message_id, metadata.grouped_id, expected_origin, revision.body, retained_until,
+            metadata.reply_to_message_id, metadata.grouped_id, expected_origin, revision.body, retained_until, derived_until,
         )
     return result
 

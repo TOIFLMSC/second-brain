@@ -99,10 +99,13 @@ def load_target(db: Session, local: LocalPilot, batch_id: UUID, version: int) ->
 
 def analyze_approved_batch(
     local: LocalPilot, factory: sessionmaker[Session], batch_id: UUID, version: int, require: Callable[[], None],
+    *, authorize: Callable[[Session], None] | None = None, on_submission: Callable[[], None] | None = None,
 ) -> Outcome:
     approval = local.approval
     require()
     with factory.begin() as db:
+        if authorize is not None:
+            authorize(db)
         target = load_target(db, local, batch_id, version)
         existing = db.get(BatchAnalysisAttempt, target.key, with_for_update=True)
         if existing is not None and existing.state != "retryable":
@@ -135,12 +138,16 @@ def analyze_approved_batch(
         return attempt
 
     def check_target(db: Session) -> Target:
+        if authorize is not None:
+            authorize(db)
         current = load_target(db, local, batch_id, version)
         if current.key != target.key or current.inputs != target.inputs or current.evidence != target.evidence:
             raise ProbeUnavailable("The selected batch changed during analysis")
         return current
 
-    def check_deadline(current: Target) -> None:
+    def check_deadline(db: Session, current: Target) -> None:
+        if authorize is not None:
+            authorize(db)
         if datetime.now(UTC) >= current.scope.read_until:
             raise ProbeUnavailable("The private batch expired during analysis")
 
@@ -156,7 +163,9 @@ def analyze_approved_batch(
                 current = check_target(db)
                 if active_attempt(db) is None or datetime.now(UTC).date() != reservation.day:
                     raise ProbeUnavailable("The analysis attempt or token reservation changed")
-                check_deadline(current)
+                check_deadline(db, current)
+                if on_submission is not None:
+                    on_submission()
             except PILOT_ERRORS:
                 raise SubmissionDenied("batch_approval_changed") from None
             yield
@@ -196,7 +205,7 @@ def analyze_approved_batch(
             if finding is None:
                 attempt.state = "empty"
                 db.flush()
-                check_deadline(current)
+                check_deadline(db, current)
                 return Outcome("empty", None)
             workspace, source_id, _, _, project_id, revision = current.key
             db.add(BatchAnalysisResult(
@@ -209,7 +218,7 @@ def analyze_approved_batch(
                        for capture, _ in current.inputs)
             attempt.state = "ready"
             db.flush()
-            check_deadline(current)
+            check_deadline(db, current)
             return Outcome("ready", attempt_id)
     except PILOT_ERRORS:
         finish("discarded")

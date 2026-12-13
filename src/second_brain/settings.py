@@ -52,6 +52,7 @@ class Settings:
     telegram_pdf_sources: frozenset[UUID] = frozenset()
     telegram_pdf_ocr_sources: frozenset[UUID] = frozenset()
     personal_bot: BotConfig | None = None
+    pilot_web_directory: Path | None = None
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
@@ -72,6 +73,7 @@ class Settings:
         raw_photo_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PHOTO_SOURCES", "")
         raw_pdf_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PDF_SOURCES", "")
         raw_pdf_ocr_sources = os.environ.get("SECOND_BRAIN_TELEGRAM_PDF_OCR_SOURCES", "")
+        pilot_directory = os.environ.get("SECOND_BRAIN_PILOT_WEB_DIRECTORY")
         return cls(
             database_url,
             setup_key,
@@ -82,4 +84,5 @@ class Settings:
             frozenset(UUID(value.strip()) for value in raw_photo_sources.split(",") if value.strip()),
             frozenset(UUID(value.strip()) for value in raw_pdf_sources.split(",") if value.strip()),
             frozenset(UUID(value.strip()) for value in raw_pdf_ocr_sources.split(",") if value.strip()),
+            pilot_web_directory=Path(pilot_directory) if pilot_directory else None,
         )

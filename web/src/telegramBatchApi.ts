@@ -3,11 +3,16 @@ export interface BatchAddress {
   version: number;
 }
 
+export type BatchAnalysisState = "unconfigured" | "not_started" | "running" | "unknown" | "retryable"
+  | "discarded" | "stale" | "empty" | "ready";
+
 export interface BatchSummary extends BatchAddress {
   source_id: string;
   source_name: string;
   topic_id: number;
   project_id: string;
+  project_name: string;
+  analysis_state: BatchAnalysisState;
   title: string;
   occurred_at: string;
   message_count: number;
@@ -57,6 +62,44 @@ export interface BatchReceipt {
   second: BatchAddress;
   created_at: string;
 }
+
+export interface BatchQuote {
+  message_id: number;
+  revision_id: string;
+  origin: string;
+  start: number;
+  end: number;
+  quote: string;
+}
+
+export interface BatchAnalysisResult extends BatchAddress {
+  id: string;
+  source_id: string;
+  current: boolean;
+  project_id: string;
+  project_revision: number;
+  created_at: string;
+  finding: {
+    title: string;
+    benefit: string;
+    counterargument: string;
+    check: string;
+    uncertainty: string;
+    missing_evidence: string | null;
+    evidence: BatchQuote[];
+  };
+}
+
+export interface BatchAnalysisStatus {
+  state: BatchAnalysisState;
+  result: BatchAnalysisResult | null;
+}
+
+export const batchAnalysisLabel: Record<BatchAnalysisState, string> = {
+  unconfigured: "Разбор ещё не подключён", not_started: "Нужен разбор", running: "Идёт разбор",
+  unknown: "Отправка не подтверждена", retryable: "Доступен повтор", discarded: "Разбор недоступен",
+  stale: "Есть новый состав", empty: "Разбор без предложений", ready: "Разбор готов",
+};
 
 const count = new Intl.PluralRules("ru");
 const messageNoun: Record<string, string> = { one: "сообщение", few: "сообщения", many: "сообщений" };

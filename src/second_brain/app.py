@@ -41,6 +41,7 @@ from second_brain.revocation_journal import JournalUnavailable
 from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings
 from second_brain.telegram import bot, delivery
+from second_brain.telegram.batch_web import WebBatchRunner
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bridge import Bridge, RemoteDirectory
 from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
@@ -48,7 +49,7 @@ from second_brain.telegram.directory import RegisteredDirectory, SourceDirectory
 
 def create_app(
     settings: Settings, *, source_directory: SourceDirectory | RegisteredDirectory | None = None,
-    ocr_engine: OCREngine | None = None, rss_fetcher: RssFetcher | None = None,
+    ocr_engine: OCREngine | None = None, rss_fetcher: RssFetcher | None = None, batch_runner: WebBatchRunner | None = None,
 ) -> FastAPI:
     engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 
@@ -63,6 +64,7 @@ def create_app(
         title="Second Brain", lifespan=lifespan, docs_url=None, redoc_url=None
     )
     app.state.settings = settings
+    app.state.batch_runner = batch_runner if batch_runner is not None else WebBatchRunner.from_settings(settings)
     app.state.source_directory = source_directory
     app.state.ocr_engine = (
         TesseractEngine(settings.ocr_executable) if ocr_engine is None and settings.ocr_executable is not None

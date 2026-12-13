@@ -23,6 +23,7 @@ class BatchMessage:
     origin: str
     text: str = field(repr=False)
     retained_until: datetime | None
+    derived_until: datetime | None = None
 
 
 @dataclass(frozen=True)

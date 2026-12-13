@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
-from telegram_batch_fixture import seed_batches
+from telegram_batch_fixture import BrowserBatchAnalysis, seed_batches
 
 from second_brain import captures, decisions, ideas, inbox, projects, revoke
 from second_brain.analysis.ocr import ImageBox, OCRLine, PreparedImage, Recognition
@@ -344,9 +344,10 @@ def main() -> None:
                 module.datetime = FixtureClock
             directory = BrowserSourceDirectory()
             rss = BrowserRss()
+            analysis_fixture = BrowserBatchAnalysis()
             app = create_app(settings, source_directory=directory, rss_fetcher=RssFetcher(
                 resolver=rss.resolve, transport=httpx.MockTransport(rss.read),
-            ))
+            ), batch_runner=analysis_fixture.runner)
             seed_browser_sources(app, engine, directory)
 
             @app.post("/testing/telegram-qr", include_in_schema=False)
@@ -361,6 +362,29 @@ def main() -> None:
                     if project is None:
                         raise HTTPException(404, "Missing synthetic project")
                     return {"source_id": seed_batches(db, identity.workspace_id, project, journal.snapshot())}
+
+            @app.post("/testing/telegram-analysis-fixture/{project_id}", include_in_schema=False)
+            def telegram_analysis_fixture(project_id: UUID, identity: MutationIdentity) -> dict[str, UUID]:
+                with Session(engine) as db, db.begin():
+                    project = db.get(ProjectSnapshot, (identity.workspace_id, project_id, 1))
+                    if project is None:
+                        raise HTTPException(404, "Missing synthetic project")
+                    return {"source_id": analysis_fixture.seed(db, identity.workspace_id, project, journal, settings)}
+
+            @app.post("/testing/telegram-analysis/{source_id}/{action}", include_in_schema=False)
+            def telegram_analysis_action(source_id: UUID, action: str, identity: MutationIdentity) -> dict[str, int | bool]:
+                key = identity.workspace_id, source_id
+                fixture = analysis_fixture.states.get(key)
+                if fixture is None:
+                    raise HTTPException(404, "Missing synthetic analysis")
+                if action == "release":
+                    fixture.released.set()
+                elif action == "cleanup":
+                    with Session(engine) as db, db.begin():
+                        analysis_fixture.cleanup(db, *key)
+                elif action != "status":
+                    raise HTTPException(422, "Choose a fixture action")
+                return {"calls": fixture.calls, "awaiting_body": fixture.awaiting_body.is_set()}
 
             @app.post("/testing/rss-response", include_in_schema=False)
             def rss_response(body: dict, _: MutationIdentity) -> dict[str, str]:

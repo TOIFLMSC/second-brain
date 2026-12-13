@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, dateLabel, withQuery } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, RequestFailure, useMutation } from "./state";
+import { rememberedBatchAnalysis, TelegramBatchAnalysis } from "./TelegramBatchAnalysis";
 import { batchCaption, batchClock, BatchBack, BatchComposition, BatchPanel, BatchTimeline, firstLine } from "./TelegramBatchPanel";
 import type { BatchRoute } from "./TelegramBatchPanel";
 import { BatchReceiptPanel } from "./TelegramBatchReceipt";
-import { batchListPath, batchSourcePath, messageCount } from "./telegramBatchApi";
+import { batchAnalysisLabel, batchListPath, batchSourcePath, messageCount } from "./telegramBatchApi";
 import type { BatchCommand, BatchDraft, BatchPreview, BatchReceipt, BatchRedirect, BatchSummary, BatchView } from "./telegramBatchApi";
 import { batchOperationKey, sendBatchCommand, useBatchLoad } from "./telegramBatchState";
 
@@ -72,10 +73,16 @@ function SplitOptions({ batch, submit, cancel, current }: {
 }
 
 function BatchDetail({ path, query, route, home }: { path: string; query: URLSearchParams; route: BatchRoute; home: string }) {
-  const { go } = useNavigation();
+  const { go, restoring } = useNavigation();
   const step = query.get("step");
   const version = query.get("version");
   const result = useBatchLoad<BatchView | BatchRedirect>(withQuery(path, { version }));
+  const focusAction = useRef(query.get("focus") === "analysis");
+  useLayoutEffect(() => {
+    if (!focusAction.current || result.state !== "ready") return;
+    focusAction.current = false;
+    if (!restoring) document.getElementById("batch-analysis-action")?.focus();
+  }, [result.state, restoring]);
   if (result.state === "loading") return <BatchPanel heading="Пачка Telegram" home={home} ready={false}><Notice>Загружаем состав…</Notice></BatchPanel>;
   if (result.state === "error") return <BatchPanel heading="Пачка Telegram" home={home}>
     <RequestFailure subject="Состав не загрузился" error={result.error} retry={result.retry} />
@@ -107,9 +114,16 @@ function BatchDetail({ path, query, route, home }: { path: string; query: URLSea
       </Notice>}
     </BatchPanel>;
   }
+  const analysisState = batch.analysis_state === "not_started" ? rememberedBatchAnalysis(path, batch.version) : batch.analysis_state;
+  const readyAnalysis = analysisState === "ready";
+  const newAnalysis = analysisState === "not_started" || analysisState === "unconfigured";
   return <BatchPanel heading={batch.title} caption={batchCaption(batch)} home={home}>
-    <p className="meta">Редакция {batch.version}{!batch.current && " · Предыдущий состав"}</p>
+    <p className="meta">{batch.current ? <><span>Редакция {batch.version}</span> · {batchAnalysisLabel[analysisState]}</>
+      : `Редакция ${batch.version} · Предыдущий состав`}</p>
     <div className="actions batch-actions">
+      {(batch.current || readyAnalysis) && <Link className={newAnalysis ? "link-button primary" : "source-link"} id="batch-analysis-action"
+        href={route({ step: readyAnalysis ? "analysis" : newAnalysis ? "analysis-confirm" : "analysis-status", version: batch.version })}>
+        {readyAnalysis ? "Открыть разбор" : newAnalysis ? "Разобрать пачку" : "Состояние разбора"}</Link>}
       {batch.current && batch.split_before.length > 0 && <Link className="source-link" id="batch-split-action"
         href={route({ step: "split", version: batch.version })}>Разделить пачку</Link>}
       {batch.current && <Link className="source-link" id="batch-merge-action" href={route({ step: "merge", version: batch.version })}>Объединить с другой</Link>}
@@ -130,6 +144,8 @@ function BatchHistory({ path, route, home }: { path: string; route: BatchRoute; 
         <Link className="source-link" id={`batch-history-${batch.batch_id}-${batch.version}`}
           href={route({ id: batch.batch_id, version: batch.version })}>{batch.title} · редакция {batch.version}</Link>
         <p className="meta">{messageCount(batch.message_count)} · {dateLabel(batch.occurred_at)}</p>
+        {batch.analysis_state === "ready" && <Link className="source-link" id={`batch-analysis-history-${batch.batch_id}-${batch.version}`}
+          href={route({ id: batch.batch_id, version: batch.version, step: "analysis" })}>Разбор редакции {batch.version}</Link>}
       </li>)}</ol>)}
     <div className="actions batch-actions"><BatchBack href={route()} from="telegram-batch">К составу</BatchBack></div>
   </BatchPanel>;
@@ -202,6 +218,11 @@ export function TelegramBatch({ query }: { query: URLSearchParams }) {
     return () => window.removeEventListener("keydown", key);
   }, [back, cancel, home, step]);
   if (!source || !id) return <BatchPanel heading="Пачка недоступна" home={home}><Link href={home}>К списку находок</Link></BatchPanel>;
+  if (step && ["analysis", "analysis-confirm", "analysis-status", "analysis-quote"].includes(step)) {
+    const version = versionOf(query.get("version"));
+    if (version) return <TelegramBatchAnalysis key={`${path}:${version}`} path={path} version={version} step={step} query={query} route={route} home={home} />;
+    return <BatchPanel heading="Разбор недоступен" home={home}><Link href={route()}>Открыть актуальный состав</Link></BatchPanel>;
+  }
   if (step === "history") return <BatchHistory path={path} route={route} home={home} />;
   if (step === "receipt" && receipt) return <BatchReceiptPanel source={source} batch={id} id={receipt} route={route} home={home} />;
   if (previewing) {
@@ -214,5 +235,11 @@ export function TelegramBatch({ query }: { query: URLSearchParams }) {
     if (draft) return <PreviewPanel source={source} draft={draft} route={route} home={home} />;
     return <BatchPanel heading="Предпросмотр недоступен" home={home}><Link href={route()}>Открыть актуальный состав</Link></BatchPanel>;
   }
-  return <BatchDetail path={path} query={query} route={route} home={home} />;
+  return <BatchDetail key={`${path}:${query.get("version")}`} path={path} query={query} route={route} home={home} />;
+}
+
+export function InboxBatchPreview({ batch, project }: { batch: BatchSummary; project: string | null }) {
+  const route: BatchRoute = (values) => locationFor("telegram-batch", { source: batch.source_id, id: batch.batch_id, project, ...values });
+  const path = `${batchSourcePath(batch.source_id)}/${encodeURIComponent(batch.batch_id)}`;
+  return <BatchDetail key={path} path={path} query={new URLSearchParams()} route={route} home={locationFor("inbox", { project })} />;
 }

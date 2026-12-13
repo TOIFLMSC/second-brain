@@ -5,10 +5,15 @@ import type { BatchCommand, BatchReceipt } from "./telegramBatchApi";
 
 type BatchLoad<T> = { state: "loading" } | { state: "ready"; data: T } | { state: "error"; error: unknown };
 export const batchRecheckMs = 15_000;
+const analysisChanged = "second-brain:batch-analysis-changed";
 const requestTimeoutMs = 5_000;
 const maxTimerMs = 2 ** 31 - 1;
 
-export function useBatchLoad<T>(path: string, preview?: string) {
+export function refreshBatchAnalysis() {
+  window.dispatchEvent(new Event(analysisChanged));
+}
+
+export function useBatchLoad<T>(path: string, preview?: string, recheckMs = batchRecheckMs) {
   const { csrf, expire } = useClient();
   const [result, setResult] = useState<BatchLoad<T>>({ state: "loading" });
   const [revision, advance] = useState(0);
@@ -41,6 +46,7 @@ export function useBatchLoad<T>(path: string, preview?: string) {
     let active = true;
     let controller: AbortController | null = null;
     let deadlineTimer: number | undefined;
+    let invalidated = false;
     const unavailable = () => setResult({ state: "error", error: new ApiError(403, null) });
     const reload = async () => {
       if (controller) return;
@@ -57,6 +63,9 @@ export function useBatchLoad<T>(path: string, preview?: string) {
         const data = await request<T>(path, preview ? { ...options, method: "POST", csrf, body: JSON.parse(preview) } : options);
         if (!active || current.signal.aborted) return;
         window.clearTimeout(deadlineTimer);
+        if (!Number.isFinite(until) && !(Array.isArray(data) && data.length === 0)) {
+          unavailable(); return;
+        }
         const remaining = until - Date.now();
         if (remaining <= 0) { unavailable(); return; }
         if (remaining <= maxTimerMs) deadlineTimer = window.setTimeout(unavailable, remaining);
@@ -69,18 +78,22 @@ export function useBatchLoad<T>(path: string, preview?: string) {
       } finally {
         window.clearTimeout(timeout);
         controller = null;
+        if (active && invalidated) { invalidated = false; void reload(); }
       }
     };
+    const refresh = () => { if (controller) invalidated = true; else void reload(); };
     setResult({ state: "loading" });
     void reload();
-    const pollTimer = window.setInterval(() => void reload(), batchRecheckMs);
+    const pollTimer = window.setInterval(() => void reload(), recheckMs);
+    if (!preview) window.addEventListener(analysisChanged, refresh);
     return () => {
       active = false;
       controller?.abort();
       window.clearTimeout(deadlineTimer);
       window.clearInterval(pollTimer);
+      window.removeEventListener(analysisChanged, refresh);
     };
-  }, [path, preview, revision, visible, csrf, expire]);
+  }, [path, preview, revision, visible, csrf, expire, recheckMs]);
 
   return visible ? { ...result, retry } : { state: "loading" as const, retry };
 }

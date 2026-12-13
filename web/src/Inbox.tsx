@@ -5,7 +5,8 @@ import type { InboxItem, InboxPage, Project } from "./api";
 import { Finding } from "./Idea";
 import { Link, locationFor, useNavigation } from "./navigation";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
-import { batchListPath, messageCount } from "./telegramBatchApi";
+import { InboxBatchPreview } from "./TelegramBatch";
+import { batchAnalysisLabel, batchListPath, messageCount } from "./telegramBatchApi";
 import type { BatchSummary } from "./telegramBatchApi";
 import { useBatchLoad } from "./telegramBatchState";
 
@@ -22,6 +23,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
   const selected = query.get("id");
   const selectedSource = query.get("view") === "telegram-batch" ? query.get("source") : null;
   const reading = Boolean(children);
+  const analysisReading = reading && query.get("step")?.startsWith("analysis");
   const { go } = useNavigation();
   const projects = useLoad<Project[]>("/projects");
   const page = useLoad<InboxPage>(withQuery("/inbox", { project_id: project }));
@@ -76,7 +78,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
       <h1 id="page-title" tabIndex={-1}>Входящие</h1>
       <Link className="link-button primary" href={locationFor("capture", { project })}>Добавить находку</Link>
     </header>
-    <div className={`split${reading ? " reading" : ""}`}>
+    <div className={`split${reading ? " reading" : ""}${analysisReading ? " analysis-reading" : ""}`}>
       <aside className="inbox-list" aria-label="Находки">
         <div className="list-controls">
           <label htmlFor="project-filter">Проект</label>
@@ -103,6 +105,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
                   aria-current={selectedSource === batch.source_id && selected === batch.batch_id ? "page" : undefined}>
                   <span className="item-title">{batch.title}</span>
                   <span className="item-meta">{batch.source_name} · {messageCount(batch.message_count)} · {dateLabel(batch.occurred_at)}</span>
+                  <span className="queue-state">{batchAnalysisLabel[batch.analysis_state]}</span>
                 </Link></li>;
               }
               const { item } = entry;
@@ -130,7 +133,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
           view: first.item.kind === "idea" ? "idea" : "capture-detail",
           ...(project ? { project } : {}),
         })} />
-      </div> : null)}
+      </div> : first?.kind === "batch" ? <div className="inbox-preview"><InboxBatchPreview batch={first.item} project={project} /></div> : null)}
     </div>
     <p className="sr-only" aria-live="polite">{announcement}</p>
   </>;
