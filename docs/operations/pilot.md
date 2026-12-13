@@ -94,4 +94,14 @@ The proof is encrypted under a key derived from the backup key. It records the d
 uv run --frozen python -m second_brain.preflight --profile pilot --stage local --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key
 ```
 
-A zero exit code with `--stage local` means the offline checks passed. The report shows `local_ready: true` and keeps `ready: false` while `live_endpoint_verification` is pending. Use the default `live` stage as the launch gate. It returns a nonzero exit until the separate live verification is available and explicitly authorized.
+A zero exit code with `--stage local` means the offline checks passed. The report shows `local_ready: true` and keeps `ready: false` while `live_endpoint_verification` is pending.
+
+## Verify the approved endpoints
+
+Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and public source ownership through MTProto, checks the bot identity and its stored private-chat pairing, and submits one synthetic request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+```shell
+uv run --frozen python -m second_brain.pilot_probe --confirm-network-check --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
+```
+
+The probe writes an encrypted receipt to a fresh local path with the approval, recovery artifact, journal epoch, and credentials bound to it. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration and authenticated backup are current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms those readiness checks. It does not record a delivered Telegram card.

@@ -17,19 +17,24 @@ class ScopedTelegramClient(TelegramClient):
         self, session: StringSession, api_id: int, api_hash: str, *,
         on_envelope: Callable[[object], None] | None = None,
         on_reconnect: Callable[[], None] | None = None,
+        before_rpc: Callable[[], Awaitable[None]] | None = None,
         provisioning: bool = False,
+        one_shot: bool = False,
     ) -> None:
         super().__init__(
             session, api_id, api_hash, receive_updates=on_envelope is not None, catch_up=False,
             flood_sleep_threshold=0, request_retries=5 if provisioning else 0,
-            connection_retries=1, raise_last_call_error=True,
+            connection_retries=0 if one_shot else 1, auto_reconnect=not one_shot, raise_last_call_error=True,
         )
         self.on_envelope = on_envelope
         self.on_reconnect = on_reconnect
+        self.before_rpc = before_rpc
 
     async def _call(
         self, sender: Any, request: Any, ordered: bool = False, flood_sleep_threshold: int | None = None,
     ) -> Any:
+        if self.before_rpc is not None:
+            await self.before_rpc()
         # The download iterator can call again after a timeout or DC migration.
         guard = media_request_guard.get()
         if guard is not None and isinstance(request, functions.upload.GetFileRequest):

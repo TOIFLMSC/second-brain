@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import asdict, dataclass
+from hmac import digest as keyed_digest
 from itertools import groupby
 from typing import Protocol
 from uuid import UUID
@@ -116,6 +117,9 @@ class OpenAIProvider:
         self._key = key
         self.model = model
         self.transport = transport
+
+    def credential_tag(self, key: bytes) -> str:
+        return keyed_digest(key, b"second-brain/pilot/openai\0" + self._key.encode(), "sha256").hex()
 
     def payload(self, request: AnalysisInput) -> bytes:
         fragments: list[dict[str, int | str]] = []

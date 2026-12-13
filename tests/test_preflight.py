@@ -341,17 +341,19 @@ def test_local_preflight_has_no_external_calls_and_keeps_live_check_pending(
     monkeypatch.setattr(AnalysisRuntime, "from_env", classmethod(lambda cls: runtime))
     monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("Preflight attempted an external request"))
     if expires_during_recovery:
+        restore_evidence = preflight.verified_restore
+
         class AfterExpiry(datetime):
             @classmethod
             def now(cls, tz=None):
                 return (now + timedelta(days=1, seconds=1)).astimezone(tz)
 
         def finish_after_expiry(*args):
-            restored = recovery_ready(*args)
+            restored = restore_evidence(*args)
             monkeypatch.setattr(preflight, "datetime", AfterExpiry)
             return restored
 
-        monkeypatch.setattr(preflight, "recovery_ready", finish_after_expiry)
+        monkeypatch.setattr(preflight, "verified_restore", finish_after_expiry)
     monkeypatch.setattr(sys, "argv", [
         "preflight", "--profile", "pilot", *stage, "--selection", str(path),
         "--approval", str(approval_path), "--backup", str(backup), "--restore-proof", str(proof_file),

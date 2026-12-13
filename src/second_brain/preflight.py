@@ -5,7 +5,7 @@ import hmac
 import json
 import os
 import struct
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -26,11 +26,17 @@ from second_brain.backup import backup_url, read_key, unseal
 from second_brain.capture_models import Cursor, PilotSourceGrant
 from second_brain.db import Owner
 from second_brain.pilot_approval import (
+    PilotApproval,
     PilotSelection,
     PilotSourceScope,
     read_approval,
     read_selection,
     source_scope,
+)
+from second_brain.pilot_endpoint_proof import (
+    EndpointCredentials,
+    EndpointProof,
+    read_endpoint_proof,
 )
 from second_brain.policy import AccessMode, CaptureScope, admit
 from second_brain.projects import active_confirmed_snapshots, project_digest
@@ -74,6 +80,41 @@ class DatabaseIdentity:
     deleted_message_ids: frozenset[int] = frozenset()
     pilot_grant_digest: str | None = None
     pilot_grant_limits: tuple[tuple[int, ...], UUID, int, str, datetime, int, str] | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryEvidence:
+    archive_digest: str
+    archive_created_at: datetime
+
+
+@dataclass(frozen=True)
+class LocalPilot:
+    approval: PilotApproval
+    identity: DatabaseIdentity
+    recovery: RecoveryEvidence
+    settings: Settings = field(repr=False)
+    runtime: AnalysisRuntime
+    bot: BotConfig
+    bot_credential: str = field(repr=False)
+    backup_key: bytes = field(repr=False)
+
+    @property
+    def provider(self) -> OpenAIProvider:
+        provider = self.runtime.provider
+        if not isinstance(provider, OpenAIProvider):
+            raise TypeError("The pilot requires the approved OpenAI provider")
+        return provider
+
+    def credential_digest(self, credentials: EndpointCredentials) -> str:
+        return credentials.digest(self.backup_key, self.provider, self.settings.database_url)
+
+    def proof_matches(self, proof: EndpointProof, credentials: EndpointCredentials, *, now: datetime) -> bool:
+        return proof.matches(
+            self.approval, self.credential_digest(credentials), archive_digest=self.recovery.archive_digest,
+            archive_created_at=self.recovery.archive_created_at, epoch=self.identity.epoch,
+            schema_revision=self.identity.schema_revision, now=now, max_age=BACKUP_MAX_AGE,
+        )
 
 
 def check(name: str, ok: bool) -> Check:
@@ -136,27 +177,42 @@ def provider_ready(runtime: AnalysisRuntime | None, source_id: UUID) -> bool:
     return runtime.provider.estimate(smallest_request) <= runtime.daily_token_limit * 4 // 5
 
 
+def text_only_runtime(settings: Settings | None, runtime: AnalysisRuntime | None) -> bool:
+    return (
+        settings is not None and not (settings.telegram_photo_sources or settings.telegram_pdf_sources)
+        and runtime is not None and runtime.fetcher is None
+        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
+        and os.environ.get("SECOND_BRAIN_TELEGRAM_PASSIVE") != "1"
+    )
+
+
 def recovery_ready(
     backup: Path, proof_file: Path, key: bytes, identity: DatabaseIdentity, *, now: datetime | None = None,
 ) -> bool:
+    return verified_restore(backup, proof_file, key, identity, now=now) is not None
+
+
+def verified_restore(
+    backup: Path, proof_file: Path, key: bytes, identity: DatabaseIdentity, *, now: datetime | None = None,
+) -> RecoveryEvidence | None:
     proof = read_restore_proof(proof_file, key)
     if (proof.workspace_id, proof.journal_id, proof.epoch, proof.schema_revision) != (
         identity.workspace_id, identity.journal_id, identity.epoch, identity.schema_revision,
     ):
-        return False
+        return None
     artifact = backup.read_bytes()
     if not hmac.compare_digest(proof.archive_digest, sha256(artifact).hexdigest()):
-        return False
+        return None
     manifest, dump = unseal(key, artifact)
     checked_at = datetime.now(UTC) if now is None else now
-    return (
-        dump.startswith(b"PGDMP")
-        and (manifest.workspace_id, manifest.journal_id, manifest.database)
-        == (identity.workspace_id, identity.journal_id, identity.database)
-        and manifest.epoch <= proof.epoch
-        and manifest.created_at is not None
-        and checked_at - BACKUP_MAX_AGE < manifest.created_at <= proof.completed_at <= checked_at
-    )
+    if (
+        not dump.startswith(b"PGDMP") or (manifest.workspace_id, manifest.journal_id, manifest.database)
+        != (identity.workspace_id, identity.journal_id, identity.database)
+        or manifest.epoch > proof.epoch or manifest.created_at is None
+        or not checked_at - BACKUP_MAX_AGE < manifest.created_at <= proof.completed_at <= checked_at
+    ):
+        return None
+    return RecoveryEvidence(proof.archive_digest, manifest.created_at)
 
 
 def inspect_database(
@@ -272,6 +328,13 @@ def approval_checks(
         approval = read_approval(approval_file)
     except (OSError, ValueError):
         return [check(name, False) for name in APPROVAL_GATES]
+    return validate_approval(approval, selection, identity, runtime, now=now, storage_checked=storage_checked, text_only=text_only)
+
+
+def validate_approval(
+    approval: PilotApproval, selection: PilotSelection, identity: DatabaseIdentity | None,
+    runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
+) -> list[Check]:
     if identity is None or not approval.current(selection, identity.journal_id, now):
         return [check(name, False) for name in APPROVAL_GATES]
     retention_ok = False
@@ -304,25 +367,22 @@ def approval_checks(
     return [check(name, ok) for name, ok in zip(APPROVAL_GATES, (retention_ok, source_ok, budget_ok), strict=True)]
 
 
-def run_checks(
+def inspect_local_pilot(
     selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
-) -> list[Check]:
+) -> tuple[list[Check], LocalPilot | None]:
     now = datetime.now(UTC)
-    live = Check(LIVE_GATE, "pending")
     results: list[Check] = []
     try:
         selection = read_selection(selection_file)
     except (OSError, ValueError):
-        return [check("pilot_selection", False), *(Check(name, "pending") for name in APPROVAL_GATES), live]
+        return [check("pilot_selection", False), *(Check(name, "pending") for name in APPROVAL_GATES)], None
     results.append(check("pilot_selection", True))
     try:
         bot = BotConfig.from_env()
     except ValueError:
         bot = None
-    results.append(check(
-        "bot_credential_config",
-        bot is not None and matches_bot_credential(bot, os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")),
-    ))
+    bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
+    results.append(check("bot_credential_config", bot is not None and matches_bot_credential(bot, bot_credential)))
     try:
         settings = Settings.from_env()
         db_results, identity = inspect_database(settings, selection, bot, now)
@@ -338,25 +398,50 @@ def run_checks(
     except (ValueError, RuntimeError, OSError):
         results.append(check("hosted_provider_config", False))
     backup_key = None
+    recovery = None
     try:
         backup_key = read_key(backup_key_file)
-        restored = identity is not None and recovery_ready(backup, proof, backup_key, identity)
+        if identity is not None:
+            recovery = verified_restore(backup, proof, backup_key, identity)
     except (OSError, ValueError, RuntimeError):
-        restored = False
-    results.append(check("recent_isolated_restore", restored))
+        pass
+    results.append(check("recent_isolated_restore", recovery is not None))
     files = telegram_files_ready(backup_key)
     results.extend(files)
-    text_only = (
-        settings is not None and not (settings.telegram_photo_sources or settings.telegram_pdf_sources)
-        and runtime is not None and runtime.fetcher is None
-        and not (runtime.ocr_sources or runtime.native_pdf_sources or runtime.pdf_ocr_sources)
-        and os.environ.get("SECOND_BRAIN_TELEGRAM_PASSIVE") != "1"
-    )
-    results.extend(approval_checks(
-        approval_file, selection, identity, runtime, now=datetime.now(UTC), text_only=text_only,
-        storage_checked=restored and all(item.state == "pass" for item in files),
+    if approval_file is None:
+        return [*results, *(Check(name, "pending") for name in APPROVAL_GATES)], None
+    try:
+        approval = read_approval(approval_file)
+    except (OSError, ValueError):
+        return [*results, *(check(name, False) for name in APPROVAL_GATES)], None
+    results.extend(validate_approval(
+        approval, selection, identity, runtime, now=datetime.now(UTC), text_only=text_only_runtime(settings, runtime),
+        storage_checked=recovery is not None and all(item.state == "pass" for item in files),
     ))
-    return [*results, live]
+    if (
+        settings is None or runtime is None or bot is None or identity is None or recovery is None or backup_key is None
+        or any(result.state != "pass" for result in results)
+    ):
+        return results, None
+    return results, LocalPilot(approval, identity, recovery, settings, runtime, bot, bot_credential, backup_key)
+
+
+def run_checks(
+    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+    endpoint_file: Path | None = None,
+) -> list[Check]:
+    results, local = inspect_local_pilot(selection_file, backup, proof, backup_key_file, approval_file)
+    if endpoint_file is None:
+        return [*results, Check(LIVE_GATE, "pending")]
+    ok = False
+    if local is not None:
+        try:
+            credentials = EndpointCredentials.from_env(local.bot, local.bot_credential)
+            endpoint = read_endpoint_proof(endpoint_file, local.backup_key)
+            ok = local.proof_matches(endpoint, credentials, now=datetime.now(UTC))
+        except (OSError, ValueError, RuntimeError, TypeError, struct.error):
+            pass
+    return [*results, check(LIVE_GATE, ok)]
 
 
 def main() -> None:
@@ -368,8 +453,9 @@ def main() -> None:
     parser.add_argument("--restore-proof", type=Path, required=True)
     parser.add_argument("--backup-key-file", type=Path, required=True)
     parser.add_argument("--approval", type=Path)
+    parser.add_argument("--endpoint-proof", type=Path)
     args = parser.parse_args()
-    checks = run_checks(args.selection, args.backup, args.restore_proof, args.backup_key_file, args.approval)
+    checks = run_checks(args.selection, args.backup, args.restore_proof, args.backup_key_file, args.approval, args.endpoint_proof)
     ready = all(result.state == "pass" for result in checks)
     local_ready = all(result.state == "pass" for result in checks if result.name != LIVE_GATE)
     print(json.dumps({

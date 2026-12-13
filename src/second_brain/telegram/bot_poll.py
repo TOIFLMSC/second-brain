@@ -67,7 +67,8 @@ class TelegramBotAPI:
     def verify_identity(self, config: BotConfig) -> None:
         result = self.call("getMe", {})
         if (
-            not isinstance(result, dict) or result.get("id") != config.bot_id or result.get("is_bot") is not True
+            not isinstance(result, dict) or type(result.get("id")) is not int or result["id"] != config.bot_id
+            or result.get("is_bot") is not True
             or str(result.get("username", "")).casefold() != config.username.casefold()
         ):
             raise BotTransportError("Telegram Bot API account differs from configuration")

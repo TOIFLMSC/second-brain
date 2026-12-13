@@ -85,6 +85,21 @@ def exact_observations(response: object, ids: tuple[int, ...], peer: Peer, rule:
     return found
 
 
+async def resolve_approved_peer(directory: MtprotoDirectory, approval: PilotApproval) -> tuple[Peer, types.InputChannel]:
+    if directory.account_id != approval.reader_user_id:
+        raise PilotIntakeUnavailable("pilot_reader_mismatch")
+    source = approval.source_scope
+    channel = await directory.channel(source.username)
+    peer = directory.peer(source.username, channel)
+    if (
+        not channel.creator or peer.copy_protected or Role(source.role) not in directory.roles(channel)
+        or (peer.id, peer.kind) != (approval.selection.peer_id, source.peer_kind)
+        or source.topic_id is not None and not peer.forum
+    ):
+        raise PilotIntakeUnavailable("pilot_peer_mismatch")
+    return peer, directory.input_channel(channel)
+
+
 async def read_approved_posts(
     directory: MtprotoDirectory, approval: PilotApproval, allowed: Callable[[], Awaitable[bool]],
 ) -> tuple[Observation, ...]:
@@ -99,16 +114,9 @@ async def read_approved_posts(
 
     async def resolve_peer() -> tuple[Peer, types.InputChannel]:
         await require_permission()
-        channel = await directory.channel(source.username)
+        resolved = await resolve_approved_peer(directory, approval)
         await require_permission()
-        peer = directory.peer(source.username, channel)
-        if (
-            not channel.creator or peer.copy_protected or role not in directory.roles(channel)
-            or (peer.id, peer.kind) != (approval.selection.peer_id, source.peer_kind)
-            or source.topic_id is not None and not peer.forum
-        ):
-            raise PilotIntakeUnavailable("pilot_peer_mismatch")
-        return peer, directory.input_channel(channel)
+        return resolved
 
     if directory.account_id != approval.reader_user_id:
         raise PilotIntakeUnavailable("pilot_reader_mismatch")
