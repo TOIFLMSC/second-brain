@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event
 from uuid import UUID
 
@@ -40,7 +41,8 @@ from second_brain.pilot_probe import ProbeUnavailable
 from second_brain.preflight import DatabaseIdentity, LocalPilot, RecoveryEvidence
 from second_brain.retention_sweep import sweep_local_source
 from second_brain.revoke import apply_publication_deletion
-from second_brain.telegram import batch_analysis
+from second_brain.settings import Settings
+from second_brain.telegram import batch_analysis, batch_web
 from second_brain.telegram.batch_analysis import analyze_approved_batch
 from second_brain.telegram.batch_analysis_models import (
     BatchAnalysisAttempt,
@@ -93,6 +95,40 @@ def result_bytes(approval, evidence=None):
 
 def run(local, factory, view, require=lambda: None):
     return analyze_approved_batch(local, factory, UUID(view["batch_id"]), view["version"], require)
+
+
+def test_web_pilot_prepares_with_a_backup_key_outside_the_archive_location(tmp_path, monkeypatch):
+    directory = tmp_path / "pilot"
+    key = tmp_path / "keys" / "backup.key"
+    settings = Settings("postgresql+psycopg://sb_runtime@127.0.0.1/second_brain_pilot", pilot_web_directory=directory)
+    assert WebBatchRunner.from_settings(settings) is None
+    assert WebBatchRunner.from_settings(replace(settings, pilot_web_backup_key=directory / "keys" / "backup.key")) is None
+    assert WebBatchRunner.from_settings(replace(settings, pilot_web_backup_key=key.relative_to(tmp_path))) is None
+    prepared = []
+
+    def inspect(selection, backup, proof, key_file, approval):
+        prepared.extend((selection, backup, proof, key_file, approval))
+        return [], None
+
+    monkeypatch.setattr(batch_web, "inspect_local_pilot", inspect)
+    runner = WebBatchRunner.from_settings(replace(settings, pilot_web_backup_key=key))
+    assert runner is not None
+    with pytest.raises(ProbeUnavailable), runner.prepare(UUID(int=1), UUID(int=2)):
+        pytest.fail("Absent local pilot should not open a connection")
+    assert prepared == [directory / "pilot.json", directory / "snapshot.sbk", directory / "restore.sbp", key,
+                        directory / "pilot-approval.json"]
+
+    resolve = Path.resolve
+
+    def redirect(path, strict=False):
+        return key.parent / "snapshot.sbk" if path == directory / "snapshot.sbk" else resolve(path, strict=strict)
+
+    prepared.clear()
+    monkeypatch.setattr(Path, "resolve", redirect)
+    assert not runner.configured(UUID(int=1), UUID(int=2))
+    with pytest.raises(ProbeUnavailable, match="key must remain separate"), runner.prepare(UUID(int=1), UUID(int=2)):
+        pytest.fail("A redirected archive should not share the key directory")
+    assert not prepared
 
 
 def test_web_analysis_starts_once_and_recovers_exact_status(scoped_batch):

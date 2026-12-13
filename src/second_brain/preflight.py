@@ -249,6 +249,10 @@ def inspect_database(
         with Session(engine) as db, db.begin():
             db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             owner_matches = db.scalar(select(Owner.workspace_id)) == selection.workspace_id
+            heads = MigrationContext.configure(db.connection()).get_current_heads()
+            checkout = ScriptDirectory(Path(__file__).resolve().parents[2] / "migrations").get_heads()
+            if not owner_matches or len(heads) != 1 or tuple(checkout) != heads:
+                return [check("runtime_database", False)], None
             role_ok = db.scalar(text("""
                 SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
                     AND NOT has_table_privilege(rolname, 'public.capture_revisions', 'DELETE,TRUNCATE')
@@ -282,11 +286,32 @@ def inspect_database(
                            OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')
                            OR has_any_column_privilege(rolname, tables.name, 'INSERT,UPDATE')
                     )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'public.telegram_batch_analysis_attempts', 'public.telegram_batch_analysis_results',
+                            'public.telegram_batch_analysis_inputs'
+                        ]) AS tables(name)
+                        WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
+                           OR NOT has_table_privilege(rolname, tables.name, 'INSERT')
+                           OR has_table_privilege(rolname, tables.name, 'UPDATE,DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+                           OR has_any_column_privilege(rolname, tables.name,
+                               'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
+                           OR (tables.name <> 'public.telegram_batch_analysis_attempts'
+                               AND has_any_column_privilege(rolname, tables.name, 'UPDATE'))
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY['attempt_id', 'approval_digest', 'state']) AS expected(name)
+                        WHERE NOT has_column_privilege(rolname, 'public.telegram_batch_analysis_attempts', expected.name, 'UPDATE')
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'workspace_id', 'source_id', 'batch_id', 'version', 'project_id', 'project_revision'
+                        ]) AS fixed(name)
+                        WHERE has_column_privilege(rolname, 'public.telegram_batch_analysis_attempts', fixed.name, 'UPDATE')
+                    )
                 FROM pg_roles WHERE rolname = current_user AND rolname = 'sb_runtime'
             """))
-            heads = MigrationContext.configure(db.connection()).get_current_heads()
-            checkout = ScriptDirectory(Path(__file__).resolve().parents[2] / "migrations").get_heads()
-            if not owner_matches or role_ok is not True or len(heads) != 1 or tuple(checkout) != heads:
+            if role_ok is not True:
                 return [check("runtime_database", False)], None
             results = [check("runtime_database", True)]
             results.append(check("personal_recipient", recipient_ready(db, selection, bot)))

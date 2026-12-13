@@ -4,6 +4,7 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
+from pathlib import Path
 from threading import Lock
 from uuid import UUID
 
@@ -94,16 +95,28 @@ class WebBatchRunner:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "WebBatchRunner | None":
-        root = settings.pilot_web_directory
-        if root is None:
+        root, key = settings.pilot_web_directory, settings.pilot_web_backup_key
+        if root is None or key is None or not root.is_absolute() or not key.is_absolute():
+            return None
+
+        def protected_inputs() -> tuple[ProbeInputs, Path]:
+            directory = root.resolve()
+            backup = (directory / "snapshot.sbk").resolve()
+            backup_key = key.resolve()
+            if backup_key.is_relative_to(directory) or backup_key.is_relative_to(backup.parent):
+                raise ProbeUnavailable("The backup key must remain separate from the archive")
+            return (ProbeInputs(directory / "pilot.json", directory / "pilot-approval.json", backup,
+                                directory / "restore.sbp", backup_key), directory / "endpoints.sbp")
+
+        try:
+            protected_inputs()
+        except PILOT_ERRORS:
             return None
         configure_pilot_logging()
-        inputs = ProbeInputs(root / "pilot.json", root / "pilot-approval.json", root / "snapshot.sbk",
-                             root / "restore.sbp", root / "backup.key")
-        endpoint = root / "endpoints.sbp"
 
         def configured(workspace: UUID, source: UUID) -> bool:
             try:
+                inputs, _ = protected_inputs()
                 selection = read_selection(inputs.selection)
                 return (selection.workspace_id, selection.source_id) == (workspace, source)
             except PILOT_ERRORS:
@@ -111,6 +124,7 @@ class WebBatchRunner:
 
         @contextmanager
         def prepare(workspace: UUID, source: UUID) -> Iterator[tuple[LocalPilot, Callable[[], None]]]:
+            inputs, endpoint = protected_inputs()
             _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
             if (local is None or local.settings != replace(settings, personal_bot=None)
                 or not isinstance(local.approval.source_scope, PrivatePilotSourceScope)
@@ -124,6 +138,8 @@ class WebBatchRunner:
             try:
                 with locked_pilot_connection(control, workspace) as verify:
                     def require() -> None:
+                        if protected_inputs() != (inputs, endpoint):
+                            raise ProbeUnavailable("The local pilot storage paths changed")
                         require_endpoint(local, credentials, inputs, endpoint)
                         verify()
 
