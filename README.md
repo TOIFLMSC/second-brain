@@ -2,7 +2,7 @@
 
 Second Brain turns selected findings into decisions you can revisit. A review links a source, an open question in one project and a proposed check. The decision log records the reason and the evidence available at the time.
 
-The local API and Web interface support sign-in, project passports, source capture, decision history, and a registry for Telegram and public RSS. The browser acceptance suite uses fictional sources. A live Telegram adapter is in development.
+The local API and Web interface support sign-in, project passports, source capture, decision history, and a registry for Telegram and public RSS. The browser acceptance suite uses fictional sources. The [Telegram pilot guide](docs/operations/pilot.md) covers the local rehearsal and the steps for the first live run.
 
 ```mermaid
 flowchart LR

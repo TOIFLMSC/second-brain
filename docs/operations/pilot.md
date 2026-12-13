@@ -14,9 +14,39 @@ The test uses synthetic credentials, an encrypted sample archive and restore rec
 
 The rehearsal verifies the endpoint proof, imports the two approved posts, analyzes one, and records a refusal through the bot. It advances the clock seven days and checks that the old proof stops the next import before Telegram is contacted. It then verifies a new proof and imports the edited edition. The new proposal references the first refusal, and the original card code still opens that refusal.
 
+For the local readiness check with a native PostgreSQL backup and restore, set `SECOND_BRAIN_PG_BIN_DIR` to the directory containing the matching `pg_dump` and `pg_restore`. The disposable database account needs permission to create two temporary databases. Run the following test.
+
+```shell
+uv run --frozen pytest -q tests/test_pilot_native_preflight.py
+```
+
+The test runs the production CLI against a restricted runtime role and three separate encryption keys. It checks that local readiness requires the restore receipt and that live readiness still requires endpoint verification. The database, session and tokens are synthetic.
+
 ## Select the source and recipient
 
-Keep the selection file under `.local`. Populate it from the actual workspace, the registered Telegram binding, its grant and the confirmed personal bot pairing. Below is a synthetic example. Use an exact decimal integer for `peer_id`.
+Keep the selection file under `.local`. Register a fresh public binding in Web and confirm the private bot pairing using the approved setup in the [Telegram guide](telegram.md). Leave the ordinary registry grant at `deny`. Choose original test posts published after the binding was registered.
+
+Open the source detail in Web and use the UUID at the end of its address. Use that UUID and the configured bot and owner IDs to look up the exact selection in a read-only local `psql` session with `sb_runtime`. Replace the three values before running the query. A confirmed match returns one JSON object. Preserve the exact decimal value of `peer_id` when saving it.
+
+```sql
+\set pilot_source_id '<source UUID>'
+\set pilot_bot_id '<bot ID>'
+\set pilot_owner_id '<bot owner user ID>'
+SELECT json_build_object(
+    'workspace_id', b.workspace_id, 'source_id', b.source_id,
+    'policy_ref', b.policy_ref, 'generation', b.generation, 'peer_id', b.peer_id,
+    'bot_id', p.bot_id, 'owner_user_id', p.user_id, 'chat_id', p.chat_id, 'link_id', p.link_id
+)
+FROM telegram_bindings AS b
+JOIN personal_bot_links AS p ON p.workspace_id = b.workspace_id
+WHERE b.source_id = :'pilot_source_id'::uuid
+  AND p.bot_id = :'pilot_bot_id'::bigint
+  AND p.user_id = :'pilot_owner_id'::bigint
+  AND p.user_id = p.expected_user_id AND p.chat_id > 0
+  AND p.expires_at IS NULL AND p.challenge_digest IS NULL AND p.session_digest IS NULL;
+```
+
+Below is a synthetic selection.
 
 ```json
 {
@@ -32,7 +62,7 @@ Keep the selection file under `.local`. Populate it from the actual workspace, t
 }
 ```
 
-The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. A candidate source needs an active analyze grant. Record the permitted AI use and the evidence of consent for the exact posts and context. Telegram's content terms describe exceptions based on explicit, informed and continued consent from the relevant users. Public access alone supplies neither that consent nor permission on behalf of an author whose material was reposted. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
+The checked runtime database uses the restricted API role and the current migrations. Stop the local API, analysis worker, Telegram reader and bot poller before upgrading. Run the runtime grant tool after upgrading and before restarting the processes. The check rejects an additional readable Telegram binding, a changed generation and a replaced pairing. Record the permitted AI use and the evidence of consent for the exact posts and context. Telegram's content terms describe exceptions based on explicit, informed and continued consent from the relevant users. Public access alone supplies neither that consent nor permission on behalf of an author whose material was reposted. [Telegram API terms](https://core.telegram.org/api/terms) · [Telegram content licensing terms](https://telegram.org/tos/content-licensing)
 
 The provider check verifies the configured OpenAI client, a daily token limit that can cover a minimum request envelope, and an allowlist limited to the selected source. The operator must also approve the monetary budget and its accounting method. Keep the backup, session and bridge keys separate.
 
@@ -70,19 +100,27 @@ Save the owner's explicit approval as `.local/pilot-approval.json` in owner-cont
 | Fields | Record |
 | --- | --- |
 | `selection`, `journal_id` | The exact selection object above and the independent journal ID |
-| `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`, plus `grant_starts_at` and `grant_expires_at` from its active grant. Use JSON `null` for an absent topic or owner |
+| `source_scope` | The binding's lowercase `username`, `peer_kind`, `role`, `topic_id`, `owner_id`, `allowed_authors` and `since`. Set `grant_starts_at` and `grant_expires_at` to the agreed interval for the exact-post grant. Use JSON `null` for an absent topic or owner |
 | `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
 | `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.projects.project_digest` calculates its digest from the stored name, question, goal and constraints |
 | `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
 | `encrypted_storage_reference` | A reference to the operator's verification of encryption for the local data, session artifacts and recovery storage |
 | `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
-| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time |
+| `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time. Include enough time for the seven-day revisit |
+
+Use the same source UUID to read the binding fields for `source_scope`.
+
+```sql
+SELECT username, peer_kind, role, topic_id, owner_id, allowed_authors, since
+FROM telegram_bindings
+WHERE source_id = :'pilot_source_id'::uuid;
+```
 
 The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling and the cryptographic recovery evidence. The billing controls and storage encryption outside the backup format remain the operator's evidence.
 
 ## Record the exact-post grant
 
-Use a new denied binding. Stop existing readers before upgrading and keep the live integration stopped while preparing the grant. After recording explicit processing consent and checking the selected project, apply the approval using the maintenance database account.
+Use a new denied binding. Stop existing readers before upgrading and keep the live integration stopped while preparing the grant. After recording explicit processing consent and checking the selected project, apply the approval using the maintenance database account. Both the approval window and grant interval must have started.
 
 ```shell
 uv run --frozen python -m second_brain.pilot_grant --selection .local/pilot.json --approval .local/pilot-approval.json
@@ -94,7 +132,7 @@ Use original text posts published within the binding's `since` window. The point
 
 ## Prove recovery and run the check
 
-Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore.
+Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore. Keep the staging database isolated and point preflight at the original runtime database.
 
 ```shell
 uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch> --proof-file .local/restore.sbp
