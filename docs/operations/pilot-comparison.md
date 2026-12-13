@@ -4,6 +4,16 @@ Open **Today** and choose **Compare reviews**. A current-day visit opens the pre
 
 Each rating belongs to the exact editions shown. Repeating the same save after a lost response returns the existing receipt. A change to source access removes the affected comparison material from Web and the scoring evidence. Ratings never change the normal brief's future ranking.
 
+## Move from the exact-post pilot to daily reviews
+
+Finish the refusal and the seven-day revisit in the [one-source pilot](pilot.md) before enabling other Telegram grants in the same workspace. The exact-post grant keeps the registered source in deny mode and prevents passive reading from the same peer through another registration. Daily comparisons exclude that source. Keep its exact-post grant in place through the revisit.
+
+For daily reviews, register separately authorized public sources. Use different Telegram peers from the exact-post source and obtain permission for the intended reading and processing scope. See [Telegram reader setup](telegram.md) and [RSS setup](rss.md). Configure the [ordinary analysis worker](analysis.md) for the approved analysis sources and confirmed projects. Reference-only coverage alone will leave the project-ranked review empty. If the two stages use the same dedicated bot, stop the exact-post poller before starting the regular personal bot poller. Verify the private pairing used by the [daily schedule](brief.md).
+
+Before starting the measured schedule, inspect a closed day under **Сегодня**. The comparison needs at least one source with verified coverage. Every included Telegram or RSS source must cover the whole review day. Inspect each intended source through `GET /brief` with `day`, `timezone` and its `source_id`. The scheduled comparison draws from the workspace's public sources outside the exact-post scope, so check coverage for all such feeds in the workspace.
+
+A fully covered day with no eligible cards is quiet. To rehearse the rating flow, use a synthetic workspace with a closed day, eligible findings and a confirmed project passport. Confirm that both variants have cards, that the saved rating remains available after reload and that the report includes it. `POST /brief/comparisons/{day}` can select an explicit set through `source_ids`. The first preparation freezes that day's comparison. If a rehearsal pair was created in the live workspace, use an explicit `start` in the report API for the measured period. The default Web report includes the earliest comparison.
+
 ## Private daily link
 
 Set `SECOND_BRAIN_COMPARISON_WEB_ORIGIN` for the regular personal bot poller only when the authenticated Web app is reachable at that HTTPS origin. Use the origin without a path. The existing private schedule then sends one comparison link for each released window. It reserves the same window that would otherwise deliver the ordinary brief. The message carries the review date and no card content. Acknowledged delivery time is saved after Telegram confirms the private message. Source and bot permissions are configured separately.

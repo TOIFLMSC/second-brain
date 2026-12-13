@@ -80,7 +80,7 @@ Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner
 - `POST /inbox/captures` takes a request UUID, title, HTTPS origin, note and optional project. The server chooses the manual grant. The same UUID and input return the original receipt.
 - `POST /inbox/captures/{id}/retry` returns a failed preparation job to the queue under current authorization. Reference-only captures show the source URL without the note.
 - `GET /ideas/{id}?version=1` opens that exact version under current authorization.
-- **Сегодня** opens the daily brief. Follow the [daily brief guide](docs/operations/brief.md) for filters, evidence relationships and coverage states.
+- **Сегодня** opens the daily brief. Follow the [daily brief guide](docs/operations/brief.md) for filters, evidence relationships and coverage states. Open **Сравнить обзоры** to rate a project-ranked and a general review for a closed day. The [review pilot guide](docs/operations/pilot-comparison.md) covers the transition from the exact-post pilot and the measured schedule.
 
 The Sources section separates a verified Telegram identity, the current processing grant and the confirmed coverage. A new source or a change to its topic or author list requires a new processing grant. Previous evidence retains its original grant and can remain available in Inbox. The browser suite injects a directory with fictional sources. Follow the [local Telegram reader setup](docs/operations/telegram.md) for a dedicated MTProto session.
 
