@@ -13,7 +13,7 @@ from second_brain.backup import backup_url
 from second_brain.capture_models import Cursor, Grant, PilotSourceGrant, Revision, Source
 from second_brain.pilot_approval import (
     PilotApproval,
-    PilotSelection,
+    PilotTarget,
     PrivatePilotSourceScope,
     read_approval,
     read_selection,
@@ -39,7 +39,7 @@ class PilotGrantUnavailable(ValueError):
 
 
 def issue_grant(
-    db: Session, config: JournalConfig, selection: PilotSelection, approval: PilotApproval,
+    db: Session, config: JournalConfig, selection: PilotTarget, approval: PilotApproval,
     *, previous_approval: PilotApproval | None = None,
 ) -> bool:
     selected = approval.source_scope

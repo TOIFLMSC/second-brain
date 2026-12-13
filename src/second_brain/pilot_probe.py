@@ -34,14 +34,13 @@ from second_brain.analysis.budget import record_usage, remaining, reserve
 from second_brain.analysis.extract import AnalysisInput
 from second_brain.analysis.provider import AnalysisRuntime, OpenAIProvider, SubmissionDenied
 from second_brain.backup import read_key
-from second_brain.pilot_approval import read_approval, read_selection
+from second_brain.pilot_approval import PilotSelection, read_approval, read_selection
 from second_brain.pilot_endpoint_proof import (
     EndpointCredentials,
     EndpointProof,
     write_endpoint_proof,
 )
 from second_brain.preflight import (
-    BACKUP_MAX_AGE,
     DatabaseIdentity,
     LocalPilot,
     inspect_database,
@@ -105,8 +104,8 @@ def locked_pilot_connection(engine: Engine, workspace_id: UUID) -> Iterator[Call
 class ProbeInputs:
     selection: Path
     approval: Path
-    backup: Path
-    restore_proof: Path
+    backup: Path | None
+    restore_proof: Path | None
     backup_key: Path
 
 
@@ -117,20 +116,28 @@ def authority(identity: DatabaseIdentity) -> tuple[object, ...]:
 def check_current(local: LocalPilot, credentials: EndpointCredentials, inputs: ProbeInputs) -> None:
     approval = local.approval
     now = datetime.now(UTC)
-    with inputs.backup.open("rb") as archive:
-        backup_digest = file_digest(archive, "sha256").hexdigest()
-    if backup_digest != local.recovery.archive_digest or not hmac.compare_digest(read_key(inputs.backup_key), local.backup_key):
-        raise ProbeUnavailable("Pilot recovery files changed")
-    restore = read_restore_proof(inputs.restore_proof, local.backup_key)
-    if (restore.workspace_id, restore.journal_id, restore.epoch, restore.schema_revision, restore.archive_digest) != (
-        local.identity.workspace_id, local.identity.journal_id, local.identity.epoch, local.identity.schema_revision,
-        local.recovery.archive_digest,
-    ) or not local.recovery.archive_created_at <= restore.completed_at <= now:
-        raise ProbeUnavailable("Pilot recovery proof changed")
+    if not hmac.compare_digest(read_key(inputs.backup_key), local.backup_key):
+        raise ProbeUnavailable("Pilot proof key changed")
+    if local.recovery is not None:
+        if inputs.backup is None or inputs.restore_proof is None:
+            raise ProbeUnavailable("Pilot recovery files are missing")
+        with inputs.backup.open("rb") as archive:
+            backup_digest = file_digest(archive, "sha256").hexdigest()
+        if backup_digest != local.recovery.archive_digest:
+            raise ProbeUnavailable("Pilot recovery files changed")
+        restore = read_restore_proof(inputs.restore_proof, local.backup_key)
+        if (restore.workspace_id, restore.journal_id, restore.epoch, restore.schema_revision, restore.archive_digest) != (
+            local.identity.workspace_id, local.identity.journal_id, local.identity.epoch, local.identity.schema_revision,
+            local.recovery.archive_digest,
+        ) or not local.recovery.archive_created_at <= restore.completed_at <= now:
+            raise ProbeUnavailable("Pilot recovery proof changed")
+    elif approval.local_storage_reference is None:
+        raise ProbeUnavailable("Pilot local storage approval is missing")
     checks, current = inspect_database(local.settings, approval.selection, local.bot, now)
     if current is None or authority(current) != authority(local.identity) or any(row.state != "pass" for row in checks):
         raise ProbeUnavailable("Pilot database authority changed")
-    bot, settings, runtime = BotConfig.from_env(), Settings.from_env(), AnalysisRuntime.from_env()
+    bot = BotConfig.from_env() if isinstance(approval.selection, PilotSelection) else None
+    settings, runtime = Settings.from_env(), AnalysisRuntime.from_env()
     if (
         bot != local.bot or settings != local.settings or runtime is None or not isinstance(runtime.provider, OpenAIProvider)
         or not provider_ready(runtime, approval.selection.source_id) or not text_only_runtime(settings, runtime)
@@ -147,7 +154,7 @@ def check_current(local: LocalPilot, credentials: EndpointCredentials, inputs: P
     if read_selection(inputs.selection) != approval.selection or read_approval(inputs.approval).digest != approval.digest:
         raise ProbeUnavailable("Pilot approval changed")
     now = datetime.now(UTC)
-    if now >= local.recovery.archive_created_at + BACKUP_MAX_AGE or any(row.state != "pass" for row in validate_approval(
+    if now >= local.ready_until or any(row.state != "pass" for row in validate_approval(
         approval, approval.selection, current, runtime, now=now, storage_checked=storage_checked, text_only=True,
     )):
         raise ProbeUnavailable("Pilot approval or local evidence expired")
@@ -198,7 +205,7 @@ def verify_bot(local: LocalPilot, credentials: EndpointCredentials, require: Cal
     ) as client:
         bot_api = TelegramBotAPI(client)
         require()
-        bot_api.verify_identity(local.bot)
+        bot_api.verify_identity(local.delivery_bot)
         require()
 
 
@@ -260,12 +267,13 @@ async def probe_endpoints(
     if available < local.provider.estimate(request):
         raise ProbeUnavailable("Pilot token budget unavailable")
     await verify_reader(local, credentials, require)
-    verify_bot(local, credentials, require)
+    if isinstance(local.approval.selection, PilotSelection):
+        verify_bot(local, credentials, require)
     model, used = verify_model(local, factory, require)
     require()
     return EndpointProof(
         approval_digest=local.approval.digest, credential_digest=local.credential_digest(credentials),
-        archive_digest=local.recovery.archive_digest, journal_id=local.identity.journal_id,
+        archive_digest=local.archive_digest, journal_id=local.identity.journal_id,
         epoch=local.identity.epoch, schema_revision=local.identity.schema_revision,
         response_model=model, probe_tokens=used, completed_at=datetime.now(UTC),
     )
@@ -276,9 +284,9 @@ def main() -> None:
     parser.add_argument("--confirm-network-check", action="store_true", required=True)
     parser.add_argument("--selection", type=Path, required=True)
     parser.add_argument("--approval", type=Path, required=True)
-    parser.add_argument("--backup", type=Path, required=True)
-    parser.add_argument("--restore-proof", type=Path, required=True)
-    parser.add_argument("--backup-key-file", type=Path, required=True)
+    parser.add_argument("--backup", type=Path)
+    parser.add_argument("--restore-proof", type=Path)
+    parser.add_argument("--backup-key-file", "--proof-key-file", type=Path, required=True)
     parser.add_argument("--endpoint-proof", type=Path, required=True)
     args = parser.parse_args()
     configure_pilot_logging()
@@ -302,7 +310,10 @@ def main() -> None:
                 if os.path.lexists(args.endpoint_proof):
                     raise ProbeUnavailable("An endpoint proof already exists at the selected path")
                 receipt = asyncio.run(probe_endpoints(local, credentials, sessionmaker(engine), require))
-                if verified_restore(args.backup, args.restore_proof, local.backup_key, local.identity) != local.recovery:
+                if local.recovery is not None and (
+                    inputs.backup is None or inputs.restore_proof is None
+                    or verified_restore(inputs.backup, inputs.restore_proof, local.backup_key, local.identity) != local.recovery
+                ):
                     raise ProbeUnavailable("The verified recovery artifact changed")
                 require()
                 write_endpoint_proof(args.endpoint_proof, local.backup_key, receipt)

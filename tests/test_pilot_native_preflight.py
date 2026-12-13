@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -159,11 +160,16 @@ def test_native_pilot_preflight_requires_a_real_restore(
     assert code == 1 and not report["local_ready"] and gates["separate_keys"] == "blocked"
 
 
+@pytest.mark.parametrize("private_batch", ["paired", "web"], indirect=True)
 def test_native_restore_cannot_return_private_analysis_after_losing_an_input(backup_databases, scoped_batch, tmp_path):
     _, source, target, _, bin_dir = backup_databases
     client, headers, local, factory, url, view = scoped_batch
     approval = local.approval
     selection = approval.selection
+    settings = replace(local.settings, bootstrap_token=None)
+    checks, identity = preflight.inspect_database(settings, selection, local.bot, datetime.now(UTC))
+    assert identity is not None and all(check.state == "pass" for check in checks)
+    assert any(check.name == "personal_recipient" for check in checks) == (local.bot is not None)
     evaluated = configured(local, lambda _: httpx.Response(200, content=result_bytes(approval)))
     assert run(evaluated, factory, view).state == "ready"
     neighbor = visible_batches(client, headers, url)[(103, 104)]

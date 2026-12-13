@@ -29,6 +29,7 @@ from second_brain.pilot_approval import (
     PilotApproval,
     PilotSelection,
     PilotSourceScope,
+    PilotTarget,
     PrivatePilotSourceScope,
     read_approval,
     read_selection,
@@ -94,12 +95,34 @@ class RecoveryEvidence:
 class LocalPilot:
     approval: PilotApproval
     identity: DatabaseIdentity
-    recovery: RecoveryEvidence
+    recovery: RecoveryEvidence | None
     settings: Settings = field(repr=False)
     runtime: AnalysisRuntime
-    bot: BotConfig
+    bot: BotConfig | None
     bot_credential: str = field(repr=False)
     backup_key: bytes = field(repr=False)
+
+    @property
+    def delivery_selection(self) -> PilotSelection:
+        if not isinstance(self.approval.selection, PilotSelection):
+            raise TypeError("The pilot has no approved Telegram delivery recipient")
+        return self.approval.selection
+
+    @property
+    def delivery_bot(self) -> BotConfig:
+        if self.bot is None or not isinstance(self.approval.selection, PilotSelection):
+            raise ValueError("The pilot has no approved Telegram delivery recipient")
+        return self.bot
+
+    @property
+    def archive_digest(self) -> str | None:
+        return self.recovery.archive_digest if self.recovery else None
+
+    @property
+    def ready_until(self) -> datetime:
+        if self.recovery is None:
+            return self.approval.expires_at
+        return min(self.approval.expires_at, self.recovery.archive_created_at + BACKUP_MAX_AGE)
 
     @property
     def provider(self) -> OpenAIProvider:
@@ -113,8 +136,8 @@ class LocalPilot:
 
     def proof_matches(self, proof: EndpointProof, credentials: EndpointCredentials, *, now: datetime) -> bool:
         return proof.matches(
-            self.approval, self.credential_digest(credentials), archive_digest=self.recovery.archive_digest,
-            archive_created_at=self.recovery.archive_created_at, epoch=self.identity.epoch,
+            self.approval, self.credential_digest(credentials), archive_digest=self.archive_digest,
+            archive_created_at=self.recovery.archive_created_at if self.recovery else None, epoch=self.identity.epoch,
             schema_revision=self.identity.schema_revision, now=now, max_age=BACKUP_MAX_AGE,
         )
 
@@ -124,7 +147,7 @@ def check(name: str, ok: bool) -> Check:
 
 
 def source_ready(
-    db: Session, selection: PilotSelection, snapshot: JournalSnapshot, *, now: datetime,
+    db: Session, selection: PilotTarget, snapshot: JournalSnapshot, *, now: datetime,
 ) -> bool:
     bindings = db.scalars(select(TelegramBinding).where(
         TelegramBinding.workspace_id == selection.workspace_id,
@@ -154,7 +177,7 @@ def source_ready(
     return selected
 
 
-def bound_source_scope(db: Session, selection: PilotSelection) -> PilotSourceScope | PrivatePilotSourceScope | None:
+def bound_source_scope(db: Session, selection: PilotTarget) -> PilotSourceScope | PrivatePilotSourceScope | None:
     binding = db.get(TelegramBinding, (selection.workspace_id, selection.source_id))
     scope = CaptureScope(selection.workspace_id, selection.source_id, selection.policy_ref)
     if binding is None:
@@ -235,7 +258,7 @@ def verified_restore(
 
 
 def inspect_database(
-    settings: Settings, selection: PilotSelection, bot: BotConfig | None, now: datetime,
+    settings: Settings, selection: PilotTarget, bot: BotConfig | None, now: datetime,
 ) -> tuple[list[Check], DatabaseIdentity | None]:
     url = backup_url(settings.database_url)
     if settings.synthetic_proposals or settings.bootstrap_token is not None or (
@@ -314,7 +337,8 @@ def inspect_database(
             if role_ok is not True:
                 return [check("runtime_database", False)], None
             results = [check("runtime_database", True)]
-            results.append(check("personal_recipient", recipient_ready(db, selection, bot)))
+            if isinstance(selection, PilotSelection):
+                results.append(check("personal_recipient", recipient_ready(db, selection, bot)))
             try:
                 journal, snapshot = checked_journal(db, settings.revocations, selection.workspace_id)
             except JournalUnavailable:
@@ -378,7 +402,7 @@ def telegram_files_ready(backup_key: bytes | None) -> list[Check]:
 
 
 def approval_checks(
-    approval_file: Path | None, selection: PilotSelection, identity: DatabaseIdentity | None,
+    approval_file: Path | None, selection: PilotTarget, identity: DatabaseIdentity | None,
     runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
 ) -> list[Check]:
     if approval_file is None:
@@ -391,11 +415,14 @@ def approval_checks(
 
 
 def validate_approval(
-    approval: PilotApproval, selection: PilotSelection, identity: DatabaseIdentity | None,
+    approval: PilotApproval, selection: PilotTarget, identity: DatabaseIdentity | None,
     runtime: AnalysisRuntime | None, *, now: datetime, storage_checked: bool, text_only: bool,
 ) -> list[Check]:
+    gates = APPROVAL_GATES if approval.local_storage_reference is None else (
+        *APPROVAL_GATES[:2], "local_storage_and_budget_approval",
+    )
     if identity is None or not approval.current(selection, identity.journal_id, now):
-        return [check(name, False) for name in APPROVAL_GATES]
+        return [check(name, False) for name in gates]
     retention_ok = False
     if identity.retention is not None and identity.maintenance is not None:
         version, digest, approved_at = identity.retention
@@ -427,11 +454,11 @@ def validate_approval(
         and (runtime.provider.name, runtime.provider.model, runtime.daily_token_limit)
         == (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit)
     )
-    return [check(name, ok) for name, ok in zip(APPROVAL_GATES, (retention_ok, source_ok, budget_ok), strict=True)]
+    return [check(name, ok) for name, ok in zip(gates, (retention_ok, source_ok, budget_ok), strict=True)]
 
 
 def inspect_local_pilot(
-    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+    selection_file: Path, backup: Path | None, proof: Path | None, backup_key_file: Path, approval_file: Path | None = None,
 ) -> tuple[list[Check], LocalPilot | None]:
     now = datetime.now(UTC)
     results: list[Check] = []
@@ -440,12 +467,14 @@ def inspect_local_pilot(
     except (OSError, ValueError):
         return [check("pilot_selection", False), *(Check(name, "pending") for name in APPROVAL_GATES)], None
     results.append(check("pilot_selection", True))
-    try:
-        bot = BotConfig.from_env()
-    except ValueError:
-        bot = None
-    bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
-    results.append(check("bot_credential_config", bot is not None and matches_bot_credential(bot, bot_credential)))
+    bot, bot_credential = None, ""
+    if isinstance(selection, PilotSelection):
+        try:
+            bot = BotConfig.from_env()
+        except ValueError:
+            pass
+        bot_credential = os.environ.get("SECOND_BRAIN_PERSONAL_BOT_TOKEN", "")
+        results.append(check("bot_credential_config", bot is not None and matches_bot_credential(bot, bot_credential)))
     try:
         settings = Settings.from_env()
         db_results, identity = inspect_database(settings, selection, bot, now)
@@ -460,29 +489,35 @@ def inspect_local_pilot(
         results.append(check("hosted_provider_config", provider_ready(runtime, selection.source_id)))
     except (ValueError, RuntimeError, OSError):
         results.append(check("hosted_provider_config", False))
+    approval = None
+    if approval_file is not None:
+        try:
+            approval = read_approval(approval_file)
+        except (OSError, ValueError):
+            pass
+    local_only = approval is not None and approval.selection == selection and approval.local_storage_reference is not None
     backup_key = None
     recovery = None
     try:
         backup_key = read_key(backup_key_file)
-        if identity is not None:
+        if not local_only and identity is not None and backup is not None and proof is not None:
             recovery = verified_restore(backup, proof, backup_key, identity)
     except (OSError, ValueError, RuntimeError):
         pass
-    results.append(check("recent_isolated_restore", recovery is not None))
+    if not local_only:
+        results.append(check("recent_isolated_restore", recovery is not None))
     files = telegram_files_ready(backup_key)
     results.extend(files)
     if approval_file is None:
         return [*results, *(Check(name, "pending") for name in APPROVAL_GATES)], None
-    try:
-        approval = read_approval(approval_file)
-    except (OSError, ValueError):
+    if approval is None:
         return [*results, *(check(name, False) for name in APPROVAL_GATES)], None
     results.extend(validate_approval(
         approval, selection, identity, runtime, now=datetime.now(UTC), text_only=text_only_runtime(settings, runtime),
-        storage_checked=recovery is not None and all(item.state == "pass" for item in files),
+        storage_checked=(local_only or recovery is not None) and all(item.state == "pass" for item in files),
     ))
     if (
-        settings is None or runtime is None or bot is None or identity is None or recovery is None or backup_key is None
+        settings is None or runtime is None or identity is None or backup_key is None
         or any(result.state != "pass" for result in results)
     ):
         return results, None
@@ -490,7 +525,7 @@ def inspect_local_pilot(
 
 
 def run_checks(
-    selection_file: Path, backup: Path, proof: Path, backup_key_file: Path, approval_file: Path | None = None,
+    selection_file: Path, backup: Path | None, proof: Path | None, backup_key_file: Path, approval_file: Path | None = None,
     endpoint_file: Path | None = None,
 ) -> list[Check]:
     results, local = inspect_local_pilot(selection_file, backup, proof, backup_key_file, approval_file)
@@ -512,9 +547,9 @@ def main() -> None:
     parser.add_argument("--profile", choices=("pilot",), required=True)
     parser.add_argument("--stage", choices=("local", "live"), default="live")
     parser.add_argument("--selection", type=Path, required=True)
-    parser.add_argument("--backup", type=Path, required=True)
-    parser.add_argument("--restore-proof", type=Path, required=True)
-    parser.add_argument("--backup-key-file", type=Path, required=True)
+    parser.add_argument("--backup", type=Path)
+    parser.add_argument("--restore-proof", type=Path)
+    parser.add_argument("--backup-key-file", "--proof-key-file", type=Path, required=True)
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--endpoint-proof", type=Path)
     args = parser.parse_args()

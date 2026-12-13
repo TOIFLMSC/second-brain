@@ -68,7 +68,7 @@ class AnalysisOutcome:
 
 def load_target(db: Session, local: LocalPilot, message_id: int) -> AnalysisTarget:
     approval, config = local.approval, local.settings.revocations
-    selection = approval.selection
+    selection = local.delivery_selection
     workspace, source = selection.workspace_id, selection.source_id
     if config is None or message_id not in approval.message_ids:
         raise ProbeUnavailable("The message is outside the approved pilot")

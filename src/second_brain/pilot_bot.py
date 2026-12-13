@@ -51,14 +51,15 @@ def main() -> None:
         _, local = inspect_local_pilot(inputs.selection, inputs.backup, inputs.restore_proof, inputs.backup_key, inputs.approval)
         if local is None:
             raise ProbeUnavailable("Complete local preflight before polling for pilot actions")
-        credentials = EndpointCredentials.from_env(local.bot, local.bot_credential, local.approval)
+        bot = local.delivery_bot
+        credentials = EndpointCredentials.from_env(bot, local.bot_credential, local.approval)
         engine = create_engine(
             local.settings.database_url, hide_parameters=True, connect_args={"passfile": os.devnull, "connect_timeout": 4},
         )
         try:
             workspace = local.identity.workspace_id
             base_url = f"https://api.telegram.org/bot{credentials.bot_credential}/"
-            with engine.connect() as control, locked_personal_poller(control, workspace, local.bot.bot_id) as verify:
+            with engine.connect() as control, locked_personal_poller(control, workspace, bot.bot_id) as verify:
                 def require() -> None:
                     try:
                         verify()
@@ -81,7 +82,7 @@ def main() -> None:
                     transport = TelegramBotAPI(client, before_body=require)
                     factory = sessionmaker(engine)
                     actions = PilotActions(local, factory, require, send, transport.answer_callback)
-                    poller = PersonalBotPoller(factory, workspace, local.bot, transport, pilot=actions)
+                    poller = PersonalBotPoller(factory, workspace, bot, transport, pilot=actions)
                     while True:
                         try:
                             poller.poll_once()

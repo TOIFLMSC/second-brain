@@ -24,7 +24,7 @@ The test runs the production CLI against a restricted runtime role and three sep
 
 ## Select the source and recipient
 
-Keep the selection file in local storage. For a public source, register a fresh binding in Web and choose original test posts published after registration. For a private topic, follow the [private forum rehearsal](#rehearse-exact-reads-in-a-private-forum-topic). Confirm the private bot pairing using the approved setup in the [Telegram guide](telegram.md). Leave the ordinary registry grant at `deny`.
+Keep the selection file in local storage. For a public source, register a fresh binding in Web and choose original test posts published after registration. For a private topic, follow the [private forum rehearsal](#rehearse-exact-reads-in-a-private-forum-topic). For a pilot with Telegram delivery or replies, confirm the private bot pairing using the approved setup in the [Telegram guide](telegram.md). Leave the ordinary registry grant at `deny`.
 
 Open the source detail in Web and use the UUID at the end of its address. Use that UUID and the configured bot and owner IDs to look up the exact selection in a read-only local `psql` session with `sb_runtime`. Replace the three values before running the query. A confirmed match returns one JSON object. Preserve the exact decimal value of `peer_id` when saving it.
 
@@ -70,7 +70,21 @@ The provider check verifies the configured OpenAI client, a daily token limit th
 
 Register the topic from the Telegram catalog with a dedicated reader session that already belongs to the forum. The private approval uses `source_scope` with `username` set to `null`, `peer_kind` set to `supergroup`, `role` set to `collection`, the positive numeric `topic_id`, and the same `grant_starts_at` and `grant_expires_at` fields used by the public approval. Include the reader account ID and the selected message IDs in the approval. A private message can predate registration if its ID is explicitly selected. Keep the underlying registry grant at `deny`.
 
-Set `SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE` to the absolute path of a protected local file containing the forum's invite link. The probe checks the identity of the private forum through the reader's existing membership. Keep the invite file outside the public checkout. The importer asks for each approved message by ID and rechecks the membership. An original text post, a forwarded text and a reply can each be captured in the selected topic. Replies retain the parent message ID. The importer does not fetch the parent or the forwarded source. Existing retention and recovery checks apply.
+For a private pilot reviewed entirely in Web, use a selection with `mode` set to `web`. Build it from the exact registered binding:
+
+```sql
+\set pilot_source_id '<source UUID>'
+SELECT json_build_object(
+    'workspace_id', workspace_id, 'source_id', source_id, 'policy_ref', policy_ref,
+    'generation', generation, 'peer_id', peer_id, 'mode', 'web'
+)
+FROM telegram_bindings
+WHERE source_id = :'pilot_source_id'::uuid;
+```
+
+Use the same selection in the approval file. The Web mode verifies the reader, topic, exact posts, storage, consent, project snapshot and model configuration. For profiles with backups it also checks recovery. The endpoint probe verifies the reader and makes the synthetic model request. The paired selection above also verifies the bot and is used by the Telegram delivery and reply commands.
+
+Set `SECOND_BRAIN_PILOT_PRIVATE_LOCATOR_FILE` to the absolute path of a protected local file containing the forum's invite link. The probe checks the identity of the private forum through the reader's existing membership. Keep the invite file outside the public checkout. The importer asks for each approved message by ID and rechecks the membership. An original text post, a forwarded text, a reply and the caption of a regular photo can each be captured in the selected topic. Replies retain the parent message ID. This procedure reads only the text on the selected messages.
 
 The private import keeps its edits local. The message type, topic, reply parent and any Telegram grouping ID are kept with the exact capture and deleted with it. The message body remains on the existing revision. After upgrading a database and reapplying the runtime database grants, a fresh point read of an existing approved message can attach its verified grouping metadata to the same capture. Follow [the private batch analysis procedure](#analyze-one-approved-private-batch) to analyze the exact version. The ordinary reader still excludes the private binding. Public-post analysis, delivery and follow-up use the public pilot route below.
 
@@ -137,7 +151,7 @@ Save the owner's explicit approval as `.local/pilot-approval.json` in owner-cont
 | `reader_user_id`, `message_ids`, `consent_reference` | The Telegram account ID expected to read the selected posts, their exact numeric message IDs and a reference to the separately retained consent and processing authorization |
 | `project_id`, `project_revision`, `project_digest` | The one active confirmed project snapshot approved for model context. `second_brain.projects.project_digest` calculates its digest from the stored name, question, goal and constraints |
 | `retention_version`, `retention_digest`, `sweep_interval_seconds` | The approved rule version and digest in the independent journal and the interval used by the maintenance process |
-| `encrypted_storage_reference` | A reference to the operator's verification of encryption for the local data, session artifacts and recovery storage |
+| `encrypted_storage_reference` or `local_storage_reference` | For an encrypted data directory, record the operator's verification. Use `local_storage_reference` for a one-source `web` pilot in an owner-restricted local directory without backup. Use one field |
 | `budget` | `provider` set to `openai`, the exact `model` and `daily_token_limit`, `currency` as a three-letter code, `daily_minor_units` as the monetary ceiling in minor units, and `accounting_reference` for the billing controls |
 | `approved_at`, `expires_at` | The approval window as ISO 8601 timestamps with offsets. Set the grant expiry to the same end time. Include enough time for the seven-day revisit |
 
@@ -149,7 +163,7 @@ FROM telegram_bindings
 WHERE source_id = :'pilot_source_id'::uuid;
 ```
 
-The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling and the cryptographic recovery evidence. The billing controls and storage encryption outside the backup format remain the operator's evidence.
+The first source check uses selected text posts and one approved confirmed project. Keep passive Telegram intake, linked document fetching and hosted media analysis off for this configuration. Include a post's original link as provenance. The approval records monetary and storage evidence outside Git. Preflight verifies the local token ceiling. For a profile that uses backups, it also verifies the recovery evidence. The operator verifies the billing controls and access to the data directory.
 
 ## Record the exact-post grant
 
@@ -165,7 +179,9 @@ Use text messages within the approved scope. For a public source, use original p
 
 ## Prove recovery and run the check
 
-Create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore. Keep the staging database isolated and point preflight at the original runtime database.
+For a `web` approval with `local_storage_reference`, skip the archive and restore steps. Use a locally generated key for the endpoint receipt via `--proof-key-file`. Omit `--backup` and `--restore-proof` from the preflight, probe and import commands. The receipt contains service verification metadata without source text.
+
+For approval with `encrypted_storage_reference`, create a fresh encrypted backup and restore it into an isolated staging database via the [recovery procedure](restore.md). Request a new proof file during the restore. Keep the staging database isolated and point preflight at the original runtime database.
 
 ```shell
 uv run --frozen python -m second_brain.restore restore .local/snapshot.sbk --key-file .local/backup.key --minimum-epoch <confirmed-epoch> --proof-file .local/restore.sbp
@@ -181,13 +197,13 @@ A zero exit code with `--stage local` means the offline checks passed. The repor
 
 ## Verify the approved endpoints
 
-Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and either public source ownership or private forum membership through MTProto, checks the bot identity and its stored private-chat pairing, and submits one synthetic request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+Run the following command only when the owner has authorized the external checks and the synthetic Responses request. It first completes the local checks. It then verifies the reader account and either public source ownership or private forum membership through MTProto. For a paired selection it also checks the bot identity and its stored private-chat pairing. It submits one synthetic model request with empty evidence and project lists. The request reserves tokens from the configured daily limit. Its observed usage is charged to that budget. Actual post capture, analysis of source text and card delivery belong to the separate pilot run. [Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) · [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ```shell
 uv run --frozen python -m second_brain.pilot_probe --confirm-network-check --selection .local/pilot.json --approval .local/pilot-approval.json --backup .local/snapshot.sbk --restore-proof .local/restore.sbp --backup-key-file .local/backup.key --endpoint-proof .local/endpoints.sbp
 ```
 
-The probe writes an encrypted receipt to a fresh local path with the approval, recovery artifact, journal epoch, and credentials bound to it. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration and authenticated backup are current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms readiness. The pilot run records card delivery separately.
+The probe writes an authenticated receipt to a fresh local path bound to the approval, journal epoch and credentials. Profiles with backups also bind the recovery artifact. Keep the receipt outside Git. The default preflight stage verifies the receipt locally while the approved configuration is current. Add `--endpoint-proof .local/endpoints.sbp` to the preflight command and omit `--stage local`. A zero exit confirms readiness. The paired pilot run records card delivery separately.
 
 ## Import the approved posts
 

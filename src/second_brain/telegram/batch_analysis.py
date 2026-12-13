@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from second_brain.analysis.budget import record_usage, reserve
 from second_brain.analysis.extract import AnalysisInvalid, ProjectContext
 from second_brain.analysis.provider import SubmissionDenied
-from second_brain.pilot_approval import PrivatePilotSourceScope
+from second_brain.pilot_approval import PilotSelection, PrivatePilotSourceScope
 from second_brain.pilot_probe import PILOT_ERRORS, ProbeUnavailable
 from second_brain.preflight import LocalPilot, recipient_ready
 from second_brain.projects import active_confirmed_snapshots, lock_project, project_digest
@@ -53,7 +53,8 @@ def load_target(db: Session, local: LocalPilot, batch_id: UUID, version: int) ->
     workspace, source_id = selection.workspace_id, selection.source_id
     if config is None or not isinstance(source_scope, PrivatePilotSourceScope):
         raise ProbeUnavailable("Batch analysis requires an approved private topic and a journal")
-    lock_bot(db, workspace, selection.bot_id)
+    if isinstance(selection, PilotSelection):
+        lock_bot(db, workspace, selection.bot_id)
     lock_source(db, workspace, source_id)
     lock_retention_policy(db, workspace)
     lock_project(db, workspace, approval.project_id)
@@ -63,7 +64,7 @@ def load_target(db: Session, local: LocalPilot, batch_id: UUID, version: int) ->
     if (
         scope is None or (journal.journal_id, snapshot.epoch) != (local.identity.journal_id, local.identity.epoch)
         or local.identity.workspace_id != workspace or not approval.current(selection, journal.journal_id, scope.now)
-        or not recipient_ready(db, selection, local.bot)
+        or isinstance(selection, PilotSelection) and not recipient_ready(db, selection, local.bot)
         or policy is None or (policy.version, policy.rules.digest) != (approval.retention_version, approval.retention_digest)
         or (local.provider.name, local.provider.model, local.runtime.daily_token_limit, local.runtime.hosted_sources)
         != (approval.budget.provider, approval.budget.model, approval.budget.daily_token_limit, {source_id})

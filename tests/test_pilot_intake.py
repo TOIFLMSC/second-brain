@@ -209,6 +209,26 @@ def test_private_point_reader_preserves_various_posts_replies_and_forward_bodies
     assert points[2].address == f"https://t.me/c/{approval.selection.peer_id}/{topic_id}/61"
 
 
+@pytest.mark.parametrize("photo_kind", ["caption", "blank", "spoiler", "expiring"])
+def test_private_point_reader_only_uses_the_caption_of_a_regular_photo(point_approval, photo_kind):
+    approval = private_approval(point_approval)
+    post = message(55, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=TOPIC))
+    post.media = types.MessageMediaPhoto(spoiler=photo_kind == "spoiler", ttl_seconds=1 if photo_kind == "expiring" else None)
+    if photo_kind == "blank":
+        post.message = ""
+    second = message(59, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=TOPIC))
+    wire = PrivatePointRpc(approval, [post, second])
+    directory = MtprotoDirectory(wire, 17)
+    if photo_kind == "caption":
+        first, _ = asyncio.run(read_approved_posts(directory, approval, permitted, PRIVATE_INVITE))
+        assert first.text == post.message and first.photo is None and first.pdf is None
+        assert wire.read_ids == [55, 59]
+    else:
+        with pytest.raises(PilotIntakeUnavailable, match="pilot_message_changed"):
+            asyncio.run(read_approved_posts(directory, approval, permitted, PRIVATE_INVITE))
+        assert wire.read_ids == [55]
+
+
 @pytest.mark.parametrize("problem", ["not_member", "public", "protected", "wrong_topic", "cross_chat_reply"])
 def test_private_point_reader_never_falls_back_to_chat_history(point_approval, problem):
     approval = private_approval(point_approval)

@@ -13,6 +13,7 @@ from telethon import functions, types
 from second_brain.captures import Envelope, Receipt, capture, digest
 from second_brain.pilot_approval import (
     PilotApproval,
+    PilotSelection,
     PilotSourceScope,
     PrivatePilotSourceScope,
     private_origin,
@@ -130,9 +131,15 @@ def exact_observations(
             or message.date is None or peer.public and (
                 message.fwd_from is not None or message.grouped_id is not None or not original_in_topic(message, peer)
             )
-            or message.ttl_period or message.media is not None and not isinstance(
-                message.media, (types.MessageMediaEmpty, types.MessageMediaWebPage),
-            )
+            or message.ttl_period
+        ):
+            raise PilotIntakeUnavailable("pilot_message_changed")
+        media = message.media
+        # An explicitly selected private photo can supply its caption through the text-only path.
+        if (
+            media is not None and not isinstance(media, (types.MessageMediaEmpty, types.MessageMediaWebPage))
+            and not (isinstance(rule, PrivatePilotSourceScope) and isinstance(media, types.MessageMediaPhoto)
+                     and not (media.ttl_seconds or media.spoiler))
         ):
             raise PilotIntakeUnavailable("pilot_message_changed")
         order = point_revision(message.date, message.edit_date)
@@ -237,7 +244,8 @@ def store_approved_posts(
         raise PilotIntakeUnavailable("pilot_message_changed")
     receipts: list[tuple[Receipt, bool]] = []
     with ExitStack() as guard, factory.begin() as db:
-        lock_bot(db, selection.workspace_id, selection.bot_id)
+        if isinstance(selection, PilotSelection):
+            lock_bot(db, selection.workspace_id, selection.bot_id)
         lock_telegram_peer(db, selection.workspace_id, source.peer_kind, selection.peer_id)
         lock_source(db, selection.workspace_id, selection.source_id)
         lock_retention_policy(db, selection.workspace_id)

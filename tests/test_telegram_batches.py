@@ -15,6 +15,7 @@ from test_retention import approved, rules
 
 from second_brain import telegram_batches
 from second_brain.capture_models import Capture
+from second_brain.pilot_approval import WebPilotSelection
 from second_brain.pilot_grant import PilotGrantUnavailable, issue_grant
 from second_brain.sources import insert_source
 from second_brain.telegram.batch_models import BatchOperation, BatchVersion
@@ -44,8 +45,16 @@ def private_batch(capture_context, pilot_setup, request):
             "source_id": source_id, "policy_ref": binding.policy_ref, "peer_id": binding.peer_id, "generation": binding.generation,
         })
         at = binding.since.replace(microsecond=0) - timedelta(days=1)
-    message_ids = getattr(request, "param", (101, 102, 103, 104, 105, 106, 108))
-    approval = private_approval(template).model_copy(update={"selection": selection, "message_ids": message_ids})
+    default_ids = (101, 102, 103, 104, 105, 106, 108)
+    variant = getattr(request, "param", default_ids)
+    message_ids = default_ids if variant in ("paired", "web") else variant
+    if variant == "web":
+        selection = WebPilotSelection(**selection.model_dump(exclude={"bot_id", "owner_user_id", "chat_id", "link_id"}), mode="web")
+    updates = {"selection": selection, "message_ids": message_ids}
+    if variant == "web":
+        updates.update({"encrypted_storage_reference": None, "local_storage_reference": "synthetic private runtime directory"})
+    approval = private_approval(template).model_copy(update=updates)
+    approval = type(approval).model_validate_json(approval.model_dump_json())
     assert activate(capture_context, (selection, approval, config))
     return client, headers, engine, config, approval, at
 

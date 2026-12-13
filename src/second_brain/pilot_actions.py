@@ -16,7 +16,7 @@ from second_brain.decision_models import Decision, Idea, Proposal, ProposalConte
 from second_brain.decisions import DeclineRequest, record_decline
 from second_brain.pilot_delivery import PilotCard, SendPilotCard, load_card
 from second_brain.pilot_probe import PILOT_ERRORS, ProbeUnavailable
-from second_brain.preflight import BACKUP_MAX_AGE, LocalPilot
+from second_brain.preflight import LocalPilot
 from second_brain.proposal_store import current_evidence
 from second_brain.retention_access import operational_deadline, retention_observed
 from second_brain.retention_policy import deadline
@@ -89,7 +89,7 @@ class PilotActions:
         except PILOT_ERRORS:
             raise ProbeUnavailable("Pilot action authority changed") from None
         now = datetime.now(UTC)
-        if now >= min(self.local.approval.expires_at, self.local.recovery.archive_created_at + BACKUP_MAX_AGE):
+        if now >= self.local.ready_until:
             raise ProbeUnavailable("Pilot action authority expired")
 
     def handle(self, update: BotUpdate) -> None:
@@ -103,7 +103,7 @@ class PilotActions:
             except BotTransportError:
                 log.warning("Telegram did not acknowledge a pilot callback")
         elif result.answer is not None:
-            until = min(self.local.approval.expires_at, self.local.recovery.archive_created_at + BACKUP_MAX_AGE)
+            until = self.local.ready_until
             try:
                 self.send_prompt(Prompt(result.answer), until)
             except BotSendUnknown:
@@ -116,7 +116,7 @@ class PilotActions:
         selection = self.local.approval.selection
         with ExitStack() as guard, self.factory.begin() as db:
             now = datetime.now(UTC)
-            if not mark_update(db, selection.workspace_id, self.local.bot, update, now):
+            if not mark_update(db, selection.workspace_id, self.local.delivery_bot, update, now):
                 return None
             match = self.match(db, update)
             if match is None:
@@ -154,8 +154,8 @@ class PilotActions:
     def match(
         self, db: Session, update: BotUpdate,
     ) -> tuple[PersonalBotDelivery, PersonalBotAction | None, PersonalBotDraft | None] | str | None:
-        selection = self.local.approval.selection
-        workspace, bot = selection.workspace_id, self.local.bot
+        selection = self.local.delivery_selection
+        workspace, bot = selection.workspace_id, self.local.delivery_bot
         callback = update.callback_query
         if callback is not None:
             message = callback.message
@@ -236,7 +236,7 @@ class PilotActions:
         if observed is None:
             return NEUTRAL
         retained_until = deadline(snapshot.retention, observed, "telegram", "derived")
-        valid_until = min(approval.expires_at, self.local.recovery.archive_created_at + BACKUP_MAX_AGE)
+        valid_until = self.local.ready_until
         return ScopedCard(card, min(valid_until, retained_until) if retained_until is not None else valid_until)
 
     def require_until(self, until: datetime) -> None:
@@ -305,8 +305,8 @@ class PilotActions:
     def effect_card(
         self, db: Session, effect: Effect,
     ) -> tuple[PersonalBotDelivery, ScopedCard, PersonalBotDraft | None] | None:
-        selection = self.local.approval.selection
-        linked = linked_delivery(db, selection.workspace_id, self.local.bot, effect.delivery_id)
+        selection = self.local.delivery_selection
+        linked = linked_delivery(db, selection.workspace_id, self.local.delivery_bot, effect.delivery_id)
         if linked is None:
             return None
         chat, delivery = linked
@@ -379,7 +379,7 @@ class PilotActions:
             self.require_until(until)
             started = True
 
-        message = self.send(self.local.approval.selection.chat_id, prompt.text, prompt.markup, before_body)
+        message = self.send(self.local.delivery_selection.chat_id, prompt.text, prompt.markup, before_body)
         if not started or type(message) is not int or not 0 < message < 2**63:
             raise BotSendUnknown("Pilot prompt acknowledgement was unavailable")
         return message

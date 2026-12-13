@@ -14,7 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from telethon.sessions import StringSession
 
 from second_brain.analysis.provider import OpenAIProvider
-from second_brain.pilot_approval import PilotApproval, PrivatePilotSourceScope
+from second_brain.pilot_approval import PilotApproval, PrivatePilotSourceScope, WebPilotSelection
 from second_brain.telegram.bot_config import BotConfig, matches_bot_credential
 from second_brain.telegram.session_file import SessionFile, telegram_api
 
@@ -24,7 +24,7 @@ MAX_BYTES = 4096
 
 @dataclass(frozen=True)
 class EndpointCredentials:
-    bot: BotConfig
+    bot: BotConfig | None
     bot_credential: str = field(repr=False)
     reader_api_id: int
     reader_api_hash: str = field(repr=False)
@@ -32,8 +32,11 @@ class EndpointCredentials:
     private_invite: str | None = field(default=None, repr=False)
 
     @classmethod
-    def from_env(cls, bot: BotConfig, bot_credential: str, approval: PilotApproval | None = None) -> "EndpointCredentials":
-        if not matches_bot_credential(bot, bot_credential):
+    def from_env(cls, bot: BotConfig | None, bot_credential: str, approval: PilotApproval | None = None) -> "EndpointCredentials":
+        web_only = approval is not None and isinstance(approval.selection, WebPilotSelection)
+        if web_only:
+            bot, bot_credential = None, ""
+        elif bot is None or not matches_bot_credential(bot, bot_credential):
             raise ValueError("Invalid pilot bot credential")
         session = SessionFile.from_env().read()
         if StringSession(session).auth_key is None:
@@ -52,8 +55,10 @@ class EndpointCredentials:
         return cls(bot, bot_credential, api_id, api_hash, session, private_invite)
 
     def digest(self, key: bytes, provider: OpenAIProvider, database_url: str) -> str:
+        bot = self.bot
+        recipient = ["private-web"] if bot is None else [bot.bot_id, bot.username.lower(), bot.owner_user_id, self.bot_credential]
         settings = [
-            database_url, self.bot.bot_id, self.bot.username.lower(), self.bot.owner_user_id, self.bot_credential,
+            database_url, *recipient,
             self.reader_api_id, self.reader_api_hash, self.reader_session, provider.model, provider.credential_tag(key),
         ]
         if self.private_invite is not None:
@@ -67,7 +72,7 @@ class EndpointProof(BaseModel):
 
     approval_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     credential_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    archive_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    archive_digest: str | None = Field(pattern=r"^[0-9a-f]{64}$")
     journal_id: UUID
     epoch: int = Field(strict=True, ge=0)
     schema_revision: str = Field(pattern=r"^[a-zA-Z0-9_]{1,32}$")
@@ -76,15 +81,16 @@ class EndpointProof(BaseModel):
     completed_at: AwareDatetime
 
     def matches(
-        self, approval: PilotApproval, credential_digest: str, *, archive_digest: str,
-        archive_created_at: datetime, epoch: int, schema_revision: str, now: datetime, max_age: timedelta,
+        self, approval: PilotApproval, credential_digest: str, *, archive_digest: str | None,
+        archive_created_at: datetime | None, epoch: int, schema_revision: str, now: datetime, max_age: timedelta,
     ) -> bool:
         return (
             self.approval_digest == approval.digest and hmac.compare_digest(self.credential_digest, credential_digest)
             and self.archive_digest == archive_digest and self.journal_id == approval.journal_id
             and (self.epoch, self.schema_revision) == (epoch, schema_revision)
-            and max(archive_created_at, approval.approved_at) <= self.completed_at <= now < approval.expires_at
-            and now < archive_created_at + max_age
+            and approval.approved_at <= self.completed_at <= now < approval.expires_at
+            and (archive_created_at <= self.completed_at and now < archive_created_at + max_age
+                 if archive_created_at is not None else approval.local_storage_reference is not None)
         )
 
 

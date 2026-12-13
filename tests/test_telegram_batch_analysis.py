@@ -37,6 +37,7 @@ from second_brain.analysis.provider import (
 )
 from second_brain.capture_models import Capture
 from second_brain.decision_models import ProposalContent
+from second_brain.pilot_approval import PilotSelection
 from second_brain.pilot_probe import ProbeUnavailable
 from second_brain.preflight import DatabaseIdentity, LocalPilot, RecoveryEvidence
 from second_brain.retention_sweep import sweep_local_source
@@ -65,11 +66,12 @@ def scoped_batch(private_batch):
     url = f"/telegram-batches/{selection.source_id}"
     view = visible_batches(client, headers, url)[(101, 102, 106, 108)]
     factory = sessionmaker(engine)
-    with factory.begin() as db:
-        db.add(PersonalBotLink(
-            workspace_id=selection.workspace_id, bot_id=selection.bot_id, link_id=selection.link_id,
-            expected_user_id=BOT.owner_user_id, user_id=BOT.owner_user_id, chat_id=CHAT,
-        ))
+    if isinstance(selection, PilotSelection):
+        with factory.begin() as db:
+            db.add(PersonalBotLink(
+                workspace_id=selection.workspace_id, bot_id=selection.bot_id, link_id=selection.link_id,
+                expected_user_id=BOT.owner_user_id, user_id=BOT.owner_user_id, chat_id=CHAT,
+            ))
     journal = config.open(selection.workspace_id)
     local = LocalPilot(
         approval=approval, identity=DatabaseIdentity(selection.workspace_id, "synthetic", journal.journal_id,
@@ -77,7 +79,9 @@ def scoped_batch(private_batch):
         recovery=RecoveryEvidence("a" * 64, datetime.now(UTC)), settings=client.app.state.settings,
         runtime=AnalysisRuntime(OpenAIProvider("synthetic-value", approval.budget.model), approval.budget.daily_token_limit,
                                 frozenset({selection.source_id})),
-        bot=BOT, bot_credential=f"{BOT.bot_id}:" + "0" * 22, backup_key=b"synthetic-key".ljust(32, b"z"),
+        bot=BOT if isinstance(selection, PilotSelection) else None,
+        bot_credential=f"{BOT.bot_id}:" + "0" * 22 if isinstance(selection, PilotSelection) else "",
+        backup_key=b"synthetic-key".ljust(32, b"z"),
     )
     return client, headers, local, factory, url, view
 
@@ -131,9 +135,12 @@ def test_web_pilot_prepares_with_a_backup_key_outside_the_archive_location(tmp_p
     assert not prepared
 
 
+@pytest.mark.parametrize("private_batch", ["paired", "web"], indirect=True)
 def test_web_analysis_starts_once_and_recovers_exact_status(scoped_batch):
-    client, headers, local, _, url, view = scoped_batch
+    client, headers, local, factory, url, view = scoped_batch
     target = f"{url}/{view['batch_id']}/analysis"
+    with factory() as db:
+        assert bool(db.scalars(select(PersonalBotLink.bot_id)).all()) == (local.bot is not None)
     params = {"version": view["version"]}
     assert client.get(f"{target}/status", params=params, headers=headers).json() == {"state": "unconfigured", "result": None}
     released, started = Event(), Event()
