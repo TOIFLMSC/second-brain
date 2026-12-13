@@ -21,7 +21,10 @@ function Article({ children, query, ready, focusStart = false, label = "Карт
     ? locationFor("entry", { id: query.get("decision"), q: query.get("q"), date: query.get("date") })
     : from === "journal" ? locationFor("journal", { q: query.get("q") })
     : from === "telegram" ? locationFor("telegram")
-    : from === "today" ? locationFor("today", { day: query.get("day"), project: query.get("project"), event: query.get("event") })
+    : from === "today" ? locationFor("today", {
+      day: query.get("day"), project: query.get("project"), event: query.get("event"),
+      idea: query.get("idea"), version: query.get("version"), as_of: query.get("as_of"),
+    })
     : locationFor("inbox", { project: query.get("project") });
   const exit = () => back(destination, from);
   useLayoutEffect(() => {

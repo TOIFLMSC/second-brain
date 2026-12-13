@@ -1,6 +1,6 @@
 """Assemble an event from its current, independently permitted observations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid5
@@ -30,6 +30,7 @@ class Publication:
     actor_scope: tuple[str, str]
     topic_id: int | None
     analyze: bool
+    related_at: datetime | None = None
 
     @property
     def key(self) -> RevisionKey:
@@ -43,6 +44,7 @@ class BriefEvidence(BaseModel):
     role: Role
     observed_at: datetime
     excerpt: str | None = None
+    returned_after_feedback: bool = False
 
 
 @dataclass
@@ -263,5 +265,7 @@ def assemble_events(
         identity = members[root].identity
         name = f"separate/{root[0]}/{members[root].revision.document_id}" if root in links else "/".join(identity)
         event_id = uuid5(workspace_id, name)
+        if role in ("supports", "challenges") and key in links:
+            member = replace(member, related_at=links[key].recorded_at)
         events.setdefault(event_id, Event(event_id, [])).publications.append((member, role))
     return events

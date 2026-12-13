@@ -3,19 +3,19 @@
 import base64
 import binascii
 import hmac
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from sqlalchemy import and_, func, or_, select, tuple_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from second_brain.auth import (
     MutationIdentity,
@@ -24,12 +24,20 @@ from second_brain.auth import (
     lock_owner_session,
 )
 from second_brain.brief_events import BriefEvidence, Event, Publication, assemble_events
+from second_brain.brief_feedback_store import (
+    FeedbackChoice,
+    FeedbackState,
+    feedback_choice,
+    feedback_sequence,
+    load_feedback,
+)
 from second_brain.brief_models import EventLink, TelegramVerifiedWindow
 from second_brain.capture_models import Capture, Cursor, Grant, Revision, Source
 from second_brain.db import Db, Project, ProjectSnapshot
 from second_brain.decision_models import Decision, Idea, Proposal, ProposalContent
 from second_brain.ideas import settings_for
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef
+from second_brain.projects import lock_project
 from second_brain.proposal_store import material_change_after
 from second_brain.retention_access import operational_expired, retention_observed
 from second_brain.retention_policy import MaterialKind, RetentionUse, deadline
@@ -86,7 +94,9 @@ class BriefView(BaseModel):
     coverage_complete: bool
     coverage: list[Coverage]
     cards: list[BriefCard]
+    selected_card: BriefCard | None = None
     next_cursor: str | None = None
+    feedback_revision: int = 0
 
 
 class BriefCursor(BaseModel):
@@ -99,6 +109,7 @@ class BriefCursor(BaseModel):
     source_scope: str
     as_of: AwareDatetime
     seen: dict[UUID, UUID]
+    feedback_revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -109,6 +120,7 @@ class Candidate:
     question_match: bool
     event_id: UUID
     primary: bool
+    material: Publication
 
 
 def encode_cursor(value: BriefCursor, key: str) -> str:
@@ -261,25 +273,27 @@ def eligible_candidates(
             continue
         if accept is not None and not accept(proposal):
             continue
-        eligible.append(Candidate(proposal, content, project, content.analysis_provider is not None, event_id, primary))
+        eligible.append(Candidate(proposal, content, project, content.analysis_provider is not None, event_id, primary, member))
     return eligible
 
 
 def event_cards(
     candidates: list[Candidate], events: dict[UUID, Event], start: datetime, cutoff: datetime,
-    day_state: BriefCursor,
+    day_state: BriefCursor, choices_feedback: dict[UUID, FeedbackChoice] | None = None,
 ) -> list[BriefCard]:
-    choices: list[tuple[UUID, Candidate]] = []
+    choices: list[tuple[UUID, Candidate, FeedbackChoice]] = []
     for candidate in candidates:
         event_id = candidate.event_id
-        if event_id in day_state.seen:
+        feedback = (choices_feedback or {}).get(candidate.proposal.id, FeedbackChoice())
+        if feedback.hidden:
             continue
         if (
             candidate.proposal.published_at < start
             and not any(start <= item.revision.observed_at <= cutoff for item, _ in events[event_id].publications)
+            and not (feedback.returns_at is not None and start <= feedback.returns_at <= cutoff)
         ):
             continue
-        choices.append((event_id, candidate))
+        choices.append((event_id, candidate, feedback))
     choices.sort(key=lambda pair: (
         pair[1].content.revisit_state == "condition_observed", pair[1].question_match,
         pair[1].primary and events[pair[0]].count("selection") > 0,
@@ -290,54 +304,137 @@ def event_cards(
     selected = set(day_state.seen)
     per_project: Counter[UUID] = Counter(day_state.seen.values())
     cards = []
-    for event_id, candidate in choices:
+    by_project: dict[UUID, list[tuple[UUID, Candidate, FeedbackChoice]]] = defaultdict(list)
+    for pair in choices:
+        by_project[pair[1].project.project_id].append(pair)
+    project_priority = {key: iter(sorted(items, key=lambda pair: pair[2].demoted)) for key, items in by_project.items()}
+    for _, original, _ in choices:
+        event_id, candidate, feedback = next(project_priority[original.project.project_id])
         project = candidate.project
         if event_id in selected or per_project[project.project_id] >= MAX_PER_PROJECT:
             continue
-        proposal, content = candidate.proposal, candidate.content
         event = events[event_id]
         selected.add(event_id)
         per_project[project.project_id] += 1
-        reasons = []
-        if content.revisit_state == "condition_observed":
-            reasons.append("Выполнилось условие возврата")
-        if candidate.question_match:
-            reasons.append("Связано с вопросом проекта")
-        if candidate.primary and event.count("selection"):
-            reasons.append("Отмечено в подборке")
-        independent = event.independent("supports") if candidate.primary else 0
-        disagreements = event.independent("challenges") if candidate.primary else 0
-        if independent:
-            reasons.append("Есть независимое подтверждение")
-        cards.append(BriefCard(
-            event_id=event_id, idea_id=proposal.idea_id, proposal_id=proposal.id, version=proposal.version,
-            project_id=project.project_id, project_name=project.name, project_question=project.question,
-            title=content.title, summary=content.summary, next_step=content.next_step,
-            counterargument=content.counterargument, uncertainty=content.uncertainty, revisit=content.revisit_state,
-            previous_decision_id=content.previous_decision_id, priority_reasons=reasons or ["Новое предложение"],
-            publication_count=event.count("primary", "republish", "supports", "challenges"),
-            selection_count=event.count("selection"), comment_count=event.count("comment"),
-            independent_confirmations=independent, independent_disagreements=disagreements,
-            evidence=event.evidence(),
-        ))
+        card = render_brief_card(candidate, event)
+        add_return_reason(card, feedback, start, cutoff)
+        cards.append(card)
         if len(selected) == MAX_CARDS:
             break
     return cards
 
 
+def add_return_reason(card: BriefCard, feedback: FeedbackChoice, start: datetime, cutoff: datetime) -> None:
+    if feedback.returns_at is None or not start <= feedback.returns_at <= cutoff:
+        return
+    card.priority_reasons.insert(0, "Появилось новое основание после отсрочки")
+    for item in card.evidence:
+        if (item.source_id, item.revision_id) == feedback.return_evidence:
+            item.returned_after_feedback = True
+
+
+def render_brief_card(candidate: Candidate, event: Event) -> BriefCard:
+    proposal, content, project = candidate.proposal, candidate.content, candidate.project
+    reasons = []
+    if content.revisit_state == "condition_observed":
+        reasons.append("Выполнилось условие возврата")
+    if candidate.question_match:
+        reasons.append("Связано с вопросом проекта")
+    if candidate.primary and event.count("selection"):
+        reasons.append("Отмечено в подборке")
+    independent = event.independent("supports") if candidate.primary else 0
+    disagreements = event.independent("challenges") if candidate.primary else 0
+    if independent:
+        reasons.append("Есть независимое подтверждение")
+    return BriefCard(
+        event_id=event.id, idea_id=proposal.idea_id, proposal_id=proposal.id, version=proposal.version,
+        project_id=project.project_id, project_name=project.name, project_question=project.question,
+        title=content.title, summary=content.summary, next_step=content.next_step,
+        counterargument=content.counterargument, uncertainty=content.uncertainty, revisit=content.revisit_state,
+        previous_decision_id=content.previous_decision_id, priority_reasons=reasons or ["Новое предложение"],
+        publication_count=event.count("primary", "republish", "supports", "challenges"),
+        selection_count=event.count("selection"), comment_count=event.count("comment"),
+        independent_confirmations=independent, independent_disagreements=disagreements,
+        evidence=event.evidence(),
+    )
+
+
+def exact_brief_card(
+    db: Session, snapshot: JournalSnapshot, scopes: set[UUID], state: BriefCursor, now: datetime,
+    events: dict[UUID, Event], feedback: FeedbackState, start: datetime, idea_id: UUID, version: int,
+) -> BriefCard | None:
+    workspace = state.workspace
+    idea = db.get(Idea, (workspace, idea_id))
+    if idea is None or idea.source_id not in scopes or state.project not in (None, idea.project_id):
+        return None
+    project = lock_project(db, workspace, idea.project_id)
+    if project.archived_at is not None:
+        return None
+    proposal = db.get(Proposal, (workspace, idea_id, version))
+    content = db.get(ProposalContent, (workspace, idea_id, version))
+    if proposal is None or proposal.published_at > state.as_of or content is None:
+        return None
+    if not proposal_available(db, snapshot, content, now=now):
+        return None
+    edition = db.get(Revision, (workspace, content.source_id, content.revision_id), options=[defer(Revision.body)])
+    if edition is None or edition.local_only or edition.observed_at > state.as_of or edition.occurred_at > state.as_of:
+        return None
+    passport = db.get(ProjectSnapshot, (workspace, idea.project_id, idea.project_revision))
+    if passport is None:
+        return None
+    unchanged = db.scalar(select(Revision.id).where(
+        Revision.workspace_id == workspace, Revision.source_id == edition.source_id, Revision.id == edition.id,
+        ~material_change_after(Revision, as_of=state.as_of),
+    )) is not None
+    for event in events.values():
+        for item, role in event.publications:
+            witness = item.revision
+            identical_edition = unchanged and (
+                witness.source_id, witness.document_id, witness.policy_ref, witness.digest
+            ) == (edition.source_id, edition.document_id, edition.policy_ref, edition.digest)
+            if item.key == (edition.source_id, edition.id) or identical_edition:
+                candidate = Candidate(proposal, content, passport, content.analysis_provider is not None, event.id, role == "primary", item)
+                card = render_brief_card(candidate, event)
+                add_return_reason(card, feedback_choice(db, feedback, candidate, event, state.as_of), start, state.as_of)
+                return card
+    event_id = uuid5(workspace, f"brief-edition/{edition.source_id}/{edition.document_id}")
+    actor = ("source", str(edition.source_id))
+    publication = Publication(edition, (*actor, str(edition.document_id)), actor, edition.telegram_topic_id, True)
+    candidate = Candidate(proposal, content, passport, content.analysis_provider is not None, event_id, True, publication)
+    return render_brief_card(candidate, Event(event_id, [(publication, "primary")]))
+
+
 def build_brief(
     db: Session, snapshot: JournalSnapshot, scopes: set[UUID], state: BriefCursor, now: datetime,
     start: datetime, end: datetime, *, accept: Callable[[Proposal], bool] | None = None,
+    selected_event: UUID | None = None, selected_edition: tuple[UUID, int] | None = None,
+    selected_as_of: datetime | None = None,
 ) -> tuple[BriefView, datetime | None]:
     workspace = state.workspace
     expiry = next_access_expiry(db, workspace, snapshot, scopes, state.as_of, now)
     events = assemble_events(db, workspace, snapshot, scopes, state.as_of, now)
     candidates = eligible_candidates(db, workspace, snapshot, state.project, events, state.as_of, now, accept=accept)
     coverage = brief_coverage(db, workspace, snapshot, scopes, start, end, now)
+    feedback = load_feedback(db, workspace)
+    selected = None
+    if selected_edition is not None:
+        selected_state = state
+        selected_events = events
+        if selected_as_of is not None and selected_as_of != state.as_of:
+            selected_state = state.model_copy(update={"as_of": selected_as_of})
+            selected_events = assemble_events(db, workspace, snapshot, scopes, selected_as_of, now)
+        selected = exact_brief_card(db, snapshot, scopes, selected_state, now, selected_events, feedback, start, *selected_edition)
+    elif selected_event is not None:
+        focused = [candidate for candidate in candidates if candidate.event_id == selected_event]
+        focused_cards = event_cards(focused, events, start, state.as_of, state)
+        selected = focused_cards[0] if focused_cards else None
+    choices = {candidate.proposal.id: feedback_choice(db, feedback, candidate, events[candidate.event_id], state.as_of)
+               for candidate in candidates} if feedback.sequence else None
     return BriefView(
         day=state.day, timezone=state.timezone, as_of=state.as_of,
         coverage_complete=bool(coverage) and all(item.status == "complete" for item in coverage),
-        coverage=coverage, cards=event_cards(candidates, events, start, state.as_of, state),
+        coverage=coverage, cards=event_cards(candidates, events, start, state.as_of, state, choices),
+        selected_card=selected, feedback_revision=feedback.sequence,
     ), expiry
 
 
@@ -348,6 +445,9 @@ def get_brief(
     project_id: UUID | None = None, source_id: Annotated[list[UUID] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_CARDS)] = MAX_CARDS,
     cursor: Annotated[str | None, Query(max_length=4096)] = None,
+    event_id: UUID | None = None, idea_id: UUID | None = None,
+    version: Annotated[int | None, Query(gt=0, le=2**31 - 1)] = None,
+    selected_as_of: AwareDatetime | None = None,
 ) -> BriefView:
     workspace = identity.workspace_id
     start, end = day_bounds(day, timezone)
@@ -359,6 +459,10 @@ def get_brief(
         lock_source(db, workspace, source)
     journal, snapshot = checked_journal(db, settings_for(request).revocations, workspace)
     now = datetime.now(UTC)
+    if (idea_id is None) != (version is None) or (selected_as_of is not None and idea_id is None):
+        raise HTTPException(422, "Choose an exact brief card and version")
+    if selected_as_of is not None and not start <= selected_as_of <= min(now, end - timedelta(microseconds=1)):
+        raise HTTPException(422, "Brief card observation time is outside this view")
     source_scope = sha256(b"".join(source.bytes for source in sorted(scopes))).hexdigest()
     params = workspace, day, timezone, project_id, source_scope
     state = decode_cursor(cursor, identity.token_digest) if cursor else BriefCursor(
@@ -367,7 +471,14 @@ def get_brief(
     )
     if (state.workspace, state.day, state.timezone, state.project, state.source_scope) != params:
         raise HTTPException(422, "Brief cursor does not match this view")
-    view, expiry = build_brief(db, snapshot, scopes, state, now, start, end)
+    selected_edition = (idea_id, version) if idea_id is not None and version is not None else None
+    view, expiry = build_brief(
+        db, snapshot, scopes, state, now, start, end, selected_event=event_id,
+        selected_edition=selected_edition, selected_as_of=selected_as_of,
+    )
+    if cursor and state.feedback_revision != view.feedback_revision:
+        raise HTTPException(409, "Brief feedback changed; reload the day")
+    state.feedback_revision = view.feedback_revision
     if len(view.cards) > limit:
         view.cards = view.cards[:limit]
         for card in view.cards:
@@ -375,6 +486,8 @@ def get_brief(
         view.next_cursor = encode_cursor(state, identity.token_digest)
     with journal.guard_epoch(snapshot.epoch):
         active_owner_session(db, identity.token_digest)
+        if feedback_sequence(db, workspace) != view.feedback_revision:
+            raise HTTPException(409, "Brief feedback changed; reload the day")
         if expiry is not None and datetime.now(UTC) >= expiry:
             raise HTTPException(503, "Evidence access changed during the brief. Reload this view.")
         response.headers["Cache-Control"] = "no-store"
