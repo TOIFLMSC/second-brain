@@ -216,6 +216,9 @@ def recheck_lease(
         if not observed:
             finish_recheck(db, lease, "unavailable", min(runtime.interval, RETRY_DELAY))
             return
+        if observed[0].media_type == PDF_TYPE and not can_analyze(db, config, lease.evidence, use="media_derived"):
+            finish_recheck(db, lease, "unavailable", min(runtime.interval, RETRY_DELAY))
+            return
         citation = checked[0]
         # Settle the lease before writing evidence, in the same transaction.
         state = finish_recheck(db, lease, "unchanged", runtime.interval)

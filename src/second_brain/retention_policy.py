@@ -12,6 +12,39 @@ from pydantic import BaseModel, ConfigDict, Field
 Duration = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
 MaterialKind = Literal["telegram", "manual"]
 RetentionUse = Literal["material", "media", "derived", "media_derived", "operations"]
+RemovalKind = Literal["edition", "delivery", "album_part", "album_media", "observation", "album_observation"]
+
+
+@dataclass(frozen=True)
+class RemovalKey:
+    source_id: UUID
+    kind: RemovalKind
+    digest: str
+    position: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            self.kind not in ("edition", "delivery", "album_part", "album_media", "observation", "album_observation")
+            or not 0 <= self.position <= 2**63 - 1
+            or len(self.digest) != 64 or any(char not in "0123456789abcdef" for char in self.digest)
+        ):
+            raise ValueError("Invalid retired resource key")
+
+    @classmethod
+    def for_value(cls, source_id: UUID, kind: RemovalKind, value: str, position: int = 0) -> "RemovalKey":
+        return cls(source_id, kind, sha256(value.encode()).hexdigest(), position)
+
+
+@dataclass(frozen=True)
+class RemovalReceipt:
+    key: RemovalKey
+    receipt_id: UUID
+    epoch: int
+    observed_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.epoch < 1 or self.observed_at.utcoffset() is None:
+            raise ValueError("Invalid retention removal receipt")
 
 
 class RetentionRules(BaseModel):

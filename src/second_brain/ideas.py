@@ -12,6 +12,7 @@ from second_brain.analysis.fetch import DocumentFetcher, PdfPageSpan
 from second_brain.analysis.linked import RecheckStatus, linked_observations, record_recheck
 from second_brain.analysis.ocr import ImageBox, OCRLine
 from second_brain.analysis.ocr_models import OCRSnapshot
+from second_brain.analysis.pdf import PDF_TYPE
 from second_brain.analysis.pdf_ocr import PdfOcrPage
 from second_brain.analysis.processor import can_analyze
 from second_brain.analysis.revisit import RevisitState
@@ -359,8 +360,10 @@ def recheck_documents(
             if active_owner_session(db, identity.token_digest).workspace_id != identity.workspace_id:
                 raise HTTPException(401, "Owner session required")
             revision = db.get(Revision, (scope.workspace_id, scope.source_id, ref.revision_id))
+            fresh_content = readable_content(db, config, idea, version)
             return (
-                revision is not None and eligible_revision(db, revision)
+                fresh_content is not None and fresh_content.revision_id == ref.revision_id
+                and revision is not None and eligible_revision(db, revision)
                 and db.scalar(idea_proposals(idea).with_only_columns(Proposal.version).limit(1)) == version
             )
 
@@ -378,6 +381,10 @@ def recheck_documents(
             current = linked_observations(db, ref)
             if baseline != {url: row.generation for url, row in current.items()}:
                 raise HTTPException(409, "Document observations changed during recheck")
+            if any(item.media_type == PDF_TYPE for item in observed.values()) and not can_analyze(
+                db, config, ref, use="media_derived",
+            ):
+                observed = {url: item for url, item in observed.items() if item.media_type != PDF_TYPE}
             checks = record_recheck(db, ref, documents, observed, current, background=False)
         response.headers["Cache-Control"] = "no-store"
         return [DocumentCheck(ordinal=ordinal, status=status) for ordinal, status in checks.items()]

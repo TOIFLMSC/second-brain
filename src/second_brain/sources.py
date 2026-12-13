@@ -18,7 +18,7 @@ from second_brain.auth import MutationIdentity, OwnerIdentity
 from second_brain.capture_models import AlbumAttempt, Capture, Cursor, Grant, Revision, Source
 from second_brain.db import Db
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
-from second_brain.retention_access import retention_observed, retention_visible
+from second_brain.retention_access import positions_after, retention_observed, retention_visible
 from second_brain.revocation_journal import JournalSnapshot
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
@@ -708,7 +708,7 @@ def preview_source(
         raise HTTPException(404, "Source preview unavailable")
     body = Revision.body if mode is AccessMode.ANALYZE else literal(None)
     ranked = select(
-        Revision.id, Revision.origin, body.label("body"), Revision.observed_at,
+        Revision.id, Revision.origin, body.label("body"), Revision.observed_at, Revision.document_id, Revision.source_order,
         retention_observed(snapshot, Revision).label("retention_start"),
         func.row_number().over(
             partition_by=Revision.document_id, order_by=(Revision.source_order.desc(), Revision.id),
@@ -721,6 +721,7 @@ def preview_source(
     rows = db.execute(
         select(ranked).where(
             ranked.c.position == 1,
+            ~positions_after(workspace_id, source_id, ranked.c.document_id, ranked.c.source_order),
             retention_visible(snapshot, ranked.c.retention_start, literal("telegram"), now=now, use="material"),
         ).order_by(ranked.c.observed_at.desc(), ranked.c.id).limit(20)
     )

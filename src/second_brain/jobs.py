@@ -36,6 +36,15 @@ class Lease:
     generation: int = 0
 
 
+def media_job() -> ColumnElement[bool]:
+    return or_(
+        Job.stage == OCR_ANALYSIS,
+        Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
+        Job.stage.startswith(TELEGRAM_PDF_PREFIX, autoescape=True),
+        Job.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX, autoescape=True),
+    )
+
+
 def visible_job(snapshot: JournalSnapshot, *, now: datetime) -> ColumnElement[bool]:
     denied_sources = {entry.source_id for entry in snapshot.entries} | snapshot.scope_denials
     denied_documents = select(Revision.id).where(
@@ -47,19 +56,13 @@ def visible_job(snapshot: JournalSnapshot, *, now: datetime) -> ColumnElement[bo
     if not snapshot.retention:
         return allowed
     observed = retention_observed(snapshot, Revision)
-    media_stage = or_(
-        Job.stage == OCR_ANALYSIS,
-        Job.stage.startswith(TELEGRAM_PHOTO_PREFIX, autoescape=True),
-        Job.stage.startswith(TELEGRAM_PDF_PREFIX, autoescape=True),
-        Job.stage.startswith(TELEGRAM_PDF_ANALYSIS_PREFIX, autoescape=True),
-    )
     retained = select(Revision.id).join(
         Source, (Source.workspace_id == Revision.workspace_id) & (Source.id == Revision.source_id),
     ).where(
         Revision.workspace_id == Job.workspace_id, Revision.source_id == Job.source_id,
         Revision.id == Job.revision_id,
         retention_visible(snapshot, observed, Source.kind, now=now, use="material"),
-        or_(~media_stage, retention_visible(snapshot, observed, Source.kind, now=now, use="media_derived")),
+        or_(~media_job(), retention_visible(snapshot, observed, Source.kind, now=now, use="media_derived")),
         or_(Job.stage != LINKED_ANALYSIS, retention_visible(snapshot, observed, Source.kind, now=now, use="derived")),
     ).correlate(Job).exists()
     return and_(allowed, retained)

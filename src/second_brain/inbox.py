@@ -36,6 +36,7 @@ from second_brain.proposal_store import (
 )
 from second_brain.retention_access import (
     evidence_retained,
+    positions_after,
     proposal_uses_media,
     retention_observed,
     retention_visible,
@@ -511,6 +512,7 @@ def inbox_candidates(
         ))
         .where(
             latest.c.position == 1,
+            ~positions_after(workspace_id, latest.c.source_id, latest.c.document_id, latest.c.source_order),
             retention_visible(snapshot, latest.c.retention_start, grants.c.kind, now=now, use="material"),
             ~select(visible_ideas.c.id).where(
             visible_ideas.c.source_id == latest.c.source_id,

@@ -2,15 +2,35 @@
 
 from datetime import datetime, timedelta
 from itertools import pairwise
+from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, false, func, or_, select, true
+from sqlalchemy import ColumnElement, SQLColumnExpression, and_, false, func, or_, select, true
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
-from second_brain.capture_models import Revision, Source
+from second_brain.capture_models import Document, RetiredPosition, Revision, Source
 from second_brain.decision_models import ProposalContent, ProposalDocument, ProposalFragment
 from second_brain.policy import CaptureScope, EvidenceRef
 from second_brain.retention_policy import MaterialKind, RetentionUse
 from second_brain.revocation_journal import JournalSnapshot
+
+
+def positions_after(
+    workspace: UUID | SQLColumnExpression[UUID], source: UUID | SQLColumnExpression[UUID],
+    document: UUID | SQLColumnExpression[UUID], order: int | SQLColumnExpression[int],
+    *, before: int | None = None,
+) -> ColumnElement[bool]:
+    query = select(RetiredPosition.source_order).where(
+        RetiredPosition.workspace_id == workspace, RetiredPosition.source_id == source,
+        RetiredPosition.document_id == document, RetiredPosition.source_order > order,
+    )
+    watermark = select(Document.id).where(
+        Document.workspace_id == workspace, Document.source_id == source, Document.id == document,
+        Document.retention_watermark > order,
+    )
+    if before is not None:
+        query = query.where(RetiredPosition.source_order < before)
+        watermark = watermark.where(Document.retention_watermark < before)
+    return or_(query.correlate_except(RetiredPosition).exists(), watermark.correlate_except(Document).exists())
 
 
 def retention_observed(
@@ -19,7 +39,7 @@ def retention_observed(
     if not snapshot.retention:
         return revision.observed_at
     first = aliased(Revision)
-    return select(func.min(first.observed_at)).where(
+    return select(func.min(func.least(first.observed_at, first.retention_start))).where(
         first.workspace_id == revision.workspace_id, first.source_id == revision.source_id,
         first.document_id == revision.document_id, first.source_order == revision.source_order,
     ).correlate(revision).scalar_subquery()

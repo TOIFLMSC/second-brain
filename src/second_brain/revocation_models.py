@@ -70,3 +70,13 @@ class RetentionApprovalReceipt(Base):
     epoch: Mapped[int] = mapped_column(BigInteger)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     rules_digest: Mapped[str] = mapped_column(String(64))
+
+
+class RetentionSweepReceipt(Base):
+    __tablename__ = "retention_sweep_receipts"
+    __table_args__ = (CheckConstraint("epoch > 0", name="retention_sweep_epoch"),)
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    journal_id: Mapped[UUID]
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    removals_digest: Mapped[str] = mapped_column(String(64))

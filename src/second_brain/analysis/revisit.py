@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.analysis.extract import AnalysisInput, EvidenceFragment, GroundedProposal
 from second_brain.analysis.ocr_models import OCRSnapshot
-from second_brain.capture_models import Revision, Source
+from second_brain.capture_models import RetiredPosition, Revision, Source
 from second_brain.db import ProjectSnapshot
 from second_brain.decision_models import (
     Decision,
@@ -112,11 +112,16 @@ def novelty_unproven(
     earlier = history.where(Revision.observed_at <= since)
     if snapshot.retention:
         # If part of the old record is unreadable, absence cannot prove novelty.
+        if db.scalar(select(RetiredPosition.source_order).where(
+            RetiredPosition.workspace_id == revision.workspace_id, RetiredPosition.source_id == revision.source_id,
+            RetiredPosition.document_id == revision.document_id, RetiredPosition.first_observed_at <= since,
+        ).limit(1)) is not None:
+            return True
         observed = retention_observed(snapshot, Revision)
         material = retention_visible(snapshot, observed, Source.kind, now=now, use="material")
         derived = retention_visible(snapshot, observed, Source.kind, now=now, use="derived")
         media = retention_visible(snapshot, observed, Source.kind, now=now, use="media_derived")
-        if db.scalar(earlier.where(~material).limit(1)) is not None:
+        if db.scalar(earlier.where(or_(~material, Revision.history_pruned)).limit(1)) is not None:
             return True
         expired_derived = history.where(~derived)
         expired_media = history.where(~media)

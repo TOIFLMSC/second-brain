@@ -18,6 +18,7 @@ from second_brain.decision_models import (
     ProposalDocument,
     ProposalFragment,
 )
+from second_brain.retention_access import positions_after
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,14 @@ class ProposalText:
 
 def material_change_after(revision: type[Revision]) -> ColumnElement[bool]:
     later = aliased(Revision)
-    return select(later.id).where(
+    known_change = select(later.id).where(
         later.workspace_id == revision.workspace_id, later.source_id == revision.source_id,
         later.document_id == revision.document_id, later.source_order > revision.source_order,
         or_(later.digest != revision.digest, later.policy_ref != revision.policy_ref),
     ).correlate(revision).exists()
+    return or_(known_change, positions_after(
+        revision.workspace_id, revision.source_id, revision.document_id, revision.source_order,
+    ))
 
 
 def current_evidence(db: Session, workspace_id: UUID, source_id: UUID, revision_id: UUID) -> bool:

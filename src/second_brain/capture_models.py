@@ -97,6 +97,7 @@ class Document(Base):
     source_id: Mapped[UUID] = mapped_column(primary_key=True)
     id: Mapped[UUID] = mapped_column(primary_key=True)
     external_key: Mapped[str] = mapped_column(String(255))
+    retention_watermark: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Revision(Base):
@@ -142,11 +143,47 @@ class Revision(Base):
     source_order: Mapped[int] = mapped_column(BigInteger)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    retention_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_pruned: Mapped[bool] = mapped_column(server_default=false())
     mode: Mapped[str] = mapped_column(String(16))
     origin: Mapped[str] = mapped_column(String(2048))
     local_only: Mapped[bool] = mapped_column(server_default=false())
     body: Mapped[str | None] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
+
+
+class RetiredPosition(Base):
+    __tablename__ = "capture_retired_positions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "document_id"],
+            ["capture_documents.workspace_id", "capture_documents.source_id", "capture_documents.id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    document_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_order: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    first_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RetiredDelivery(Base):
+    __tablename__ = "capture_retired_deliveries"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id", "document_id"],
+            ["capture_documents.workspace_id", "capture_documents.source_id", "capture_documents.id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_retired_delivery_document", "workspace_id", "source_id", "document_id"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    delivery_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[UUID]
 
 
 class Capture(Base):

@@ -12,7 +12,7 @@ from alembic import command
 from alembic.config import Config
 from conftest import seeded_capture
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from test_analysis import (
     BODY,
     QUOTE,
@@ -48,17 +48,22 @@ from second_brain.backup import (
     unseal,
     write_backup,
 )
+from second_brain.capture_models import Capture
+from second_brain.captures import Envelope, capture
 from second_brain.db import grant_runtime_privileges
 from second_brain.policy import AccessMode
 from second_brain.preflight import PilotSelection, inspect_database, recovery_ready
+from second_brain.proposal_store import current_evidence
 from second_brain.restore_proof import read_restore_proof
 from second_brain.retention import approve
 from second_brain.retention_policy import RetentionRules
+from second_brain.retention_sweep import sweep_local
 from second_brain.revocation_journal import JournalConfig, JournalUnavailable
 from second_brain.revoke import can_publish
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.normalize import EventKind
+from second_brain.telegram.reader import ReadBatch, read_batch
 
 
 def test_authenticated_backup_hides_manifest_and_payload(tmp_path):
@@ -111,7 +116,8 @@ def test_backup_tools_share_endpoint_and_inherit_no_app_secrets(monkeypatch):
     assert "SECOND_BRAIN_BOOTSTRAP_TOKEN" not in environment
 
 
-@pytest.mark.parametrize("kind", ["manual", "retention", "album_source", "album_publication", "linked", "pdf", "native_pdf",
+@pytest.mark.parametrize("kind", ["manual", "retention", "retention_after_archive", "album_source",
+                                 "album_publication", "linked", "pdf", "native_pdf",
                                  "native_scan", "ocr"])
 def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
     pg_tools = os.environ.get("SECOND_BRAIN_PG_BIN_DIR")
@@ -249,8 +255,11 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                     )) == 1
                 source_id = envelope["source_id"]
             else:
-                assert send(context, note="synthetic restore body").status_code == 201
                 source_id = context[3]["source_id"]
+                if kind == "retention_after_archive":
+                    retained_feed = register(context, FEED)
+                else:
+                    assert send(context, note="synthetic restore body").status_code == 201
                 if kind == "retention":
                     retained_ref = stored_reference(context)
                     with source_engine.begin() as conn:
@@ -288,13 +297,36 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
                 assert outcome.coverage and outcome.coverage.through == 16
                 assert original.epoch == 1 and [entry.grouped_ids for entry in ledger.snapshot().deletions] == [(), (71,)]
                 expected_epoch = 2
-            elif kind == "retention":
+            elif kind in ("retention", "retention_after_archive"):
+                if kind == "retention_after_archive":
+                    assert send(context, source_order=2).status_code == 201
+                    archived_album = event(message=201, position=12, grouped_id=91, text="Retired synthetic caption")
+                    archived_photo = event(message=101, position=13, photo_id=7001, text="Retained synthetic caption")
+                    partial_album = event(
+                        message=301, position=14, grouped_id=92, photo_id=7002, text="Retained synthetic album caption",
+                    )
+                    assert apply(context, retained_feed, FEED, (archived_album, archived_photo, partial_album),
+                                 VerifiedRange(10, 14), closed_albums={91, 92}).accepted == 3
+                    with source_engine.begin() as conn:
+                        old_observation = {"old": datetime.now(UTC) - timedelta(minutes=5)}
+                        conn.execute(text("UPDATE capture_revisions SET observed_at = :old"), old_observation)
+                        conn.execute(text("UPDATE telegram_album_parts SET observed_at = :old"), old_observation)
+                        very_old = {"old": datetime.now(UTC) - timedelta(hours=2)}
+                        conn.execute(text(
+                            "UPDATE capture_revisions SET observed_at = :old WHERE body = 'Retired synthetic caption'",
+                        ), very_old)
+                        conn.execute(text("UPDATE telegram_album_parts SET observed_at = :old WHERE grouped_id = 91"), very_old)
                 with Session(source_engine) as db, db.begin():
                     accepted_policy = approve(db, journal, manifest.workspace_id, RetentionRules(
-                        telegram_text_seconds=60, manual_capture_seconds=60, media_seconds=30,
+                        telegram_text_seconds=3600 if kind == "retention_after_archive" else 60,
+                        manual_capture_seconds=60, media_seconds=30,
                         derived_seconds=60, operational_seconds=600,
                     ), expected_version=0)
                     assert accepted_policy.epoch == expected_epoch
+                if kind == "retention_after_archive":
+                    assert sweep_local(sessionmaker(source_engine), journal, manifest.workspace_id) == (2, 0)
+                    expected_epoch = journal.open(manifest.workspace_id).snapshot().epoch
+                    assert expected_epoch > accepted_policy.epoch
             else:
                 response = context[0].post(f"/sources/{source_id}/revoke", headers=context[1])
                 response.raise_for_status()
@@ -328,9 +360,39 @@ def test_real_encrypted_restore_replays_later_revocations(tmp_path, kind):
             assert witness.archive_digest == sha256(artifact.read_bytes()).hexdigest()
             assert witness.epoch == expected_epoch and witness.workspace_id == manifest.workspace_id
             assert witness.journal_id == manifest.journal_id
+            if kind == "retention_after_archive":
+                with Session(target_engine) as db, db.begin():
+                    assert db.scalar(text("SELECT count(*) FROM capture_retired_positions")) == 0
+                    assert db.scalar(text("SELECT epoch FROM retention_sweep_receipts")) == expected_epoch
+                    incoming = Envelope.model_validate({**context[3], "source_order": 2})
+                    for attempt in (incoming, incoming.model_copy(update={"delivery_key": "new-transport-delivery"})):
+                        receipt, _ = capture(db, manifest.workspace_id, attempt, journal)
+                        assert receipt.status == "denied" and receipt.capture_id is None
+                    late = incoming.model_copy(update={"source_order": 1, "delivery_key": "late-edition"})
+                    receipt, _ = capture(db, manifest.workspace_id, late, journal)
+                    assert receipt.status == "accepted" and receipt.late
+                    db.flush()
+                    written = db.get(Capture, (manifest.workspace_id, late.source_id, receipt.capture_id))
+                    assert not current_evidence(db, manifest.workspace_id, late.source_id, written.revision_id)
+                    fresh = incoming.model_copy(update={"source_order": 3, "delivery_key": "new-edition"})
+                    receipt, _ = capture(db, manifest.workspace_id, fresh, journal)
+                    assert receipt.status == "accepted"
+                    ordinary = event(message=105, position=16, text="Fresh synthetic post")
+                    batch = read_batch(db, manifest.workspace_id, retained_feed[1], journal, ReadBatch(
+                        FEED, 1, (archived_album, archived_photo, partial_album, ordinary),
+                        VerifiedRange(10, 16), closed_albums={91, 92},
+                    ))
+                    assert batch.accepted == 3 and batch.repeats == 1 and batch.coverage.through == 16
+                    assert db.scalar(text("SELECT count(*) FROM telegram_capture_photos")) == 0
+                    captions = db.scalars(text("SELECT body FROM capture_revisions WHERE retention_start < observed_at")).all()
+                    assert {archived_photo.text, partial_album.text} <= set(captions)
+                return
             if kind == "retention":
                 with Session(target_engine) as db:
-                    assert db.scalar(text("SELECT count(*) FROM capture_revisions")) == 1
+                    assert db.scalar(text("SELECT count(*) FROM capture_revisions")) == 0
+                    assert db.scalar(text("SELECT count(*) FROM capture_jobs")) == 0
+                    assert db.scalar(text("SELECT count(*) FROM capture_retired_positions")) == 1
+                    assert db.scalar(text("SELECT count(*) FROM capture_retired_deliveries")) == 1
                     assert db.scalar(text("SELECT epoch FROM retention_approval_receipts")) == expected_epoch
                     assert not can_publish(db, journal, [retained_ref], AccessMode.ANALYZE)
                     with pytest.raises(JournalUnavailable):

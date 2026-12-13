@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from second_brain.capture_models import Capture, Cursor, Document, PendingAlbumMember
 from second_brain.captures import Envelope, capture, digest
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
+from second_brain.retention_access import positions_after
 from second_brain.revocation_journal import Journal, JournalConfig, JournalSnapshot
 from second_brain.revocation_models import PublicationDeletionReceipt
 from second_brain.revoke import (
@@ -133,6 +134,7 @@ def read_original(
             Capture.workspace_id == workspace_id,
             Capture.source_id == source_id,
             Capture.policy_ref == binding.policy_ref,
+            ~positions_after(workspace_id, source_id, Capture.document_id, Capture.source_order),
             or_(Document.external_key == f"telegram:{original.message_id}", Document.id == member_document),
         ).order_by(Capture.source_order.desc(), Capture.observed_at.desc(), Capture.id).limit(1)
     )

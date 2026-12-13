@@ -180,9 +180,15 @@ def inspect_database(
                     AND NOT has_any_column_privilege(rolname, 'public.capture_grants', 'INSERT,UPDATE')
                     AND NOT has_table_privilege(rolname, 'public.capture_sources', 'DELETE,TRUNCATE')
                     AND NOT has_any_column_privilege(rolname, 'public.capture_sources', 'INSERT,UPDATE')
-                    AND has_table_privilege(rolname, 'public.retention_approval_receipts', 'SELECT')
-                    AND NOT has_table_privilege(rolname, 'public.retention_approval_receipts', 'DELETE,TRUNCATE')
-                    AND NOT has_any_column_privilege(rolname, 'public.retention_approval_receipts', 'INSERT,UPDATE')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM unnest(ARRAY[
+                            'public.retention_approval_receipts', 'public.retention_sweep_receipts',
+                            'public.capture_retired_positions', 'public.capture_retired_deliveries'
+                        ]) AS tables(name)
+                        WHERE NOT has_table_privilege(rolname, tables.name, 'SELECT')
+                           OR has_table_privilege(rolname, tables.name, 'DELETE,TRUNCATE')
+                           OR has_any_column_privilege(rolname, tables.name, 'INSERT,UPDATE')
+                    )
                 FROM pg_roles WHERE rolname = current_user AND rolname = 'sb_runtime'
             """))
             heads = MigrationContext.configure(db.connection()).get_current_heads()

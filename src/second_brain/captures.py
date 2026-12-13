@@ -19,7 +19,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import Capture, Document, Job, Revision
+from second_brain.capture_models import (
+    Capture,
+    Document,
+    Job,
+    RetiredDelivery,
+    RetiredPosition,
+    Revision,
+)
 from second_brain.db import Db
 from second_brain.jobs import (
     LOCAL_PREPARATION,
@@ -29,7 +36,8 @@ from second_brain.jobs import (
 )
 from second_brain.policy import AccessMode, CaptureScope, EvidenceRef, admit
 from second_brain.projects import Name, lock_project, require_active_project
-from second_brain.retention_access import evidence_retained
+from second_brain.retention_access import evidence_retained, positions_after
+from second_brain.retention_policy import RemovalKey, expired
 from second_brain.revocation_journal import JournalConfig
 from second_brain.revoke import checked_journal, is_revoked
 from second_brain.settings import Settings
@@ -83,6 +91,14 @@ class FailedCaptureJob(BaseModel):
 
 def digest(*values: object) -> str:
     return sha256(dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def media_content_key(base: str, photos: tuple[PhotoReference, ...], pdfs: tuple[PdfReference, ...]) -> str:
+    if photos:
+        base = digest(base, [item.fingerprint() for item in photos])
+    if pdfs:
+        base = digest(base, "telegram_pdf", [item.fingerprint() for item in pdfs])
+    return base
 
 
 def document_revisions(
@@ -139,6 +155,7 @@ def capture(
     content_provenance: str | None = None,
     photos: tuple[PhotoReference, ...] = (),
     pdfs: tuple[PdfReference, ...] = (),
+    album_retention_start: datetime | None = None,
 ) -> tuple[Receipt, bool]:
     scope = CaptureScope(workspace_id, envelope.source_id, envelope.policy_ref)
     lock_source(db, workspace_id, scope.source_id)
@@ -146,6 +163,10 @@ def capture(
     if is_revoked(snapshot, scope.source_id):
         return Receipt(capture_id=None, status="denied", late=False), False
     now = datetime.now(UTC)
+    age_key = RemovalKey.for_value(scope.source_id, "observation", envelope.external_key, envelope.source_order)
+    inherited_age = snapshot.observation_ages.get(age_key)
+    retention_start = min(age for age in (album_retention_start, inherited_age, now) if age is not None)
+    retired_media = inherited_age is not None and expired(snapshot.retention, inherited_age, source_kind, "media", now=now)
     if photos and source_kind != "telegram":
         raise ValueError("Photo references require a trusted Telegram observation")
     if pdfs and source_kind != "telegram":
@@ -154,61 +175,84 @@ def capture(
         Capture.workspace_id == workspace_id, Capture.source_id == scope.source_id,
         Capture.delivery_key == envelope.delivery_key,
     ))
-    if photos and existing is not None and db.scalar(select(TelegramCapturePhoto.message_id).where(
+    missing_photos = bool(photos and existing is not None and db.scalar(select(TelegramCapturePhoto.message_id).where(
         TelegramCapturePhoto.workspace_id == workspace_id, TelegramCapturePhoto.source_id == scope.source_id,
         TelegramCapturePhoto.revision_id == existing.revision_id,
-    ).limit(1)) is None:
-        # A replay cannot attach today's image metadata to a legacy edition.
-        photos = ()
-    if pdfs and existing is not None and db.scalar(select(TelegramCapturePdf.message_id).where(
+    ).limit(1)) is None)
+    missing_pdfs = bool(pdfs and existing is not None and db.scalar(select(TelegramCapturePdf.message_id).where(
         TelegramCapturePdf.workspace_id == workspace_id, TelegramCapturePdf.source_id == scope.source_id,
         TelegramCapturePdf.revision_id == existing.revision_id,
-    ).limit(1)) is None:
-        pdfs = ()
+    ).limit(1)) is None)
+    original_photos, original_pdfs = photos, pdfs
+    # Compare legacy receipts without media, or the original fingerprint after media cleanup.
+    photos = () if missing_photos or retired_media else photos
+    pdfs = () if missing_pdfs or retired_media else pdfs
     operation = AccessMode.ANALYZE if photos or pdfs else AccessMode(envelope.operation)
+    if retired_media and (original_photos or original_pdfs) and not (envelope.note and envelope.note.get_secret_value()):
+        operation = AccessMode.REFERENCE
     admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
     if admission.denied:
         return Receipt(capture_id=None, status="denied", late=False), False
+    if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
+        return expired_receipt(source_kind)
+    delivery = RemovalKey.for_value(scope.source_id, "delivery", envelope.delivery_key)
+    if (
+        delivery in snapshot.removed
+        or RemovalKey.for_value(scope.source_id, "edition", envelope.external_key, envelope.source_order) in snapshot.removed
+        or db.get(RetiredDelivery, (workspace_id, scope.source_id, delivery.digest)) is not None
+    ):
+        return expired_receipt(source_kind)
 
     if envelope.origin.scheme != "https" or envelope.origin.username or envelope.origin.password:
         raise HTTPException(422, "Capture origin must use HTTPS without credentials")
     body = None
     if admission.mode is AccessMode.ANALYZE:
         body = envelope.note.get_secret_value() if envelope.note is not None else None
-        if body is None and (photos or pdfs):
+        has_media = bool(original_photos or original_pdfs)
+        if body is None and has_media:
             body = ""
-        if body is None or (not body and not local_only and not photos and not pdfs) or "\0" in body:
+        if body is None or (not body and not local_only and not has_media) or "\0" in body:
             raise HTTPException(422, "Analysis requires a valid note")
 
     origin = str(envelope.origin)
     occurred = envelope.occurred_at.astimezone(UTC)
     title = envelope.title if admission.mode is AccessMode.ANALYZE else None
-    content_key = digest(admission.mode.value, origin, body)
+    base_content_key = digest(admission.mode.value, origin, body)
     if local_only:
-        content_key = digest(content_key, "local_only")
+        base_content_key = digest(base_content_key, "local_only")
     if content_provenance is not None:
-        content_key = digest(content_key, content_provenance)
-    if photos:
-        content_key = digest(content_key, [item.fingerprint() for item in photos])
-    if pdfs:
-        content_key = digest(content_key, "telegram_pdf", [item.fingerprint() for item in pdfs])
-    receipt_key = digest(
-        envelope.external_key,
-        envelope.source_order,
-        occurred.isoformat(),
-        scope.policy_ref.hex,
-        envelope.owner_selected,
-        content_key,
-    )
-    if title is not None or envelope.project_id is not None:
-        receipt_key = digest(receipt_key, title, str(envelope.project_id))
-    if delivery_provenance is not None:
-        receipt_key = digest(receipt_key, delivery_provenance)
+        base_content_key = digest(base_content_key, content_provenance)
+
+    def receipt_for(content_key: str) -> str:
+        key = digest(
+            envelope.external_key, envelope.source_order, occurred.isoformat(), scope.policy_ref.hex,
+            envelope.owner_selected, content_key,
+        )
+        if title is not None or envelope.project_id is not None:
+            key = digest(key, title, str(envelope.project_id))
+        return digest(key, delivery_provenance) if delivery_provenance is not None else key
+
+    content_key = media_content_key(base_content_key, photos, pdfs)
+    receipt_key = receipt_for(content_key)
     if existing is not None:
         original_scope = CaptureScope(workspace_id, scope.source_id, existing.policy_ref)
-        if not evidence_retained(db, snapshot, EvidenceRef(original_scope, existing.revision_id), "material", now=now):
+        ref = EvidenceRef(original_scope, existing.revision_id)
+        if not evidence_retained(db, snapshot, ref, "material", now=now):
             return expired_receipt(source_kind)
-        if existing.receipt_digest != receipt_key or existing.manual_request_id != manual_request_id:
+        matching = existing.receipt_digest == receipt_key
+        if not matching and (missing_photos or missing_pdfs or retired_media) and not evidence_retained(
+            db, snapshot, ref, "media", now=now,
+        ):
+            original_body = envelope.note.get_secret_value() if envelope.note is not None else ""
+            original_base = digest(AccessMode.ANALYZE.value, origin, original_body)
+            if content_provenance is not None:
+                original_base = digest(original_base, content_provenance)
+            for candidate_photos in {photos, original_photos}:
+                for candidate_pdfs in {pdfs, original_pdfs}:
+                    matching |= existing.receipt_digest == receipt_for(
+                        media_content_key(original_base, candidate_photos, candidate_pdfs),
+                    )
+        if not matching or existing.manual_request_id != manual_request_id:
             raise HTTPException(409, "Delivery key was already used")
         return Receipt(capture_id=existing.id, status=existing.status, late=existing.late), True
 
@@ -216,9 +260,13 @@ def capture(
         require_active_project(lock_project(db, workspace_id, envelope.project_id))
         _, snapshot = checked_journal(db, config, workspace_id)
         now = datetime.now(UTC)
+        if album_retention_start is None and inherited_age is None:
+            retention_start = now
         admission = admit(scope, operation, load_grant(db, scope, source_kind=source_kind), now=now)
         if admission.denied or is_revoked(snapshot, scope.source_id):
             return Receipt(capture_id=None, status="denied", late=False), False
+        if expired(snapshot.retention, retention_start, source_kind, "material", now=now):
+            return expired_receipt(source_kind)
     document = db.scalar(
         select(Document).where(
             Document.workspace_id == workspace_id,
@@ -227,16 +275,24 @@ def capture(
         )
     )
     if document is None:
+        bounds = snapshot.removal_bounds
+        floor = max(
+            bounds.get((scope.source_id, "edition", age_key.digest), -1),
+            bounds.get((scope.source_id, "observation", age_key.digest), -1),
+        )
         document = Document(
             id=uuid4(),
             workspace_id=workspace_id,
             source_id=scope.source_id,
             external_key=envelope.external_key,
+            retention_watermark=floor if floor >= 0 else None,
         )
         db.add(document)
         db.flush()
 
     history = document_revisions(workspace_id, scope.source_id, document.id)
+    if db.get(RetiredPosition, (workspace_id, scope.source_id, document.id, envelope.source_order)) is not None:
+        return expired_receipt(source_kind)
     same_order = history.where(Revision.source_order == envelope.source_order)
     existing_order = db.scalar(
         same_order.order_by(Revision.observed_at.desc(), Revision.id).limit(1)
@@ -267,6 +323,8 @@ def capture(
             source_order=envelope.source_order,
             occurred_at=occurred,
             observed_at=now,
+            retention_start=retention_start if retention_start != now else None,
+            history_pruned=inherited_age is not None,
             mode=admission.mode.value,
             origin=origin,
             local_only=local_only,
@@ -276,16 +334,23 @@ def capture(
         predecessor = predecessor_as_of(db, revision, as_of=now)
         revision.observed_predecessor_id = predecessor.id if predecessor else None
         # Retain each observed source order so late deliveries can reveal an A → B → A transition.
-        unchanged = predecessor is not None and matches(predecessor, content_key, scope.policy_ref)
+        unchanged = (
+            predecessor is not None and matches(predecessor, content_key, scope.policy_ref)
+            and not db.scalar(select(positions_after(
+                workspace_id, scope.source_id, document.id, predecessor.source_order, before=envelope.source_order,
+            )))
+        )
         db.add(revision)
         db.flush()
+        analyze_media = not expired(snapshot.retention, retention_start, source_kind, "media_derived", now=now)
         for item in photos:
             db.add(TelegramCapturePhoto(
                 workspace_id=workspace_id, source_id=scope.source_id, revision_id=revision.id,
                 policy_ref=scope.policy_ref, message_id=item.message_id, photo_id=item.photo_id,
                 grouped_id=item.grouped_id, edited_at=item.edited_at,
             ))
-            enqueue_telegram_photo(db, EvidenceRef(scope, revision.id), item.message_id, now=now)
+            if analyze_media:
+                enqueue_telegram_photo(db, EvidenceRef(scope, revision.id), item.message_id, now=now)
         db.add_all(TelegramCapturePdf(
             workspace_id=workspace_id, source_id=scope.source_id, revision_id=revision.id,
             policy_ref=scope.policy_ref, message_id=item.message_id, document_id=item.document_id,
@@ -293,8 +358,9 @@ def capture(
         ) for item in pdfs)
         if not unchanged:
             enqueue_preparation(db, revision, now=now)
-            for pdf in pdfs:
-                enqueue_telegram_pdf(db, EvidenceRef(scope, revision.id), pdf.message_id, now=now)
+            if analyze_media:
+                for pdf in pdfs:
+                    enqueue_telegram_pdf(db, EvidenceRef(scope, revision.id), pdf.message_id, now=now)
             if successor is not None and not matches(successor, content_key, scope.policy_ref):
                 successor_scope = CaptureScope(workspace_id, scope.source_id, successor.policy_ref)
                 successor_grant = load_grant(db, successor_scope, source_kind=source_kind)
@@ -324,7 +390,9 @@ def capture(
         title=title,
         manual_request_id=manual_request_id,
         status="unchanged" if unchanged else "accepted",
-        late=successor is not None,
+        late=successor is not None or bool(db.scalar(select(
+            positions_after(workspace_id, scope.source_id, document.id, envelope.source_order),
+        ))),
     )
     db.add(row)
     return Receipt(capture_id=row.id, status=row.status, late=row.late), False

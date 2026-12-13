@@ -94,6 +94,8 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "capture_documents": "SELECT, INSERT",
         "capture_revisions": "SELECT, INSERT",
+        "capture_retired_positions": "SELECT",
+        "capture_retired_deliveries": "SELECT",
         "capture_ocr_snapshots": "SELECT, INSERT",
         "captures": "SELECT, INSERT",
         "capture_jobs": (
@@ -103,6 +105,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "revocation_receipts": "SELECT",
         "publication_deletion_receipts": "SELECT",
         "retention_approval_receipts": "SELECT",
+        "retention_sweep_receipts": "SELECT",
         "ideas": "SELECT, INSERT",
         "proposals": "SELECT, INSERT",
         "proposal_contents": "SELECT, INSERT",
@@ -125,7 +128,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "original_peer_id, original_message_id)"
         ),
         "telegram_album_parts": (
-            "SELECT, INSERT, UPDATE (position, occurred_at, mode, body, photo_id, photo_edited_at, "
+            "SELECT, INSERT, UPDATE (position, occurred_at, observed_at, mode, body, photo_id, photo_edited_at, "
             "pdf_document_id, pdf_edited_at, pdf_size)"
         ),
         "telegram_capture_photos": "SELECT, INSERT",

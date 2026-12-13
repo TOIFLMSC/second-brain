@@ -34,7 +34,18 @@ uv run --frozen python -m second_brain.retention approve --policy-file .local/pi
 
 Use the local migration database account and the configured revocation journal. Version zero creates the first approval. To replace it, provide the currently approved version. A shorter duration takes effect for existing material. A longer duration applies to new observations. Replays of the same source revision keep its first observation time across grants.
 
-Preflight checks that the current approval receipt is present in PostgreSQL and agrees with the independent journal. The restore procedure reapplies the receipt before the restored database becomes available. The B4 gate for complete enforcement stays pending until the cleanup and remaining processing paths are verified.
+Preflight checks that the current approval receipt is present in PostgreSQL and agrees with the independent journal.
+
+Run one cleanup pass at startup using the local maintenance account. Run the same command with `--interval-seconds` to repeat the pass in a separate process. The first pass starts immediately. Choose the interval as part of the pilot policy and stop the repeating process with Ctrl+C.
+
+```shell
+uv run --frozen python -m second_brain.retention sweep
+uv run --frozen python -m second_brain.retention sweep --interval-seconds <approved-interval>
+```
+
+Each pass uses the current approved policy. It defers a busy source to a later pass and reports aggregate counts. It removes expired material and dependent evidence, then preserves opaque replay markers so older imports cannot recreate it. Independent decision receipts and delivery state remain available according to their existing access rules. An album edition keeps the earliest observation time of its included members. For earlier albums whose member observation times were unavailable, migration uses the earliest recorded observation of their document.
+
+The restore procedure reapplies approvals and cleanup before the restored database becomes available. Operational metadata and the remaining external processing checks are still part of the B4 gate for complete enforcement.
 
 ## Prove recovery and run the check
 

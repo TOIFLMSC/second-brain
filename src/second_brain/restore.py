@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from second_brain.backup import backup_url, create_key, read_key, restore_backup, write_backup
 from second_brain.db import Owner, OwnerSession
+from second_brain.retention_sweep import sweep_recovered
 from second_brain.revocation_journal import Journal, JournalUnavailable
 from second_brain.revocation_models import PublicationDeletionReceipt, RevocationReceipt
 from second_brain.revoke import (
@@ -45,6 +46,7 @@ def replay(
         if entry.source_id not in applied:
             apply_tombstone(db, journal, entry)
     record_retention_receipts(db, journal, snapshot)
+    sweep_recovered(db, journal, snapshot)
     if reset_sessions:
         db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.workspace_id == workspace_id))
         db.execute(delete(PersonalBotLink).where(PersonalBotLink.workspace_id == workspace_id))

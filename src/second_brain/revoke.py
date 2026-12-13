@@ -28,6 +28,7 @@ from second_brain.revocation_journal import (
 from second_brain.revocation_models import (
     PublicationDeletionReceipt,
     RetentionApprovalReceipt,
+    RetentionSweepReceipt,
     RevocationReceipt,
 )
 from second_brain.settings import Settings
@@ -67,9 +68,10 @@ def trusted_snapshot(db: Session, journal: Journal, *, minimum_epoch: int = 0) -
     retention = db.scalars(select(RetentionApprovalReceipt).where(
         RetentionApprovalReceipt.workspace_id == journal.workspace_id,
     )).all()
+    sweep = db.get(RetentionSweepReceipt, journal.workspace_id, populate_existing=True)
     required = max(minimum_epoch, max((row.epoch for row in recorded), default=0),
                    max((row.epoch for row in publications), default=0),
-                   max((row.epoch for row in retention), default=0))
+                   max((row.epoch for row in retention), default=0), sweep.epoch if sweep is not None else 0)
     snapshot = journal.snapshot(minimum_epoch=required)
     entries = {entry.epoch: replace(entry, source_scope_id=None) for entry in snapshot.entries}
     if any(
@@ -102,6 +104,10 @@ def trusted_snapshot(db: Session, journal: Journal, *, minimum_epoch: int = 0) -
         row.receipt_id, row.epoch, row.approved_at, row.rules_digest,
     ) for row in retention):
         raise JournalUnavailable("Revocation journal differs from recorded retention approvals")
+    if sweep is not None and (
+        sweep.journal_id != journal.journal_id or snapshot.removals_digest(sweep.epoch) != sweep.removals_digest
+    ):
+        raise JournalUnavailable("Revocation journal differs from recorded retention removals")
     return snapshot
 
 
@@ -115,6 +121,17 @@ def record_retention_receipts(db: Session, journal: Journal, snapshot: JournalSn
             }
             for entry in snapshot.retention
         ]).on_conflict_do_nothing(index_elements=["workspace_id", "version"])).close()
+    if snapshot.removals:
+        epoch = snapshot.removals[-1].epoch
+        statement = insert(RetentionSweepReceipt).values(
+            workspace_id=journal.workspace_id, epoch=epoch, journal_id=journal.journal_id,
+            removals_digest=snapshot.removals_digest(epoch),
+        )
+        db.execute(statement.on_conflict_do_update(
+            index_elements=[RetentionSweepReceipt.workspace_id],
+            set_={"epoch": statement.excluded.epoch, "removals_digest": statement.excluded.removals_digest},
+            where=RetentionSweepReceipt.epoch < statement.excluded.epoch,
+        )).close()
 
 
 def checked_journal(
