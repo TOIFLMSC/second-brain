@@ -21,10 +21,23 @@ from sqlalchemy.orm import Mapped, mapped_column
 from second_brain.db import Base
 
 
+class PilotScope(Base):
+    __tablename__ = "pilot_comparison_scopes"
+    __table_args__ = (CheckConstraint("start_day <= end_day", name="pilot_scope_days"),)
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    start_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    end_day: Mapped[date] = mapped_column(Date)
+    policies: Mapped[dict[str, str]] = mapped_column(JSONB)
+
+
 class PilotComparison(Base):
     __tablename__ = "pilot_comparisons"
     __table_args__ = (
         CheckConstraint("state IN ('ready', 'quiet', 'incomplete')", name="pilot_comparison_state"),
+        ForeignKeyConstraint(["workspace_id", "scope_start_day"], ["pilot_comparison_scopes.workspace_id",
+                                                                  "pilot_comparison_scopes.start_day"],
+                             name="fk_pilot_comparison_scope"),
     )
 
     workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
@@ -39,6 +52,7 @@ class PilotComparison(Base):
     corpus_digest: Mapped[str] = mapped_column(String(64))
     slots: Mapped[list[dict[str, str | int | None]]] = mapped_column(JSONB)
     omission_refs: Mapped[list[dict[str, str | int | None]] | None] = mapped_column(JSONB(none_as_null=True))
+    scope_start_day: Mapped[date | None] = mapped_column(Date)
 
 
 class PilotBallot(Base):

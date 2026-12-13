@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_serializer, model_validator
-from sqlalchemy import func, select, text, union_all
+from sqlalchemy import func, select, union_all
 from sqlalchemy.orm import Session
 
 from second_brain.auth import (
@@ -31,7 +31,20 @@ from second_brain.brief import (
 from second_brain.brief_events import Event, Publication, assemble_events
 from second_brain.brief_feedback_store import feedback_choice, feedback_sequence, load_feedback
 from second_brain.brief_models import BriefRun, BriefSchedule
-from second_brain.brief_schedule import current_pairing, lock_schedule, pairing_matches, report_day
+from second_brain.brief_pilot_scope import (
+    lock_comparisons,
+    pair_matches_scope,
+    scope_for_day,
+    scope_is_current,
+    scope_policies,
+)
+from second_brain.brief_schedule import (
+    TIMEZONE,
+    current_pairing,
+    lock_schedule,
+    pairing_matches,
+    report_day,
+)
 from second_brain.brief_windows import POLL_CONTINUITY
 from second_brain.capture_models import PilotSourceGrant, Revision, Source
 from second_brain.comparison_models import (
@@ -39,6 +52,7 @@ from second_brain.comparison_models import (
     PilotComparison,
     PilotImportance,
     PilotObservation,
+    PilotScope,
 )
 from second_brain.db import Db, Project
 from second_brain.decision_models import Decision, ProposalContent
@@ -240,12 +254,6 @@ def digest(value: object) -> str:
     return sha256(dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def lock_comparisons(db: Session, workspace_id: UUID) -> None:
-    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {
-        "key": f"second-brain:pilot-comparison:{workspace_id}",
-    }).close()
-
-
 def neutral_corpus(events: dict[UUID, Event], start: datetime, cutoff: datetime) -> list[tuple[UUID, Publication]]:
     corpus = []
     for event_id, event in events.items():
@@ -340,7 +348,7 @@ def comparison_view(
 
 def existing_pair(db: Session, workspace: UUID, day: date) -> PilotComparison:
     pair = db.get(PilotComparison, (workspace, day))
-    if pair is None:
+    if pair is None or not pair_matches_scope(pair, scope_for_day(db, workspace, day)):
         raise HTTPException(404, "Comparison is not prepared")
     return pair
 
@@ -352,14 +360,20 @@ def lock_pair_sources(db: Session, pair: PilotComparison) -> None:
 
 def freeze_comparison(
     db: Session, workspace: UUID, snapshot: JournalSnapshot, scopes: set[UUID], day: date, timezone: str, now: datetime,
+    *, measured: PilotScope | None = None,
 ) -> tuple[PilotComparison, int]:
     start, end = day_bounds(day, timezone)
     if end > now:
         raise HTTPException(409, "The comparison day has not closed")
     cutoff = end - timedelta(microseconds=1)
+    policies = scope_policies(measured) if measured is not None else None
+    if measured is not None and not scope_is_current(db, workspace, snapshot, measured):
+        raise HTTPException(422, "A recorded pilot source binding changed")
     coverage = brief_coverage(db, workspace, snapshot, scopes, start, end, now)
     complete = bool(coverage) and all(source.status == "complete" for source in coverage)
-    events = assemble_events(db, workspace, snapshot, scopes, cutoff, now) if complete else {}
+    if policies is not None:
+        complete = complete and {source.source_id for source in coverage} == set(policies)
+    events = assemble_events(db, workspace, snapshot, scopes, cutoff, now, policies=policies) if complete else {}
     corpus = neutral_corpus(events, start, cutoff)
     source_scope = digest([str(source) for source in sorted(scopes)])
     cursor = BriefCursor(workspace=workspace, day=day, timezone=timezone, project=None,
@@ -382,6 +396,7 @@ def freeze_comparison(
         corpus_digest=digest([source_scope, cursor.feedback_revision, [(str(event), str(item.revision.id)) for event, item in corpus]]),
         slots=[slot.model_dump(mode="json") for slot in slots],
         omission_refs=omission_refs,
+        scope_start_day=measured.start_day if measured is not None else None,
     )
     return pair, cursor.feedback_revision
 
@@ -598,8 +613,22 @@ def read_report(
     if start is not None and not floor <= start <= end:
         raise HTTPException(422, "Choose a report period of at most 90 days")
     lock_comparisons(db, workspace)
+    measured = scope_for_day(db, workspace, end)
+    if measured is not None:
+        if start is not None and start < measured.start_day:
+            raise HTTPException(422, "Choose a report period inside the measured pilot")
+        start = start or measured.start_day
+    else:
+        previous_end = db.scalar(select(func.max(PilotScope.end_day)).where(
+            PilotScope.workspace_id == workspace, PilotScope.end_day < end,
+        ))
+        if previous_end is not None and previous_end >= floor:
+            if start is not None and start <= previous_end:
+                raise HTTPException(422, "Choose a report period outside the measured pilot")
+            floor = previous_end + timedelta(days=1)
     pairs = list(db.scalars(select(PilotComparison).where(
         PilotComparison.workspace_id == workspace, PilotComparison.day.between(start or floor, end),
+        PilotComparison.scope_start_day == (measured.start_day if measured is not None else None),
     ).order_by(PilotComparison.day)))
     for source in sorted({Slot.model_validate(slot).source_id for pair in pairs for slot in pair.slots}):
         lock_source(db, workspace, source)
@@ -691,21 +720,29 @@ def create_comparison(
     workspace = identity.workspace_id
     lock_owner_session(db, identity.token_digest)
     lock_comparisons(db, workspace)
+    measured = scope_for_day(db, workspace, day)
+    scopes = set(scope_policies(measured)) if measured is not None else None
+    if measured is not None and (body.timezone != TIMEZONE or body.source_ids is not None and set(body.source_ids) != scopes):
+        raise HTTPException(422, "Use the recorded source scope and timezone for this pilot day")
     pair = db.get(PilotComparison, (workspace, day))
     if pair is not None:
+        if not pair_matches_scope(pair, measured):
+            raise HTTPException(422, "The saved comparison belongs to a different source scope")
         return read_comparison(day, db, identity, request, response)
     if day == date.max:
         raise HTTPException(422, "Comparison date is out of range")
-    known = set(db.scalars(select(Source.id).where(Source.workspace_id == workspace, Source.is_public.is_(True))))
-    excluded = set(db.scalars(select(PilotSourceGrant.source_id).where(PilotSourceGrant.workspace_id == workspace)))
-    scopes = known - excluded if body.source_ids is None else set(body.source_ids)
-    if not scopes.issubset(known - excluded):
-        raise HTTPException(404, "Comparison source unavailable")
+    if scopes is None:
+        known = set(db.scalars(select(Source.id).where(Source.workspace_id == workspace, Source.is_public.is_(True))))
+        excluded = set(db.scalars(select(PilotSourceGrant.source_id).where(PilotSourceGrant.workspace_id == workspace)))
+        scopes = known - excluded if body.source_ids is None else set(body.source_ids)
+        if not scopes.issubset(known - excluded):
+            raise HTTPException(404, "Comparison source unavailable")
     for source in sorted(scopes):
         lock_source(db, workspace, source)
     db.scalars(select(Project.id).where(Project.workspace_id == workspace).order_by(Project.id).with_for_update()).all()
     journal, snapshot = checked_journal(db, settings_for(request).revocations, workspace)
-    pair, feedback_revision = freeze_comparison(db, workspace, snapshot, scopes, day, body.timezone, datetime.now(UTC))
+    pair, feedback_revision = freeze_comparison(db, workspace, snapshot, scopes, day, body.timezone, datetime.now(UTC),
+                                               measured=measured)
     with journal.guard_epoch(snapshot.epoch):
         active_owner_session(db, identity.token_digest)
         if pair.slots and feedback_sequence(db, workspace) != feedback_revision:

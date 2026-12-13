@@ -18,9 +18,9 @@ from second_brain.brief_comparison import (
     Slot,
     comparison_view,
     digest,
-    lock_comparisons,
     no_cache,
 )
+from second_brain.brief_pilot_scope import lock_comparisons, scope_for_day
 from second_brain.comparison_models import PilotBallot, PilotComparison
 from second_brain.db import Db
 from second_brain.ideas import settings_for
@@ -92,8 +92,10 @@ def read_weekly_omissions(end: date, db: Db, identity: OwnerIdentity, request: R
     start = end - timedelta(days=WEEK_DAYS - 1)
     workspace = identity.workspace_id
     lock_comparisons(db, workspace)
+    measured = scope_for_day(db, workspace, end)
     pairs = list(db.scalars(select(PilotComparison).where(
         PilotComparison.workspace_id == workspace, PilotComparison.day.between(start, end),
+        PilotComparison.scope_start_day == (measured.start_day if measured is not None else None),
     ).order_by(PilotComparison.day.desc())))
     refs = {pair.day: [OmissionReference.model_validate(row) for row in pair.omission_refs]
             for pair in pairs if pair.omission_refs is not None}

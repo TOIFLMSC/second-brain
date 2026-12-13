@@ -13,9 +13,16 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.redaction import redacted
 from second_brain.brief import BriefCursor, BriefView, build_brief, day_bounds
-from second_brain.brief_comparison import freeze_comparison, lock_comparisons
+from second_brain.brief_comparison import freeze_comparison
 from second_brain.brief_feedback_store import feedback_sequence
 from second_brain.brief_models import BriefRun, BriefSchedule
+from second_brain.brief_pilot_scope import (
+    lock_comparisons,
+    pair_matches_scope,
+    scope_for_day,
+    scope_is_current,
+    scope_policies,
+)
 from second_brain.brief_schedule import lock_schedule, pairing_matches
 from second_brain.brief_windows import POLL_CONTINUITY, PollWindow, reserve_window
 from second_brain.capture_models import PilotSourceGrant, Source
@@ -124,12 +131,23 @@ def prepare_comparison_before_send(
                 or (run.link_id, run.schedule_version) != (link.link_id, schedule.version)):
             raise RunUnavailable("The scheduled comparison changed")
         lock_comparisons(db, workspace)
-        if db.get(PilotComparison, (workspace, day)) is not None:
+        measured = scope_for_day(db, workspace, day)
+        existing = db.get(PilotComparison, (workspace, day))
+        if existing is not None:
+            if not pair_matches_scope(existing, measured):
+                raise RunUnavailable("The saved comparison has a different pilot scope")
             return
-        scopes = delivery_scopes(db, workspace)
-        public = set(db.scalars(select(Source.id).where(Source.workspace_id == workspace, Source.is_public.is_(True))))
+        if measured is None:
+            scopes = delivery_scopes(db, workspace)
+            scopes &= set(db.scalars(select(Source.id).where(Source.workspace_id == workspace, Source.is_public.is_(True))))
+        else:
+            scopes = set(scope_policies(measured))
+            for source in sorted(scopes):
+                lock_source(db, workspace, source)
+            db.scalars(select(Project.id).where(Project.workspace_id == workspace).order_by(Project.id).with_for_update()).all()
         journal, snapshot = checked_journal(db, journal_config, workspace)
-        pair, feedback_revision = freeze_comparison(db, workspace, snapshot, scopes & public, day, schedule.timezone, clock())
+        pair, feedback_revision = freeze_comparison(db, workspace, snapshot, scopes, day, schedule.timezone, clock(),
+                                                   measured=measured)
         with journal.guard_epoch(snapshot.epoch):
             require_worker()
             if pair.slots and feedback_sequence(db, workspace) != feedback_revision:
@@ -156,6 +174,13 @@ def _send_reserved_brief(
                 or link is None or link.chat_id is None or not pairing_matches(schedule, link)
             ):
                 raise RunUnavailable("The scheduled recipient changed")
+            lock_comparisons(db, workspace)
+            measured = scope_for_day(db, workspace, day)
+            if measured is not None and not comparison:
+                raise RunUnavailable("The measured pilot requires comparison delivery mode")
+            if measured is not None:
+                for source in sorted(scope_policies(measured)):
+                    lock_source(db, workspace, source)
             scopes = set() if comparison else delivery_scopes(db, workspace)
             run = db.get(BriefRun, (workspace, day), with_for_update=True)
             if run is None or run.state != "unknown":
@@ -172,7 +197,7 @@ def _send_reserved_brief(
             expected_feedback = None
             if comparison:
                 pair = db.get(PilotComparison, (workspace, day))
-                if pair is None:
+                if pair is None or not pair_matches_scope(pair, measured):
                     raise RunUnavailable("The scheduled comparison is not saved")
             else:
                 start, end = day_bounds(day, schedule.timezone)
@@ -214,6 +239,8 @@ def _send_reserved_brief(
 
             with journal.guard_epoch(snapshot.epoch):
                 require_current()
+                if measured is not None and not scope_is_current(db, workspace, snapshot, measured):
+                    raise RunUnavailable("A recorded pilot source binding changed")
                 if pair is not None:
                     run.coverage_complete = pair.coverage_complete
                     title = "Second Brain · Сравнение обзоров"

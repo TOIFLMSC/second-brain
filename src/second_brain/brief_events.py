@@ -126,6 +126,7 @@ class EventGraph:
 
 def current_publications(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope_ids: set[UUID], cutoff: datetime, now: datetime,
+    *, policies: dict[UUID, UUID] | None = None,
 ) -> dict[RevisionKey, Publication]:
     latest = select(Revision.source_id, Revision.id).where(
         Revision.workspace_id == workspace_id, Revision.source_id.in_(scope_ids), Revision.observed_at <= cutoff,
@@ -148,6 +149,8 @@ def current_publications(
         Revision.workspace_id == workspace_id, Revision.local_only.is_(False),
         ~positions_after(Revision.workspace_id, Revision.source_id, Revision.document_id, Revision.source_order),
     ).options(defer(Revision.body))
+    if policies is not None:
+        stmt = stmt.where(tuple_(Revision.source_id, Revision.policy_ref).in_(list(policies.items())))
     admitted = {}
     for row, external, peer_kind, peer_id, topic_id in db.execute(stmt):
         ref = EvidenceRef(CaptureScope(workspace_id, row.source_id, row.policy_ref), row.id)
@@ -271,8 +274,9 @@ def album_reply_targets(
 
 def event_graph(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope: set[UUID], cutoff: datetime, now: datetime,
+    *, policies: dict[UUID, UUID] | None = None,
 ) -> EventGraph:
-    members = current_publications(db, workspace_id, snapshot, scope, cutoff, now)
+    members = current_publications(db, workspace_id, snapshot, scope, cutoff, now, policies=policies)
     if not members:
         return EventGraph(workspace_id, {}, {}, {})
     observed = observations(db, workspace_id, members, cutoff)
@@ -341,5 +345,6 @@ def event_graph(
 
 def assemble_events(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, scope: set[UUID], cutoff: datetime, now: datetime,
+    *, policies: dict[UUID, UUID] | None = None,
 ) -> dict[UUID, Event]:
-    return event_graph(db, workspace_id, snapshot, scope, cutoff, now).events()
+    return event_graph(db, workspace_id, snapshot, scope, cutoff, now, policies=policies).events()

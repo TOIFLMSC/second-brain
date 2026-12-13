@@ -13,7 +13,7 @@ from test_brief_schedule import ACTIONS, SCHEDULE, change, pair
 from test_decisions import new_project, refusal
 from test_inbox import fixture_admin
 from test_personal_bot import BOT, CHAT
-from test_reader import FEED, event, register
+from test_reader import FEED, apply, event, register
 from test_retention import approved, rules
 
 from second_brain import (
@@ -53,6 +53,8 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
     last_day = start_day + 13 * DAY
     peers = (FEED, replace(FEED, id=617, username="fixture_b7_west"), replace(FEED, id=618, username="fixture_b7_east"))
     feeds = [register(decision_context, peer) for peer in peers]
+    outside_peer = replace(FEED, id=619, username="fixture_outside_measured_scope")
+    outside = register(decision_context, outside_peer)
     workspace = feeds[0][0]
     journal = client.app.state.settings.revocations
     factory = sessionmaker(engine)
@@ -65,6 +67,8 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
     period_seconds = int((30 * DAY).total_seconds())
     approved(decision_context, rules(telegram_text_seconds=period_seconds, derived_seconds=period_seconds,
                                      operational_seconds=period_seconds))
+    roster = {"start": str(start_day), "end": str(last_day), "source_ids": [str(feed[1]) for feed in feeds]}
+    response_json(client.post(f"{COMPARE}/scope", headers=headers, json=roster), 201)
 
     class Clock(datetime):
         instant = start
@@ -133,6 +137,10 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
             Clock.instant += timedelta(minutes=1)
             for feed_index in (1, 2):
                 verified_read(feed_index, tuple(f"Synthetic unranked evidence {index}.{feed_index}.{item}" for item in range(3)))
+            if index == 0:
+                Clock.instant += timedelta(minutes=1)
+                unrelated = event(outside_peer, occurred_at=Clock.instant, text="Fictional finding outside the measured pilot.")
+                assert apply(decision_context, outside, outside_peer, (unrelated,)).accepted == 1
         Clock.instant = midnight
         for feed_index in range(len(feeds)):
             verified_read(feed_index)
@@ -155,6 +163,7 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
             review = response_json(client.get(endpoint))
             assert review["state"] == "ready" and review["receipt"] is None
             assert len(review["a"]) == len(review["b"]) == 2
+            assert all(card["source_id"] in roster["source_ids"] for card in review["a"] + review["b"])
             seen_editions.update(card["revision_id"] for card in review["a"] + review["b"])
             ranked_editions = {proposal["revision_id"] for proposal in proposals}
             ranked_arms = [arm for arm in ("a", "b") if {card["revision_id"] for card in review[arm]} == ranked_editions]
@@ -205,6 +214,8 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
 
     assert len(sent) == 13 and all("День сравнения" in message and "Synthetic" not in message for message in sent)
     report = response_json(client.get(f"{COMPARE}/report/{last_day}", params={"start": str(start_day)}))
+    assert response_json(client.get(f"{COMPARE}/report/{last_day}")) == report
+    assert client.get(f"{COMPARE}/report/{last_day}", params={"start": str(start_day - DAY)}).status_code == 422
     assert report["recommendation"] == "continue", report
     assert (report["calendar_days"], report["comparable_days"], report["quiet_days"], report["incomplete_days"]) == (14, 10, 3, 1)
     assert report["project"] == {"shown": 20, "rated": 20, "useful": 20}

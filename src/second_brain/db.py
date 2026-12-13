@@ -140,6 +140,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         "brief_feedback": "SELECT, INSERT",
         "brief_grouping_actions": "SELECT, INSERT",
         "pilot_comparisons": "SELECT, INSERT",
+        "pilot_comparison_scopes": "SELECT, INSERT",
         "pilot_ballots": "SELECT, INSERT",
         "pilot_window_importance": "SELECT, INSERT, UPDATE (recorded_at, important)",
         "pilot_observations": "SELECT, INSERT",

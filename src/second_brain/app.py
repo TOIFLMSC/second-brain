@@ -18,6 +18,7 @@ from second_brain import (
     brief_feedback,
     brief_grouping,
     brief_omissions,
+    brief_pilot_scope,
     brief_schedule,
     captures,
     decisions,
@@ -82,6 +83,7 @@ def create_app(
     app.include_router(handoffs.router)
     app.include_router(inbox.router)
     app.include_router(brief.router)
+    app.include_router(brief_pilot_scope.router)
     app.include_router(brief_comparison.router)
     app.include_router(brief_feedback.router)
     app.include_router(brief_grouping.router)
