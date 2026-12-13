@@ -36,6 +36,39 @@ def time_order(member: Member) -> tuple[datetime, int]:
     return member.message.occurred_at, member.message.id
 
 
+def adjacent_forwards(left: BatchMessage, right: BatchMessage) -> bool:
+    return (
+        left.intent is Intent.SELECTION and right.intent is Intent.SELECTION
+        and left.reply_to is None and right.reply_to is None
+        and timedelta(0) <= right.occurred_at - left.occurred_at <= FORWARD_GAP
+    )
+
+
+def later_forward_positions(
+    ordered: list[BatchMessage], assigned: dict[int, tuple[UUID, int]], albums: dict[int, tuple[UUID, int]],
+    manual: set[UUID],
+) -> dict[int, tuple[UUID, int]]:
+    """Find an existing automatic batch for a newly available prefix of its forward series."""
+    message_ids = {message.id for message in ordered}
+    positions = {}
+    following = None
+    anchor = None
+    for message in reversed(ordered):
+        if message.reply_to in message_ids:
+            continue
+        existing = assigned.get(message.id)
+        album = albums.get(message.grouped_id) if message.grouped_id is not None else None
+        matched = existing if existing is not None and existing[0] in manual else album or existing
+        if matched is not None:
+            anchor = matched if matched[0] not in manual else None
+        elif anchor is not None and following is not None and adjacent_forwards(message, following):
+            positions[message.id] = anchor
+        else:
+            anchor = None
+        following = message
+    return positions
+
+
 def form_batches(
     namespace: UUID, messages: list[BatchMessage], assigned: dict[int, tuple[UUID, int]], manual: set[UUID],
 ) -> dict[UUID, list[Member]]:
@@ -43,6 +76,7 @@ def form_batches(
     ordered = sorted(messages, key=lambda message: message.id)
     albums = {message.grouped_id: assigned[message.id] for message in reversed(ordered)
               if message.grouped_id is not None and message.id in assigned}
+    following_positions = later_forward_positions(ordered, assigned, albums, manual)
     positions = dict(assigned)
     previous_root: BatchMessage | None = None
     for message in ordered:
@@ -50,14 +84,12 @@ def form_batches(
         album = albums.get(message.grouped_id) if message.grouped_id is not None else None
         existing = positions.get(message.id)
         position = existing if existing is not None and existing[0] in manual else parent or album or existing
-        if (
-            position is None and message.intent is Intent.SELECTION and message.reply_to is None
-            and previous_root is not None and previous_root.intent is Intent.SELECTION
-            and timedelta(0) <= message.occurred_at - previous_root.occurred_at <= FORWARD_GAP
-        ):
+        if position is None and previous_root is not None and adjacent_forwards(previous_root, message):
             position = positions[previous_root.id]
         if position is None:
-            position = (uuid5(namespace, f"telegram-batch:{message.capture_id}"), message.id)
+            position = following_positions.get(message.id) or (
+                uuid5(namespace, f"telegram-batch:{message.capture_id}"), message.id,
+            )
         positions[message.id] = position
         if message.grouped_id is not None:
             albums.setdefault(message.grouped_id, position)

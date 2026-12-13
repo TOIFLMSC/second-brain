@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -19,10 +20,11 @@ from second_brain.pilot_approval import WebPilotSelection
 from second_brain.pilot_grant import PilotGrantUnavailable, issue_grant
 from second_brain.sources import insert_source
 from second_brain.telegram.batch_models import BatchOperation, BatchVersion
+from second_brain.telegram.batch_planning import BatchMessage, form_batches
 from second_brain.telegram.directory import ResolvedSource
 from second_brain.telegram.models import TelegramBinding
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
-from second_brain.telegram.normalize import Peer, PeerKind, Role
+from second_brain.telegram.normalize import Intent, Peer, PeerKind, Role
 from second_brain.telegram.pilot_intake import (
     PilotIntakeUnavailable,
     read_approved_posts,
@@ -290,6 +292,56 @@ def test_manual_split_survives_removal_of_the_previous_capture(capture_context, 
     restored = batches[(102, 103)]
     assert (101,) in batches and restored["batch_id"] == saved["second"]["batch_id"]
     assert client.get(right_link, headers=headers, params={"version": 1}).status_code == 404
+
+
+@pytest.mark.parametrize("private_batch", [(102, 103, 104, 106, 108)], indirect=True)
+def test_approving_an_earlier_forward_completes_the_same_batch(capture_context, private_batch):
+    client, headers, engine, config, initial, at = private_batch
+    source = f"/telegram-batches/{initial.selection.source_id}"
+    import_posts(engine, config, initial, telegram_posts(initial, at))
+    before = visible_batches(client, headers, source)
+    original, neighbor = before[102, 106, 108], before[103, 104]
+    extended = initial.model_copy(update={"message_ids": (100, 101, *initial.message_ids)})
+    admin = fixture_admin(capture_context)
+    try:
+        with Session(admin) as db, db.begin():
+            assert issue_grant(db, config, initial.selection, extended, previous_approval=initial)
+    finally:
+        admin.dispose()
+
+    rows = telegram_posts(extended, at)
+    rows[0].date = at - timedelta(seconds=2)
+    earliest = copy(rows[0])
+    earliest.id, earliest.date, earliest.message = 100, at - timedelta(seconds=4), "Synthetic note 100"
+    posts = [earliest, *rows]
+    import_posts(engine, config, extended, posts)
+    after = visible_batches(client, headers, source)
+    assert set(after) == {(100, 101, 102, 106, 108), (103, 104)}
+    grouped = after[100, 101, 102, 106, 108]
+    assert grouped["batch_id"] == original["batch_id"] and grouped["version"] == original["version"] + 1
+    assert [row["reply_to_message_id"] for row in grouped["messages"]] == [None, None, None, 102, 106]
+    assert len({row["series_id"] for row in grouped["messages"]}) == 1
+    assert address(after[103, 104]) == address(neighbor)
+    previous = client.get(f"{source}/{original['batch_id']}", headers=headers, params={"version": original["version"]})
+    assert ids(previous.json()) == (102, 106, 108)
+    import_posts(engine, config, extended, posts)
+    assert address(visible_batches(client, headers, source)[100, 101, 102, 106, 108]) == address(grouped)
+
+
+def test_earlier_forward_does_not_join_across_a_manually_placed_album():
+    now = datetime.now(UTC)
+
+    def forward(message_id, seconds, *, album=None):
+        return BatchMessage(message_id, uuid4(), uuid4(), uuid4(), now + timedelta(seconds=seconds),
+                            Intent.SELECTION, None, album, "https://example.invalid", "Synthetic", None)
+
+    manual, automatic = uuid4(), uuid4()
+    messages = [forward(100, -10, album=9), forward(101, 0), forward(102, 1, album=9), forward(103, 2)]
+    batches = form_batches(uuid4(), messages, {100: (manual, 100), 103: (automatic, 103)}, {manual})
+    assert [member.message.id for member in batches[manual]] == [100, 102]
+    assert [member.message.id for member in batches[automatic]] == [103]
+    assert sorted(member.message.id for batch, members in batches.items() if batch not in {manual, automatic}
+                  for member in members) == [101]
 
 
 def test_no_batch_text_or_title_crosses_its_retention_deadline(capture_context, private_batch, monkeypatch):

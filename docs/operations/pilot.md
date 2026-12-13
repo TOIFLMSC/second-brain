@@ -226,6 +226,8 @@ uv run --frozen python -m second_brain.pilot_import --confirm-network-read --gro
 
 In Inbox, check the batch membership, order and reply links before making any manual changes. This command uses Telegram alone. It leaves hosted analysis unavailable for the grouping approval and needs no OpenAI credential or endpoint receipt. If extending a grouping-only approval through `--extend-from`, obtain authorization for all listed IDs because the import reads the complete approved list again.
 
+An earlier forward added in a later import can fill in an existing automatic batch when the gaps between consecutive forwards are at most two seconds. The batch keeps its address and gains a new version. Existing manual boundaries and album assignments still apply.
+
 ## Analyze one approved edition
 
 After authorizing processing of the selected post in OpenAI, provide its approved numeric message ID. The command uses the latest retained edition and the one approved project snapshot. It masks detected credentials and links in the model input. The original source link and any verified quotations remain available locally while their evidence is current.
