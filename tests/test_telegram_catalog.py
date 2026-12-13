@@ -20,11 +20,13 @@ from second_brain.telegram.bridge import KEY_HEADER, Bridge, RemoteDirectory
 from second_brain.telegram.catalog import (
     CatalogError,
     CatalogRequest,
+    CatalogScope,
     TelegramCatalog,
     TopicsRequest,
 )
 from second_brain.telegram.directory import DirectoryError
 from second_brain.telegram.mtproto_directory import MtprotoDirectory
+from second_brain.telegram.normalize import Role
 from second_brain.telegram.service import build_reader
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
@@ -185,6 +187,30 @@ def test_short_topic_pages_continue_and_repeated_offsets_fail():
     assert offset is not None and offset.topic_id == 25
     with pytest.raises(CatalogError, match="telegram_catalog_unavailable"):
         catalog_module.forum_offset(response, offset)
+
+
+def test_public_forum_feed_verifies_exact_topic_for_an_ordinary_member():
+    forum = types.Channel(FORUM.id, "Fixture public forum", types.ChatPhotoEmpty(), STAMP,
+                          username="fixture_public_forum", megagroup=True, forum=True, access_hash=112)
+
+    async def rpc(request):
+        if isinstance(request, functions.contacts.ResolveUsernameRequest):
+            return types.contacts.ResolvedPeer(types.PeerChannel(forum.id), [forum], [])
+        if isinstance(request, functions.channels.GetFullChannelRequest):
+            full = types.ChannelFull(forum.id, "Fixture", 0, 0, 0, types.PhotoEmpty(1), types.PeerNotifySettings(), [], 90)
+            return types.messages.ChatFull(full, [forum], [])
+        if isinstance(request, functions.messages.GetForumTopicsByIDRequest):
+            assert request.peer == types.InputPeerChannel(forum.id, forum.access_hash)
+            assert request.topics == [122]
+            return types.messages.ForumTopics(1, [topic(122, "Outside first page")], [], [], [], 0)
+        pytest.fail(f"Unexpected Telegram request {type(request).__name__}")
+
+    source = asyncio.run(MtprotoDirectory(rpc, DIRECT.id).resolve("fixture_public_forum", topic_id=122))
+    scope = CatalogScope(peer_id=str(forum.id), peer_kind="supergroup", username="fixture_public_forum", topic_id="122")
+    assert source.owner_id is None and source.roles == (Role.FEED,)
+    assert telegram_catalog.registration_role(scope, source) is Role.FEED
+    with pytest.raises(CatalogError, match="registration_scope_unavailable"):
+        telegram_catalog.registration_role(scope.model_copy(update={"topic_id": "123"}), source)
 
 
 def test_owner_catalog_is_read_only_across_the_reader_bridge(database_url, monkeypatch):

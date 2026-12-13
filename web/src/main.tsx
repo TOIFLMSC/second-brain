@@ -9,6 +9,8 @@ import { DecisionEntry, DecisionJournal } from "./Decisions";
 import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
 import { AddSource, Sources } from "./Sources";
+import { clearTelegramSubmission, TelegramSourceCatalog } from "./TelegramSourceCatalog";
+import type { CatalogSubmission } from "./TelegramSourceCatalog";
 import { AddRssSource, SourceKind, initialRssDraft } from "./RssSources";
 import type { RssDraft } from "./RssSources";
 import { Today } from "./Today";
@@ -69,15 +71,18 @@ function App() {
   const section = view === "entry" || view === "journal" ? "journal"
     : view === "schedule" ? "telegram"
     : view === "feedback-history" || view === "grouping" || view === "brief-comparison" ? "today"
-    : ["sources", "source", "source-add", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
+    : ["sources", "source", "source-add", "source-catalog", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
     : view === "projects" || view === "telegram" || view === "today" ? view : "inbox";
   const [auth, setAuth] = useState<Auth>({ state: "loading" });
   const [boot, retry] = useState(0);
   const [coverage, recheck] = useState(0);
   const [rssDraft, setRssDraft] = useState<RssDraft>(initialRssDraft);
   const drafts = useRef(new Map<string, Draft>());
+  const catalogSubmission = useRef<CatalogSubmission | null>(null);
   const expire = useCallback(() => {
     drafts.current.clear();
+    catalogSubmission.current = null;
+    clearTelegramSubmission();
     setRssDraft(initialRssDraft);
     setAuth({ state: "expired" });
   }, []);
@@ -95,6 +100,7 @@ function App() {
       (error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) {
+          clearTelegramSubmission();
           setAuth({ state: query.get("view") ? "expired" : "anonymous" });
         } else setAuth({ state: "offline", error });
       },
@@ -152,6 +158,7 @@ function App() {
           beginAdd={() => setRssDraft(initialRssDraft)} invalidateRss={(address) => setRssDraft((draft) =>
             draft.preview && draft.preview.address === address ? { ...draft, preview: null } : draft)} />}
         {view === "source-add" && <AddSource key={location} />}
+        {view === "source-catalog" && <TelegramSourceCatalog key={location} pending={catalogSubmission} />}
         {view === "source-kind" && <SourceKind key={location} />}
         {view === "rss-add" && <AddRssSource key={location} draft={rssDraft} change={setRssDraft} confirming={query.get("step") === "preview"} />}
         {view === "telegram" && <PersonalBot key={location} query={query} />}

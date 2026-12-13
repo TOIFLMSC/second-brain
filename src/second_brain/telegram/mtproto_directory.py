@@ -132,7 +132,7 @@ class MtprotoDirectory:
                     start = current.full_chat.pts
             if start is None:
                 raise DirectoryError("unavailable")
-            if channel.forum and Role.COLLECTION in roles:
+            if channel.forum and (Role.COLLECTION in roles or topic_id is not None):
                 if before_rpc is not None:
                     await before_rpc()
                 topics = await self.forum_topics(address, topic_id)

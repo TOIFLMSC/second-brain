@@ -36,7 +36,14 @@ from second_brain.rss_fetch import RssFetcher
 from second_brain.settings import Settings, local_database_url
 from second_brain.telegram.bot_config import BotConfig
 from second_brain.telegram.bot_poll import PersonalBotPoller, TelegramBotAPI, send_proposal_card
-from second_brain.telegram.catalog import CatalogError, VerifiedCatalog
+from second_brain.telegram.catalog import (
+    CatalogError,
+    CatalogItem,
+    CatalogPage,
+    TopicItem,
+    TopicsPage,
+    VerifiedCatalog,
+)
 from second_brain.telegram.coverage import VerifiedRange
 from second_brain.telegram.delivery import dispatch_next, record_poll_success
 from second_brain.telegram.directory import Choice, DirectoryError, ResolvedSource
@@ -110,6 +117,17 @@ class BrowserRss:
 
 class BrowserSourceDirectory:
     reassigned = False
+    stale_topic = False
+    next_page = "fixture-catalog-next-page-key-01"
+    catalog_entries = (
+        CatalogItem(peer_id="526", peer_kind="channel", username="fixture_catalog_news", title="Учебные новости ИИ",
+                    public=True, forum=False),
+        CatalogItem(peer_id="527", peer_kind="supergroup", username="fixture_catalog_open", title="Учебный открытый форум",
+                    public=True, forum=True),
+        CatalogItem(peer_id="528", peer_kind="supergroup", username=None, title="Учебная лаборатория", public=False, forum=True),
+        CatalogItem(peer_id="529", peer_kind="channel", username="fixture_catalog_far", title="Дальняя лента",
+                    public=True, forum=False),
+    )
     entries: ClassVar[dict[str, ResolvedSource]] = {
         "fixture_browser_forum": ResolvedSource(
             Peer(521, "fixture_browser_forum", PeerKind.SUPERGROUP, public=True, forum=True),
@@ -136,15 +154,52 @@ class BrowserSourceDirectory:
             return found
         return replace(found, topics=tuple(topic for topic in found.topics if topic.id == topic_id))
 
+    def catalog_page(self, body):
+        query = body.query.casefold()
+        entries = self.catalog_entries[3:] if body.cursor else self.catalog_entries[:3]
+        return CatalogPage(items=[entry for entry in entries if query in entry.title.casefold() or query in (entry.username or "")],
+                           next_cursor=None if body.cursor else self.next_page)
+
+    def catalog_topics(self, body):
+        if body.peer_id == "527" and not body.cursor:
+            return TopicsPage(topics=[TopicItem(id="51", label="Архив")], next_cursor=None)
+        if body.peer_id == "528":
+            if body.cursor:
+                return TopicsPage(topics=[TopicItem(id="62", label="Разбор моделей")], next_cursor=None)
+            topics = [TopicItem(id="61", label="Интеграции")]
+            if not self.stale_topic:
+                topics.append(TopicItem(id="63", label="Устаревшая тема"))
+            return TopicsPage(topics=topics, next_cursor=self.next_page)
+        raise CatalogError(404, "telegram_catalog_source_unavailable")
+
     def verify_catalog(self, body):
         sources = []
         for scope in body.sources:
-            if (scope.peer_id, scope.peer_kind, scope.username, scope.topic_id) != ("525", "supergroup", None, "22"):
+            if (scope.peer_id, scope.peer_kind, scope.username, scope.topic_id) == ("525", "supergroup", None, "22"):
+                sources.append(ResolvedSource(
+                    Peer(525, "", PeerKind.SUPERGROUP, public=False, forum=True),
+                    "Учебный закрытый форум", (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
+                ))
+                continue
+            entry = next((entry for entry in self.catalog_entries if (
+                entry.peer_id, entry.peer_kind, entry.username,
+            ) == (scope.peer_id, scope.peer_kind, scope.username)), None)
+            if entry is None:
                 raise CatalogError(409, "registration_scope_unavailable", scope=scope)
-            sources.append(ResolvedSource(
-                Peer(525, "", PeerKind.SUPERGROUP, public=False, forum=True),
-                "Учебный закрытый форум", (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
-            ))
+            peer = Peer(int(entry.peer_id), entry.username or "", PeerKind(entry.peer_kind), entry.public, entry.forum)
+            if entry.peer_id == "528":
+                if scope.topic_id not in ("61", "62"):
+                    self.stale_topic = True
+                    raise CatalogError(409, "registration_scope_unavailable", scope=scope)
+                topics = (Choice(61, "Интеграции"), Choice(62, "Разбор моделей"))
+                sources.append(ResolvedSource(peer, entry.title, (Role.COLLECTION,), topics=topics))
+            elif entry.forum and scope.topic_id in (None, "51"):
+                sources.append(ResolvedSource(peer, entry.title, (Role.COLLECTION, Role.FEED), owner_id=17,
+                                              topics=(Choice(51, "Архив"),)))
+            elif not entry.forum and scope.topic_id is None:
+                sources.append(ResolvedSource(peer, entry.title, (Role.FEED,)))
+            else:
+                raise CatalogError(409, "registration_scope_unavailable", scope=scope)
         return VerifiedCatalog(sources=sources)
 
     def reconcile(self, rule, peer, generation, after, *, mode):

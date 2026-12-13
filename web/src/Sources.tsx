@@ -86,6 +86,12 @@ function ScopeFields({ options, scope, change }: {
 }
 
 export function AddSource() {
+  return <><Page title="Добавить источник" /><ManualTelegramSource /></>;
+}
+
+export function ManualTelegramSource({ visible = true, onCancel, onSaving }: {
+  visible?: boolean; onCancel?: () => void; onSaving?: (saving: boolean) => void;
+}) {
   const { go } = useNavigation();
   const mutate = useMutation();
   const [address, setAddress] = useState("");
@@ -97,8 +103,12 @@ export function AddSource() {
   const input = useRef<HTMLInputElement>(null);
   const result = useRef<HTMLHeadingElement>(null);
   const checkVersion = useRef(0);
+  const isVisible = useRef(visible);
+  isVisible.current = visible;
 
-  useEffect(() => { if (options) result.current?.focus(); }, [options]);
+  useEffect(() => { if (visible && options) result.current?.focus(); }, [visible, options]);
+  useEffect(() => { if (visible && onCancel) input.current?.focus(); }, [visible, onCancel]);
+  useEffect(() => { if (!visible) { checkVersion.current++; setPending(null); } }, [visible]);
 
   const check = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -106,11 +116,11 @@ export function AddSource() {
     setPending("check"); setError(null); setOptions(null);
     try {
       const found = await mutate<Resolved>("/sources/check", { address });
-      if (version !== checkVersion.current) return;
+      if (version !== checkVersion.current || !isVisible.current) return;
       setRole(found.allowed_roles.includes("collection") ? "collection" : found.allowed_roles[0]);
       setScope(emptyScope); setOptions(found);
     } catch (failure) {
-      if (version !== checkVersion.current) return;
+      if (version !== checkVersion.current || !isVisible.current) return;
       setError(failure instanceof ApiError && failure.status === 422
         ? "Укажите доступный публичный канал или супергруппу. Ссылка по приглашению не подходит."
         : "Публичный адрес не удалось проверить. Проверьте сеанс Telegram и повторите.");
@@ -120,24 +130,22 @@ export function AddSource() {
 
   const save = async () => {
     if (!options || pending) return;
-    setPending("save"); setError(null);
+    setPending("save"); setError(null); onSaving?.(true);
     try {
       const saved = await mutate<Source>("/sources", {
         address, role, expected_peer_id: options.peer_id, expected_peer_kind: options.peer_kind,
         ...(role === "collection" ? scope : emptyScope),
       });
-      if (input.current) go(locationFor("source", { id: saved.id }), true);
+      if (input.current && isVisible.current) go(locationFor("source", { id: saved.id }), true);
     } catch (failure) {
       setError(failure instanceof ApiError && failure.status === 409
         ? "Источник уже добавлен или адрес изменился. Проверьте адрес ещё раз."
         : "Источник не удалось сохранить. Проверьте адрес и выбранные настройки.");
       setOptions(null); input.current?.focus();
-    } finally { setPending(null); }
+    } finally { setPending(null); onSaving?.(false); }
   };
 
-  return <>
-    <Page title="Добавить источник" />
-    <section className="stack source-setup" data-page-ready>
+  return <section className="stack source-setup" data-page-ready hidden={!visible}>
       <form className="form" onSubmit={(event) => void check(event)}>
         <label htmlFor="source-address">Публичный адрес Telegram</label>
         <input ref={input} id="source-address" value={address} required maxLength={180}
@@ -151,7 +159,8 @@ export function AddSource() {
           <button className="button primary" disabled={pending !== null}>
             {pending === "check" ? "Проверяем адрес…" : "Проверить адрес"}
           </button>
-          <Link className="link-button secondary" href={listLocation}>К источникам</Link>
+          {onCancel ? <button type="button" className="button secondary" onClick={onCancel} disabled={pending === "save"}>
+            Закрыть ввод</button> : <Link className="link-button secondary" href={listLocation}>К источникам</Link>}
         </div>
       </form>
       {options && <section className="case-block" aria-labelledby="resolved-source">
@@ -170,8 +179,7 @@ export function AddSource() {
           {pending === "save" ? "Сохраняем…" : "Сохранить источник"}
         </button></div>
       </section>}
-    </section>
-  </>;
+  </section>;
 }
 
 function SourceCard({ initial, reading, update, reload }: {
@@ -303,7 +311,7 @@ function SourceCard({ initial, reading, update, reload }: {
       ? ` Пропуск после позиции ${coverage.gap_after} до ${coverage.gap_through}.` : ""}` : "Ещё не проверен"],
     ["Режим приёма", reception(source)], ["Начало наблюдения", dateTime(source.since)],
     ["Последнее принятое событие", source.last_received_at ? dateTime(source.last_received_at) : "Пока нет"],
-    ...(source.role === "collection" && source.forum ? [["Тема", source.topic_id ? `ID ${source.topic_id}` : "Все темы"]] : []),
+    ...(source.forum && (source.role === "collection" || source.topic_id) ? [["Тема", source.topic_id ? `ID ${source.topic_id}` : "Все темы"]] : []),
     ...(source.role === "collection" ? [["Авторы", source.allowed_author_ids.length > 0
       ? `Владелец и ${source.allowed_author_ids.length} доп.` : "Владелец"]] : []),
   ];

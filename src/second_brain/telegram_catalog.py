@@ -125,7 +125,7 @@ def registration_role(scope: CatalogScope, found: ResolvedSource) -> Role:
         raise error
     if peer.forum and Role.COLLECTION in found.roles and found.owner_id is not None:
         return Role.COLLECTION
-    if scope.topic_id is not None or Role.FEED not in found.roles:
+    if Role.FEED not in found.roles:
         raise error
     return Role.FEED
 
