@@ -1,11 +1,14 @@
 import argparse
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import Session
 
 from second_brain.backup import backup_url, create_key, read_key, restore_backup, write_backup
+from second_brain.brief_models import BriefRestoreFence, BriefSchedule
+from second_brain.brief_schedule import TIMEZONE, report_day
 from second_brain.db import Owner, OwnerSession
 from second_brain.retention_sweep import sweep_recovered
 from second_brain.revocation_journal import Journal, JournalUnavailable
@@ -48,6 +51,21 @@ def replay(
     record_retention_receipts(db, journal, snapshot)
     sweep_recovered(db, journal, snapshot)
     if reset_sessions:
+        schedule = db.get(BriefSchedule, workspace_id)
+        fence = report_day(datetime.now(UTC), schedule.timezone if schedule is not None else TIMEZONE)
+        existing_fence = db.get(BriefRestoreFence, workspace_id)
+        if existing_fence is None:
+            db.add(BriefRestoreFence(workspace_id=workspace_id, blocked_through=fence))
+        else:
+            fence = max(fence, existing_fence.blocked_through)
+            existing_fence.blocked_through = fence
+        if schedule is not None:
+            # An older archive may predate the most recent attempted send.
+            # Prevent reopening today's slot even after a new chat is confirmed.
+            if schedule.last_run_day is None or schedule.last_run_day < fence:
+                schedule.last_run_day = fence
+            schedule.state, schedule.next_due_at = "paused", None
+            schedule.version += 1
         db.execute(delete(PersonalBotDraft).where(PersonalBotDraft.workspace_id == workspace_id))
         db.execute(delete(PersonalBotLink).where(PersonalBotLink.workspace_id == workspace_id))
         db.execute(delete(OwnerSession).where(OwnerSession.workspace_id == workspace_id))

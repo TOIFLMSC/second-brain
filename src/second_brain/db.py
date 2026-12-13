@@ -133,8 +133,10 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
         ),
         "telegram_verified_windows": "SELECT, INSERT, UPDATE (covered_from, covered_until, confirmed_pts)",
         "brief_event_links": "SELECT, INSERT",
-        "brief_schedules": "SELECT, INSERT, UPDATE (version, local_time, state, bot_id, link_id, next_due_at)",
+        "brief_schedules": "SELECT, INSERT, UPDATE (version, local_time, state, bot_id, link_id, next_due_at, last_run_day)",
         "brief_schedule_actions": "SELECT, INSERT",
+        "brief_runs": "SELECT, INSERT, UPDATE (state, coverage_complete, message_id)",
+        "brief_restore_fences": "SELECT",
         "telegram_album_parts": (
             "SELECT, INSERT, UPDATE (position, occurred_at, observed_at, mode, body, photo_id, photo_edited_at, "
             "pdf_document_id, pdf_edited_at, pdf_size)"

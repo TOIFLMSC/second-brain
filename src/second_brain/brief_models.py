@@ -1,11 +1,13 @@
 """Durable metadata for verified coverage and explicit evidence relationships."""
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -85,6 +87,7 @@ class BriefSchedule(Base):
     bot_id: Mapped[int] = mapped_column(BigInteger)
     link_id: Mapped[UUID]
     next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_day: Mapped[date | None] = mapped_column(Date)
 
 
 class BriefScheduleAction(Base):
@@ -98,3 +101,35 @@ class BriefScheduleAction(Base):
     change_digest: Mapped[str] = mapped_column(String(64))
     version: Mapped[int] = mapped_column(BigInteger)
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BriefRun(Base):
+    __tablename__ = "brief_runs"
+    __table_args__ = (
+        CheckConstraint("schedule_version > 0", name="brief_run_schedule_version"),
+        CheckConstraint(
+            "state IN ('missed', 'quiet', 'gap', 'unavailable', 'unknown', 'sent')",
+            name="brief_run_state",
+        ),
+        CheckConstraint(
+            "(state = 'sent' AND message_id IS NOT NULL AND message_id > 0 AND coverage_complete IS NOT NULL) "
+            "OR (state <> 'sent' AND message_id IS NULL)", name="brief_run_acknowledgement",
+        ),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("brief_schedules.workspace_id"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    schedule_version: Mapped[int] = mapped_column(BigInteger)
+    link_id: Mapped[UUID]
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(12))
+    coverage_complete: Mapped[bool | None] = mapped_column(Boolean)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class BriefRestoreFence(Base):
+    __tablename__ = "brief_restore_fences"
+
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("owners.workspace_id"), primary_key=True)
+    blocked_through: Mapped[date] = mapped_column(Date)

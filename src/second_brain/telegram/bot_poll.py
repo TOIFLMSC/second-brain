@@ -17,6 +17,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from second_brain.analysis.ocr import PreparedImage, Recognition, TesseractEngine
+from second_brain.brief_delivery import RunUnavailable, SendBrief, dispatch_brief
+from second_brain.brief_windows import POLL_CONTINUITY, PollWindow
 from second_brain.db import Owner
 from second_brain.revocation_journal import JournalConfig
 from second_brain.settings import Settings
@@ -37,6 +39,7 @@ OFFSET_WINDOW_SECONDS = 24 * 60 * 60
 UPDATES = TypeAdapter(list[BotUpdate])
 CONFIRM_IN_WEB = "Подтвердите привязку в разделе «Telegram» в Second Brain."
 CARD_SEND_SECONDS = 3
+MAX_POLL_CLOCK_SKEW = 5
 log = logging.getLogger(__name__)
 
 
@@ -159,7 +162,9 @@ class PersonalBotPoller:
     def __init__(
         self, factory: sessionmaker[Session], workspace_id: UUID, config: BotConfig, transport: BotTransport,
         *, journal: JournalConfig | None = None, send_card: SendCard | None = None,
-        download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None, pilot: PilotPollMode | None = None,
+        download: DownloadPhoto | None = None, recognize: RecognizePhoto | None = None,
+        pilot: PilotPollMode | None = None, send_brief: SendBrief | None = None,
+        require_worker: Callable[[], None] | None = None, clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.factory = factory
         self.workspace_id = workspace_id
@@ -170,16 +175,22 @@ class PersonalBotPoller:
         self.download = download
         self.recognize = recognize
         self.pilot = pilot
+        self.send_brief = send_brief
+        self.require_worker = require_worker
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.brief_poll: tuple[datetime, float] | None = None
         self.offset: int | None = None
         self.offset_until = 0.0
 
     def poll_once(self) -> None:
+        previous, self.brief_poll = self.brief_poll, None
         if self.pilot is not None:
             self.pilot.verify()
         elif self.send_card is not None:
             dispatch_next(self.factory, self.journal, self.workspace_id, self.config, self.send_card)
         # A previously confirmed ID can be larger than the first ID after idle reset.
         batch = self.transport.updates(self.offset if monotonic() < self.offset_until else None)
+        checked_at, checked_monotonic = self.clock(), monotonic()
         self.offset = None
         offset_until = monotonic() + OFFSET_WINDOW_SECONDS
         if self.pilot is not None:
@@ -224,6 +235,25 @@ class PersonalBotPoller:
                 except BotTransportError:
                     # The Web state is durable. A lost send acknowledgement must not cause another send.
                     log.warning("Telegram pairing reply could not be confirmed")
+        if self.pilot is None and self.send_brief is not None and self.require_worker is not None:
+            prior = None
+            if previous is not None:
+                wall_gap = (checked_at - previous[0]).total_seconds()
+                elapsed = checked_monotonic - previous[1]
+                if 0 <= elapsed <= POLL_CONTINUITY.total_seconds() and abs(wall_gap - elapsed) <= MAX_POLL_CLOCK_SKEW:
+                    prior = previous[0]
+
+            def check_window() -> None:
+                wall_gap = (self.clock() - checked_at).total_seconds()
+                elapsed = monotonic() - checked_monotonic
+                if not 0 <= elapsed <= POLL_CONTINUITY.total_seconds() or abs(wall_gap - elapsed) > MAX_POLL_CLOCK_SKEW:
+                    raise RunUnavailable("The poll that confirmed this window is stale")
+
+            dispatch_brief(
+                self.factory, self.journal, self.workspace_id, self.config, PollWindow(checked_at, prior),
+                self.send_brief, require_worker=self.require_worker, clock=self.clock, check_window=check_window,
+            )
+            self.brief_poll = checked_at, checked_monotonic
 
 
 @contextmanager
@@ -275,6 +305,9 @@ def main() -> None:
                     def send_card(chat_id: int, message: str, markup: Markup | None) -> int:
                         return runner.run(send_proposal_card(sender, chat_id, message, markup))
 
+                    def send_brief(chat_id: int, message: str, before_body: Callable[[], None]) -> int:
+                        return runner.run(send_proposal_card(sender, chat_id, message, before_body=before_body))
+
                     def download(photo: PhotoSize, allowed: Callable[[], bool]) -> bytearray:
                         return runner.run(download_photo(sender, files, photo, allowed))
 
@@ -285,6 +318,7 @@ def main() -> None:
                     poller = PersonalBotPoller(
                         sessionmaker(engine), workspace_id, config, transport,
                         journal=settings.revocations, send_card=send_card,
+                        send_brief=send_brief, require_worker=verify,
                         download=download if ocr is not None else None,
                         recognize=recognize if ocr is not None else None,
                     )

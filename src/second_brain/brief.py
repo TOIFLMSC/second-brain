@@ -4,6 +4,7 @@ import base64
 import binascii
 import hmac
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
@@ -211,6 +212,7 @@ def next_access_expiry(
 def eligible_candidates(
     db: Session, workspace_id: UUID, snapshot: JournalSnapshot, project_id: UUID | None,
     events: dict[UUID, Event], cutoff: datetime, now: datetime,
+    *, accept: Callable[[Proposal], bool] | None = None,
 ) -> list[Candidate]:
     current: dict[tuple[UUID, UUID], tuple[UUID, Publication, bool]] = {
         (member.revision.source_id, member.revision.document_id): (event_id, member, role == "primary")
@@ -256,6 +258,8 @@ def eligible_candidates(
         if decision is not None and decision.decided_at <= cutoff:
             continue
         if content.revisit_state in ("awaiting_condition", "constraint_active"):
+            continue
+        if accept is not None and not accept(proposal):
             continue
         eligible.append(Candidate(proposal, content, project, content.analysis_provider is not None, event_id, primary))
     return eligible
@@ -321,6 +325,22 @@ def event_cards(
     return cards
 
 
+def build_brief(
+    db: Session, snapshot: JournalSnapshot, scopes: set[UUID], state: BriefCursor, now: datetime,
+    start: datetime, end: datetime, *, accept: Callable[[Proposal], bool] | None = None,
+) -> tuple[BriefView, datetime | None]:
+    workspace = state.workspace
+    expiry = next_access_expiry(db, workspace, snapshot, scopes, state.as_of, now)
+    events = assemble_events(db, workspace, snapshot, scopes, state.as_of, now)
+    candidates = eligible_candidates(db, workspace, snapshot, state.project, events, state.as_of, now, accept=accept)
+    coverage = brief_coverage(db, workspace, snapshot, scopes, start, end, now)
+    return BriefView(
+        day=state.day, timezone=state.timezone, as_of=state.as_of,
+        coverage_complete=bool(coverage) and all(item.status == "complete" for item in coverage),
+        coverage=coverage, cards=event_cards(candidates, events, start, state.as_of, state),
+    ), expiry
+
+
 @router.get("")
 def get_brief(
     db: Db, identity: OwnerIdentity, request: Request, response: Response,
@@ -347,26 +367,18 @@ def get_brief(
     )
     if (state.workspace, state.day, state.timezone, state.project, state.source_scope) != params:
         raise HTTPException(422, "Brief cursor does not match this view")
-    expiry = next_access_expiry(db, workspace, snapshot, scopes, state.as_of, now)
-    events = assemble_events(db, workspace, snapshot, scopes, state.as_of, now)
-    candidates = eligible_candidates(db, workspace, snapshot, project_id, events, state.as_of, now)
-    cards = event_cards(candidates, events, start, state.as_of, state)
-    coverage = brief_coverage(db, workspace, snapshot, scopes, start, end, now)
-    next_cursor = None
-    if len(cards) > limit:
-        for card in cards[:limit]:
+    view, expiry = build_brief(db, snapshot, scopes, state, now, start, end)
+    if len(view.cards) > limit:
+        view.cards = view.cards[:limit]
+        for card in view.cards:
             state.seen[card.event_id] = card.project_id
-        next_cursor = encode_cursor(state, identity.token_digest)
+        view.next_cursor = encode_cursor(state, identity.token_digest)
     with journal.guard_epoch(snapshot.epoch):
         active_owner_session(db, identity.token_digest)
         if expiry is not None and datetime.now(UTC) >= expiry:
             raise HTTPException(503, "Evidence access changed during the brief. Reload this view.")
         response.headers["Cache-Control"] = "no-store"
-        return BriefView(
-            day=day, timezone=timezone, as_of=state.as_of, coverage_complete=bool(coverage) and all(
-                item.status == "complete" for item in coverage
-            ), coverage=coverage, cards=cards[:limit], next_cursor=next_cursor,
-        )
+        return view
 
 
 class EventLinkRequest(BaseModel):
