@@ -17,18 +17,18 @@ from second_brain.agent_memory import Memory, checked, digest, terms
 from second_brain.agent_metrics import record_hook
 from second_brain.agent_refresh import launch
 from second_brain.agent_sync import (
-    MULTILINE_SECRET,
+    MULTILINE_CREDENTIAL_PATTERN,
     identity,
     in_root,
     permitted,
     request_fragments,
-    thread_permission,
     writer_thread,
 )
 from second_brain.analysis.redaction import PRIVATE_TEXT
 from second_brain.codex_context import outcome_fragments
 from second_brain.codex_projects import CodexDiscovery, catalog, codex_session
 from second_brain.project_materials import shareable
+from second_brain.thread_consent import thread_permission
 
 CREATE = (
     """CREATE TABLE IF NOT EXISTS auto_prompt(
@@ -55,7 +55,7 @@ HEADER = (
 
 
 def excerpt(text: str, *, answer: bool) -> str:
-    if (not isinstance(text, str) or MULTILINE_SECRET.search(text)
+    if (not isinstance(text, str) or MULTILINE_CREDENTIAL_PATTERN.search(text)
             or not shareable(text) or PRIVATE_TEXT.search(text)
             or PRIVATE_TEXT.search(text.replace("\n", ""))):
         return ""

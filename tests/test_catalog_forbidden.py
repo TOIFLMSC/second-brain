@@ -245,6 +245,30 @@ def test_no_safe_progress_fails_without_new_cursor(monkeypatch, repeat):
     asyncio.run(exercise())
 
 
+def test_repeated_anchor_is_rejected_even_when_overlap_changes(monkeypatch):
+    monkeypatch.setattr(catalog_module, "PAGE_SIZE", 3)
+    anchor, tail = channel(10), channel(11)
+
+    async def rpc(request):
+        result = dialogs(anchor, tail, FORBIDDEN)
+        result.messages.pop(1)
+        if request.exclude_pinned:
+            assert request.offset_peer == utils.get_input_peer(anchor)
+            result.dialogs.pop(1)
+            result.dialogs.append(dialogs(types.UserEmpty(13)).dialogs[0])
+        return result
+
+    async def exercise():
+        catalog = TelegramCatalog(MtprotoDirectory(rpc, 1))
+        initial = await catalog.page(CatalogRequest())
+        assert [item.peer_id for item in initial.items] == ["10", "11"]
+        with pytest.raises(CatalogError, match="telegram_catalog_unavailable"):
+            await catalog.page(CatalogRequest(cursor=initial.next_cursor))
+        assert list(catalog.cursors) == [initial.next_cursor]
+
+    asyncio.run(exercise())
+
+
 def test_personal_offsets_keep_three_request_limit(monkeypatch):
     monkeypatch.setattr(catalog_module, "PAGE_SIZE", 2)
     personal = types.User(1, is_self=True)

@@ -197,14 +197,19 @@ def run_browser(app, local, headers, clock, otp, fixture):
             stdout=subprocess.PIPE,
             encoding="utf8",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, "NODE_PATH": str(Path.cwd() / "web/node_modules")},
+            env={
+                **os.environ, "NODE_PATH": str(Path.cwd() / "web/node_modules"),
+                "PORTAL_MEDIA_WORKER": str(Path(sys.modules[FullClient.__module__].__file__).parent / "web/media-worker.js"),
+            },
         ) as process,
     ):
 
         def reply(data):
             print(json.dumps(data), file=process.stdin, flush=True)
 
-        reply({**USER, "code": otp.at(clock()), **fixture, "codes":[otp.at(clock()+30*i) for i in range(1, 6)]})
+        assets = [Path(name).name for name in app.full.assets if name.startswith("/assets/")]
+        reply({**USER, "code": otp.at(clock()), **fixture, "assets": assets,
+               "codes": [otp.at(clock()+30*i) for i in range(1, 6)]})
         for line in process.stdout:
             req = json.loads(line)
             url = urlsplit(req["url"])
@@ -277,8 +282,15 @@ def test_local_boundary(decision_context, owner):
 def test_switch_and_rollback(capture_context, tmp_path):
     local, _, _, _ = capture_context
     docs = here.parents[1] / "docs/design"
-    old = docs / "toinex-access/steps/sources/194cd2fe5e2a1216/src"
-    script = docs / "web-return/acceptance/rollback.py"
+    old = Path(os.environ.get("PORTAL_PREVIOUS_SOURCE", docs / "toinex-access/steps/sources/194cd2fe5e2a1216/src"))
+    script = Path(os.environ.get("PORTAL_PREVIOUS_SCRIPT", docs / "web-return/acceptance/rollback.py"))
+    if not old.is_dir() and not script.is_file() and not (
+        os.getenv("PORTAL_PREVIOUS_SOURCE") or os.getenv("PORTAL_PREVIOUS_SCRIPT")
+    ):
+        # A clean checkout has the legacy read-only portal, but no private release archive.
+        old = here.parent / "src"
+        script = here / "portal_rollback.py"
+
     def previous(stage, state):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(script), str(old), stage, str(tmp_path)],

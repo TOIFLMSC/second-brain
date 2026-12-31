@@ -262,7 +262,8 @@ async def resolve(catalog: TelegramCatalog, initial: Scope,
                                    types.messages.MessagesSlice))
         live = {item.id: item for item in current.items}
         raw = {msg.id: msg for msg in result.messages if isinstance(msg, types.Message)}
-        channels = {c.id: c for c in result.chats if isinstance(c, types.Channel)}
+        forbidden = {c.id for c in result.chats if isinstance(c, types.ChannelForbidden)}
+        channels = {c.id: c for c in result.chats if isinstance(c, types.Channel) and c.id not in forbidden}
         for saved in chunk:
             msg = raw.get(saved.id)
             if not msg or saved.id not in live or not matches_snapshot(

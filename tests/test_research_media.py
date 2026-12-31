@@ -13,6 +13,34 @@ from second_brain.telegram.topic_watch import watch_target
 from second_brain.telegram.topic_watch_models import ManualFinding
 
 
+@pytest.mark.parametrize("forbidden_id", [PEER, PEER + 1, PEER + 2])
+def test_forwarded_avatar_requires_access_to_its_own_channel(forbidden_id):
+    saved = notice(12, forwarded=True)
+    initial = rm.Scope(SimpleNamespace(scope=SimpleNamespace(topic_id=1)), READER, 0, (saved,))
+    origin = types.Channel(PEER + 1, "Fixture", types.ChatPhoto(3, 2), saved.occurred_at,
+                           username="fixture_origin", broadcast=True, access_hash=30)
+    msg = types.Message(saved.id, types.PeerChannel(PEER), saved.occurred_at, saved.body,
+                        fwd_from=types.MessageFwdHeader(saved.occurred_at, from_id=types.PeerChannel(origin.id)))
+
+    async def address(scope):
+        return types.InputChannel(PEER, 77)
+
+    async def call(request):
+        denied = types.ChannelForbidden(forbidden_id, 31, "Unavailable", broadcast=True)
+        return types.messages.Messages([msg], [], [denied, origin], [])
+
+    async def allowed():
+        return True
+
+    catalog = SimpleNamespace(private_address=address, call=call)
+    if forbidden_id == PEER:
+        with pytest.raises(rm.CatalogError, match="telegram_topic_unavailable"):
+            asyncio.run(rm.resolve(catalog, initial, allowed))
+    else:
+        assets = asyncio.run(rm.resolve(catalog, initial, allowed))
+        assert [item.kind for item in assets] == ([] if forbidden_id == origin.id else ["avatar"])
+
+
 def test_bounds_and_identity():
     assert rm.window("bytes=-11", 100) == (89, 100)
     assert rm.window("bytes=23-29", 100) == (23, 30)

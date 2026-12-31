@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const lines = require("node:readline").createInterface({input: process.stdin})[Symbol.asyncIterator]();
 const read = async () => JSON.parse((await lines.next()).value);
 function fsReadWorker(){
-  return require("node:fs").readFileSync(require("node:path").join(process.env.PYTHONPATH.split(";")[0],"second_brain/portal/web/media-worker.js"));
+  return require("node:fs").readFileSync(process.env.PORTAL_MEDIA_WORKER);
 }
 async function main(){
  const fixture=await read();
@@ -83,7 +83,7 @@ async function main(){
    await page.getByLabel("PIN · 6 цифр").fill(fixture.pin);
    await page.locator("#main .inbox-list").waitFor();
    assert.equal(await page.locator(".tabs a").count(),7);
-   assert.deepEqual(assets.sort(),["index-Cje5sxpW.js","index-JbPO3mnI.css"]);
+   assert.deepEqual(assets.sort(),fixture.assets.sort());
    await page.evaluate(()=>document.activeElement.blur());
    await page.mouse.move(1,1);
    await baseline.evaluate(()=>document.activeElement.blur());

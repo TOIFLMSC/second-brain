@@ -75,7 +75,7 @@ jobs:
           printf 'SECOND_BRAIN_PG_BIN_DIR=%s\n' "$tools" >> "$GITHUB_ENV"
       - run: uv run --frozen ruff check .
       - run: uv run --frozen mypy src
-      - run: uv run --frozen pytest -q
+      - run: uv run --frozen pytest -q --ignore=tests/test_full_portal.py
 
   ci-gate:
     runs-on: ubuntu-24.04
@@ -152,4 +152,5 @@ jobs:
       - run: pnpm --dir web install --frozen-lockfile
       - run: pnpm --dir web build
       - run: pnpm --dir web exec playwright install --with-deps chromium
+      - run: uv run --frozen pytest -q tests/test_full_portal.py
       - run: pnpm --dir web exec playwright test
