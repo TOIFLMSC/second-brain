@@ -1,10 +1,8 @@
 """Explicitly refresh selected local projects through Codex. Never read raw rollouts."""
 import re
-import sqlite3
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
-from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +11,7 @@ from second_brain.analysis.redaction import QUALIFIED
 from second_brain.codex_context import fragments, outcome_fragments
 from second_brain.codex_projects import CodexDiscovery, Request, catalog, codex_session
 from second_brain.codex_turns import MARKER
+from second_brain.thread_consent import in_root, permitted
 
 MULTILINE_CREDENTIAL_PATTERN = re.compile(
     r"^[ \t]*(?:[-+*][ \t]+)?(?:\*\*|__|`)?(?:" + QUALIFIED
@@ -72,35 +71,6 @@ def episode(thread: str, turn: dict) -> Episode | None:
                        checked(answers[0]), int(turn.get("completedAt") or turn.get("startedAt") or 0))
     except (ValueError, TypeError, KeyError):
         return None
-
-
-def in_root(cwd: Path, root: Path, *, child: bool = False) -> bool:
-    """Compare filesystem identity, including Windows extended-length path spelling."""
-    try:
-        if cwd.samefile(root):
-            return True
-        return child and any(parent.samefile(root) for parent in cwd.resolve(strict=True).parents)
-    except OSError:
-        return False
-
-
-def permitted(state: Path, thread: str, root: Path, project: str,
-              *, allow_child: bool = False) -> bool:
-    return thread_permission(state, thread, root, project, allow_child=allow_child) is True
-
-
-def thread_permission(state: Path, thread: str, root: Path, project: str,
-                      *, allow_child: bool = False) -> bool | None:
-    """None means the host has not persisted this thread's metadata yet."""
-    """The RPC list does not expose memory_mode. Resolve only the selected ID, read-only."""
-    with closing(sqlite3.connect(state.as_uri()+"?mode=ro", uri=True)) as db:
-        row = db.execute("SELECT cwd, project_id, memory_mode FROM threads WHERE id=?",
-                         (thread,)).fetchone()
-    if not row:
-        return None
-    if row[2] != "enabled" or row[1] not in (None, project):
-        return False
-    return in_root(Path(row[0]), root, child=allow_child and row[1] == project)
 
 
 def eligible(t: dict, memory: Memory, archived: bool, *, allow_child: bool = False) -> bool:

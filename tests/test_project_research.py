@@ -32,10 +32,11 @@ def test_docs_have_provenance_overrides_and_no_secrets(tmp_path):
         assert not safe_excerpt(text)
 
 
-def test_chat_reads_only_matching_user_turns(tmp_path):
+def test_chat_reads_only_matching_user_turns(tmp_path, codex_memory):
     root = tmp_path.resolve()
     wrong = root / "other"
     project, thread = uuid4(), str(uuid4())
+    codex_memory(thread, root, project=None)
     calls = []
 
     async def rpc(method, args, number):
@@ -58,7 +59,7 @@ def test_chat_reads_only_matching_user_turns(tmp_path):
             ]},
         ]}]}
 
-    facts = asyncio.run(recent_requests(rpc, Path(root), project, "latency search"))
+    facts = asyncio.run(recent_requests(rpc, Path(root), project, "latency search", identifier="bound"))
     assert calls == ["thread/list", "thread/turns/list"]
     assert [fact.text for fact in facts] == ["Measure search latency for large batches."]
     assert isinstance(facts[0], Observation)

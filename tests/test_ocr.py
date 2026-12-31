@@ -102,10 +102,22 @@ def test_image_is_decoded_by_format_and_orientation_and_stripped_of_metadata():
             prepare_image(stream.getvalue(), "image/png")
 
 
-def test_native_ocr_on_synthetic_bilingual_screenshot():
+@pytest.mark.parametrize("profile", ["brain.ocr", "brain.offline"])
+def test_unregistered_local_model_cannot_start(profile, monkeypatch):
+    from second_brain import mlhub_link
+
+    monkeypatch.setattr(mlhub_link, "configured", lambda project: None)
+    with pytest.raises(mlhub_link.Deferred), mlhub_link.gate(profile, wait=False):
+        pytest.fail("A local model would have started without admission")
+
+
+def test_native_ocr_on_synthetic_bilingual_screenshot(monkeypatch):
     executable = os.environ.get("SECOND_BRAIN_TEST_TESSERACT")
     if not executable:
         pytest.skip("Set SECOND_BRAIN_TEST_TESSERACT to a local Tesseract 5 with eng and rus")
+    from contextlib import nullcontext
+
+    monkeypatch.setattr("second_brain.analysis.ocr.gate", lambda *args, **kwargs: nullcontext())
     font = ImageFont.truetype("DejaVuSans.ttf", 50)
     image = prepare_image(screenshot(font=font, bilingual=True), "image/png")
     result = TesseractEngine(Path(executable)).recognize(image)

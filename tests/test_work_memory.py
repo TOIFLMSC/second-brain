@@ -4,10 +4,12 @@ from uuid import uuid4
 from second_brain.codex_context import Workspace, history, overview
 
 
-def test_completed_archived_research_outcome_is_scoped_and_retrievable(tmp_path):
+def test_completed_archived_research_outcome_is_scoped_and_retrievable(tmp_path, codex_memory):
     from second_brain.work_memory import outcome_rows
 
     project, old, current, foreign = uuid4(), str(uuid4()), str(uuid4()), str(uuid4())
+    codex_memory(old, tmp_path)
+    codex_memory(current, tmp_path)
 
     async def rpc(method, params, _):
         if method == "thread/list":
@@ -47,10 +49,11 @@ def test_completed_archived_research_outcome_is_scoped_and_retrievable(tmp_path)
                for r in overview(Workspace("bound", tmp_path, frozenset(), rows), "retrieval engine alternatives"))
 
 
-def test_live_work_and_linked_outputs_are_scoped(tmp_path, monkeypatch):
+def test_live_work_and_linked_outputs_are_scoped(tmp_path, monkeypatch, codex_memory):
     pid, tid = uuid4(), str(uuid4())
     root = tmp_path / "app"
     root.mkdir()
+    codex_memory(tid, root, project=None)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     folder = tmp_path / ".codex" / "visualizations" / "2026" / "12" / "01" / tid
     folder.mkdir(parents=True)
@@ -378,10 +381,11 @@ def test_in_progress_requires_evidence_of_live_work():
         assert work_snapshot(state, pid, facts)["stage"] == ("in_progress" if kind == "active" else "unknown")
 
 
-def test_interrupted_desktop_requires_forward_motion_in_same_unfinished_turn(tmp_path, monkeypatch):
+def test_interrupted_desktop_requires_forward_motion_in_same_unfinished_turn(tmp_path, monkeypatch, codex_memory):
     from second_brain import work_memory
 
     tid, pid = str(uuid4()), uuid4()
+    codex_memory(tid, tmp_path)
     monkeypatch.setattr(work_memory, "PROBE_SECONDS", 0, raising=False)
     monkeypatch.setattr("time.time", lambda: 2000)
     turn = {"id": "current", "status": "interrupted", "startedAt": 1900, "completedAt": None,
@@ -555,13 +559,15 @@ def test_older_choice_redaction_and_review_scope():
     assert "last_review" not in recall([group, {**follow, "source": "other"}])[pid][0]["scenarios"][1]
 
 
-def test_expired_or_final_turn_cannot_prove_activity(tmp_path):
+def test_expired_or_final_turn_cannot_prove_activity(tmp_path, codex_memory):
     import time
     from unittest.mock import AsyncMock
 
     for updated, extra in ((1, []), (int(time.time()), [{"type": "agentMessage", "phase": "final_answer"}])):
+        tid = str(uuid4())
+        codex_memory(tid, tmp_path)
         rpc = AsyncMock(side_effect=[
-            {"data": [{"id": str(uuid4()), "source": "cli", "cwd": str(tmp_path), "updatedAt": updated}]},
+            {"data": [{"id": tid, "source": "cli", "cwd": str(tmp_path), "updatedAt": updated}]},
             {"data": []},  # No archived thread in this case.
             {"data": [{"status": "inProgress", "id": "old", "items": [
                 {"type": "userMessage", "content": [{"type": "text", "text": "Please verify totals."}]}, *extra]}]},

@@ -1,4 +1,4 @@
-"""Optional Windows ML Hub adapter. No runtime dependencies outside the standard library."""
+"""ML Hub admission for local models. No dependencies outside the standard library."""
 
 import contextlib
 import http.client
@@ -110,11 +110,13 @@ def gate(
     adaptive_cpu: bool = False,
 ) -> Iterator[Measurements]:
     project = profile.split(".")[0]
-    home = configured(project)
-    metrics = Measurements()
+    try:
+        home = configured(project)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise Deferred("Invalid ML Hub registration") from exc
     if home is None:
-        yield metrics
-        return
+        raise Deferred("Local model needs an ML Hub registration for this workspace")
+    metrics = Measurements()
     snapshot = os.environ.get("MLHUB_SNAPSHOT")
     if snapshot and operation == "train":
         wait = False

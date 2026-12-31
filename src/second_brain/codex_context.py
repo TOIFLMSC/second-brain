@@ -9,7 +9,6 @@ from uuid import UUID
 
 from second_brain.analysis.redaction import PRIVATE_TEXT, redacted
 from second_brain.codex_projects import CodexDiscovery, Request, catalog, codex_session
-from second_brain.codex_turns import MARKER
 from second_brain.project_branches import (
     GitSnapshot,
     evidence,
@@ -19,6 +18,7 @@ from second_brain.project_branches import (
 )
 from second_brain.project_materials import Observation, materials, shareable, visible
 from second_brain.project_research import ranked, safe_excerpt
+from second_brain.thread_consent import research_thread
 from second_brain.work_memory import (
     Probe,
     deliverables,
@@ -102,25 +102,25 @@ async def history(rpc: Request, root: Path, project: UUID, identifier: str,
     count = {False: 0, True: 0}
     seen = set()
     for thread, archived in pages:
-        location = Path(thread.get("cwd", ""))
+        if not isinstance(thread, dict) or not isinstance(thread.get("cwd"), str):
+            continue
+        location = Path(thread["cwd"])
         if (count[archived] >= (4 if archived else 10)
-                or thread.get("source") not in ("cli", "vscode", "appServer")
                 or not archived and thread.get("archived")
                 or archived and thread.get("archived") is False
-                or thread.get("projectId") not in (identifier, None)
-                or (archived or location != root) and thread.get("projectId") != identifier
-                or thread.get("threadSource") == MARKER or thread.get("originator") == "second-brain"
-                or str(thread.get("name", "")).startswith("SB · ")
                 or location not in roots):
             continue
-        tid = str(UUID(thread["id"]))
-        if tid in seen:
+        require_binding = archived or location != root
+        tid = research_thread(thread, location, identifier, require_binding=require_binding)
+        if tid is None or tid in seen:
             continue
         seen.add(tid)
         result = await rpc("thread/turns/list", {
             "threadId": tid, "limit": 24, "sortDirection": "desc", "itemsView": "summary",
             "deferImages": True,
         }, 102 + sum(count.values()))
+        if not research_thread(thread, location, identifier, require_binding=require_binding):
+            continue
         inspected = 0
         for position, turn in enumerate(result["data"]):
             if not archived and position == 0 and (probe := await start_probe(rpc, thread, turn, project)):

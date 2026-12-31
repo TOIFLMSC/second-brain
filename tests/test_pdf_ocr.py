@@ -202,10 +202,13 @@ def test_linked_scan_keeps_the_network_budget_shared_across_urls(monkeypatch):
     assert [document.requested_url.rsplit("/", 1)[-1] for document in documents] == ["first"]
 
 
-def test_native_tesseract_on_rendered_bilingual_pdf():
+def test_native_tesseract_on_rendered_bilingual_pdf(monkeypatch):
     executable = os.environ.get("SECOND_BRAIN_TEST_TESSERACT")
     if not executable:
         pytest.skip("Set SECOND_BRAIN_TEST_TESSERACT to a local Tesseract 5 with eng and rus")
+    from contextlib import nullcontext
+
+    monkeypatch.setattr("second_brain.analysis.ocr.gate", lambda *args, **kwargs: nullcontext())
     font = ImageFont.truetype("DejaVuSans.ttf", 50)
     body = raster_pdf(screenshot(font=font, bilingual=True))
     result = asyncio.run(read_pdf(bytearray(body), scanner=TesseractEngine(Path(executable)), allowed=permitted))

@@ -12,6 +12,7 @@ from second_brain.analysis.redaction import redacted
 from second_brain.codex_projects import CodexDiscovery, Request, catalog, codex_session
 from second_brain.project_branches import evidence, snapshot
 from second_brain.project_materials import ARTIFACTS, Observation, materials, read_text, visible
+from second_brain.thread_consent import research_thread
 
 SENSITIVE = re.compile(
     r"(?i)https?[:/]|www\.|@|[\\/]{2}|[a-z]:[\\/]|(?:^|\s)[~/\\]|(?:\d[ \-()]*){7}|"
@@ -69,7 +70,9 @@ def collect_files(root: Path, project: UUID | None, query: str) -> list[Observat
     return facts
 
 
-async def recent_requests(rpc: Request, root: Path, project: UUID, query: str) -> list[Observation]:
+async def recent_requests(
+    rpc: Request, root: Path, project: UUID, query: str, *, identifier: str,
+) -> list[Observation]:
     page = await rpc("thread/list", {
         "limit": 4, "cwd": str(root), "currentAccountOnly": True, "archived": False,
     }, 100)
@@ -77,13 +80,13 @@ async def recent_requests(rpc: Request, root: Path, project: UUID, query: str) -
     for index, thread in enumerate(page["data"][:4]):
         if not isinstance(thread, dict):
             continue
-        if (thread.get("source") not in ("vscode", "cli", "appServer")
-                or thread.get("archived") or Path(thread["cwd"]) != root):
+        if thread.get("archived") or not (thread_id := research_thread(thread, root, identifier)):
             continue
-        thread_id = str(UUID(thread["id"]))
         turns = await rpc("thread/turns/list", {
             "threadId": thread_id, "limit": 6, "sortDirection": "desc", "itemsView": "summary",
         }, 101 + index)
+        if not research_thread(thread, root, identifier):
+            continue
         for turn in turns["data"][:6]:
             if not isinstance(turn, dict):
                 continue
@@ -130,7 +133,7 @@ async def investigate(
                 continue
             facts.extend(collect_files(root, key, queries[key]))
             if chats:
-                facts.extend(await recent_requests(rpc, root, key, queries[key]))
+                facts.extend(await recent_requests(rpc, root, key, queries[key], identifier=entry.id))
             query = queries[key] + " " + " ".join(f.text for f in facts if f.project == key and f.kind == "request")
             facts.extend(await asyncio.to_thread(materials, root, key, query, excluded=excluded))
             state = await asyncio.to_thread(snapshot, root)

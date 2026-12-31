@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -7,6 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
+from telethon import functions, types
 
 from second_brain.db import Owner
 from second_brain.sources import insert_source
@@ -16,8 +18,10 @@ from second_brain.telegram.catalog import (
     PrivateHistoryMessage,
     PrivateHistoryPage,
     PrivateHistoryRequest,
+    TelegramCatalog,
 )
 from second_brain.telegram.directory import ResolvedSource
+from second_brain.telegram.mtproto_directory import MtprotoDirectory
 from second_brain.telegram.normalize import Peer, PeerKind, Role
 from second_brain.telegram.topic_analysis import TopicReviewProvider, process_once
 from second_brain.telegram.topic_watch import (
@@ -75,6 +79,43 @@ def cursor(factory, target):
         state = watch_state(db, target)
         assert state is not None
         return scan_state(state)
+
+
+def test_forbidden_history_page_preserves_archive_boundary(watch_context, monkeypatch):
+    _, _, factory, source_id, settings = watch_context
+    with factory() as db:
+        target = watch_target(db, settings, source_id)
+    assert commit(factory, settings, target, None, page(notice(141), newest=142, oldest=140))
+    before = cursor(factory, target)
+    denied = PEER
+
+    async def rpc(request):
+        assert isinstance(request, functions.messages.SearchRequest)
+        assert (request.min_id, request.offset_id) == (before.through, before.before)
+        row = types.Message(139, types.PeerChannel(PEER), STAMP, EVIDENCE)
+        return types.messages.Messages([row], [], [types.ChannelForbidden(denied, 77, "Fixture")], [])
+
+    async def address(scope):
+        assert scope == target.scope
+        return types.InputChannel(PEER, 77)
+
+    catalog = TelegramCatalog(MtprotoDirectory(rpc, READER))
+    monkeypatch.setattr(catalog, "private_address", address)
+
+    def resume():
+        response = asyncio.run(catalog.private_history_page(
+            target.scope, after=before.through, before=before.before, include_media=True,
+        ))
+        return commit(factory, settings, target, before, response)
+
+    with pytest.raises(CatalogError, match="telegram_topic_unavailable"):
+        resume()
+    assert cursor(factory, target) == before
+    with factory() as db:
+        assert db.scalars(select(TopicMessage.message_id)).all() == [141]
+    denied = PEER + 1
+    assert resume()
+    assert cursor(factory, target).before == 139
 
 
 def test_watch_backfills_multiple_pages_with_a_frozen_boundary(watch_context):

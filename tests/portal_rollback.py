@@ -2,8 +2,8 @@
 
 import json
 import sys
-from pathlib import Path
 from contextlib import nullcontext
+from pathlib import Path
 
 import pyotp
 from fastapi.testclient import TestClient

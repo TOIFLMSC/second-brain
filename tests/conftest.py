@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,22 @@ from second_brain.capture_models import Grant, Source
 from second_brain.db import Owner, grant_runtime_privileges
 from second_brain.revocation_journal import Journal, JournalConfig
 from second_brain.settings import local_database_url
+
+
+@pytest.fixture
+def codex_memory(tmp_path, monkeypatch):
+    home = tmp_path / ".codex"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    state = home / "state_5.sqlite"
+    with sqlite3.connect(state) as db:
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, project_id TEXT, memory_mode TEXT)")
+
+    def register(thread, root, project="bound", mode="enabled"):
+        with sqlite3.connect(state) as db:
+            db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?)", (thread, str(root), project, mode))
+
+    return register
 
 
 @pytest.fixture

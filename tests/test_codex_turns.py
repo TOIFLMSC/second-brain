@@ -17,9 +17,45 @@ from second_brain.telegram.topic_watch import watch_state, watch_target
 from second_brain.telegram.topic_watch_models import ResearchTurn, TopicFinding
 
 
-def test_ignore_automation_other_projects_and_multiline_credentials(tmp_path):
+@pytest.mark.parametrize("path", ["history", "recent"])
+def test_research_only_reads_permitted_threads(path, tmp_path, codex_memory):
+    from second_brain.project_research import recent_requests
+
+    allowed, disabled, moved, reused, foreign, ephemeral, missing = [str(uuid4()) for _ in range(7)]
+    for tid in (allowed, foreign, ephemeral):
+        codex_memory(tid, tmp_path)
+    codex_memory(disabled, tmp_path, mode="disabled")
+    codex_memory(moved, tmp_path.parent)
+    codex_memory(reused, tmp_path, project="other")
+    threads = [
+        {"id": tid, "cwd": str(tmp_path), "projectId": "bound", "source": "cli"}
+        for tid in (disabled, moved, reused, foreign, ephemeral, missing, allowed)
+    ]
+    threads[3]["projectId"] = "other"
+    threads[4]["ephemeral"] = True
+    reads = []
+
+    async def rpc(method, params, _):
+        if method == "thread/list":
+            return {"data": [] if params["archived"] else threads}
+        reads.append(params["threadId"])
+        return {"data": [{"startedAt": 1800000000, "status": "completed", "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": "Measure search latency."}]},
+        ]}]}
+
+    pid = uuid4()
+    if path == "history":
+        rows = asyncio.run(history(rpc, tmp_path, pid, "bound"))
+    else:
+        rows = asyncio.run(recent_requests(rpc, tmp_path, pid, "search latency", identifier="bound"))
+    assert reads == ([allowed] if path == "history" else [])
+    assert [r.text for r in rows] == (["Measure search latency."] if path == "history" else [])
+
+
+def test_ignore_automation_other_projects_and_multiline_credentials(tmp_path, codex_memory):
     project = uuid4()
     good = str(uuid4())
+    codex_memory(good, tmp_path)
     item = {"type": "userMessage", "content": [
         {"type": "text", "text": "password:"}, {"type": "text", "text": "SyntheticExampleAaBb"},
     ]}

@@ -281,15 +281,12 @@ def test_local_boundary(decision_context, owner):
 
 def test_switch_and_rollback(capture_context, tmp_path):
     local, _, _, _ = capture_context
-    docs = here.parents[1] / "docs/design"
-    old = Path(os.environ.get("PORTAL_PREVIOUS_SOURCE", docs / "toinex-access/steps/sources/194cd2fe5e2a1216/src"))
-    script = Path(os.environ.get("PORTAL_PREVIOUS_SCRIPT", docs / "web-return/acceptance/rollback.py"))
-    if not old.is_dir() and not script.is_file() and not (
-        os.getenv("PORTAL_PREVIOUS_SOURCE") or os.getenv("PORTAL_PREVIOUS_SCRIPT")
-    ):
-        # A clean checkout has the legacy read-only portal, but no private release archive.
-        old = here.parent / "src"
-        script = here / "portal_rollback.py"
+    previous_source = os.getenv("PORTAL_PREVIOUS_SOURCE")
+    previous_script = os.getenv("PORTAL_PREVIOUS_SCRIPT")
+    if bool(previous_source) != bool(previous_script):
+        pytest.fail("Set both PORTAL_PREVIOUS_SOURCE and PORTAL_PREVIOUS_SCRIPT")
+    old = Path(previous_source) if previous_source else here.parent / "src"
+    script = Path(previous_script) if previous_script else here / "portal_rollback.py"
 
     def previous(stage, state):
         result = subprocess.run(
