@@ -1,0 +1,60 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: #f5f6f2;
+  color: #192c25;
+  font: 16px/1.42 "Segoe UI", sans-serif;
+  overflow-wrap: anywhere;
+}
+header {
+  background: white;
+  border-bottom: 1px solid #d6ded8;
+  padding: 16px max(20px, calc((100% - 980px)/2));
+  font: bold 23px Georgia, serif;
+}
+main {
+  width: min(400px, 100% - 40px);
+  margin: clamp(24px, 6vh, 76px) auto;
+  padding-bottom: 24px;
+}
+h1 { font: bold 32px Georgia, serif; margin: 0 0 20px }
+label { display: block; font-weight: 600; margin-top: 12px }
+input, button {
+  display: block;
+  width: 100%;
+  min-height: 46px;
+  border-radius: 9px;
+  font: inherit;
+}
+input {
+  color: inherit;
+  padding: 8px 12px;
+  border: 1px solid #83938a;
+  background: white;
+  margin-top: 5px;
+}
+button {
+  color: white;
+  background: #204e39;
+  border: 0;
+  font-weight: 600;
+  margin-top: 20px;
+  cursor: pointer;
+}
+button:disabled { opacity: .7; cursor: wait }
+.link {
+  padding: 0;
+  background: none;
+  text-align: left;
+  color: #204e39;
+  text-decoration: underline;
+  margin: 0;
+  font-weight: 400;
+}
+*:focus-visible { outline: 3px solid #7e3c18; outline-offset: 3px }
+[role=alert] { color: #8b3c23 }
+section { padding: 14px 0; border-top: 1px solid #b7c5bc }
+nav { display: flex; gap: 16px; flex-wrap: wrap }
+nav button { width: auto }
+p { margin: 10px 0; white-space: pre-wrap }
+small { font-size: 15px; color: #526358 }

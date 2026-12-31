@@ -1,0 +1,88 @@
+.telegram-phone {
+  --chat-link:#0669ad;
+  font:1rem/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+  color:#131a23; max-width:390px; margin:auto; border:7px solid #17191c; border-radius:34px;
+  background:#f1f6fa; box-shadow:0 0 0 1px #71777a,0 9px 25px #14293821;
+  overflow:hidden; overflow-wrap:anywhere;
+}
+.telegram-phone a { color:var(--chat-link); text-decoration:none; }
+.telegram-phone a:hover { text-decoration:underline; }
+.telegram-phone a:focus-visible, .chat-messages:focus-visible { outline:3px solid #155885; outline-offset:-3px; }
+.chat-bar { display:grid; grid-template-columns:44px minmax(0,1fr) 44px; align-items:center; gap:6px;
+  padding:8px 12px; text-align:center; border-bottom:1px solid #090d100f; }
+.chat-bar a, .chat-bar span { display:grid; place-items:center; height:44px; }
+.chat-bar small { display:block; margin-top:3px; color:#556879; font-size:.81rem; }
+.chat-bar span { background:linear-gradient(#60bde5,#226aca); color:white; border-radius:50%;
+  width:38px; height:38px; justify-self:center; font-weight:650; font-size:.9rem; }
+.chat-messages {
+  height:clamp(410px,min(74dvh,650px),680px);
+  overflow-y:auto; scrollbar-width:thin; scrollbar-color:#58845e #dceacc;
+  background:url("./chat-paper.svg"),linear-gradient(140deg,#a2d8bf,#dee7aa 52%,#97d7ae);
+  padding:10px 16px 13px 13px; scroll-padding:12px;
+}
+.chat-messages .chat-day, .chat-messages h3 { display:table; margin:1px auto 10px; color:white;
+  font-size:.81rem; line-height:1.2; background:#486b4acc; padding:4px 11px; border-radius:20px; font-weight:600; }
+.chat-messages h3 { margin-top:16px; }
+.chat-message { position:relative; width:fit-content; max-width:100%; min-width:min(11rem,100%);
+  padding:9px 12px 4px; background:white; border-radius:15px 15px 15px 4px; box-shadow:0 1px 1px #294d3526; }
+.chat-message:not(:last-child) { margin-bottom:8px; }
+.chat-message::before { content:""; position:absolute; bottom:0; left:-7px; width:15px; height:15px;
+  background:white; clip-path:polygon(45% 0,100% 100%,0 100%,30% 76%,40% 50%); }
+.chat-forward { display:flex; align-items:center; gap:5px; color:var(--chat-link); font-weight:600; font-size:.89rem; margin-bottom:5px; }
+.chat-forward svg { flex:none; }
+.chat-reply,.chat-media { display:block; padding:7px 9px; border-radius:5px; background:#e9f5ff; font-size:.9rem; font-weight:600; margin-bottom:6px; }
+.chat-reply { border-inline-start:3px solid #2587ca; }
+.chat-transcript { padding-top:7px; border-top:1px solid #dedede; font-size:.93rem; }
+.chat-message p a { text-decoration:underline; }
+.telegram-phone .chat-stamp { display:block; margin-inline-start:auto; width:fit-content; line-height:24px;
+  font-size:.78rem; color:#526977; padding-inline:3px; }
+.telegram-phone .chat-open { display:flex; align-items:center; justify-content:center; gap:7px;
+  font-weight:600; min-height:48px; padding:13px 8px 21px; position:relative; }
+.chat-open::after { content:""; position:absolute; bottom:6px; width:96px; height:4px; border-radius:5px; background:#252b30; }
+.post-jump { display:none; }
+@media(max-width:929px) {
+  .post-jump { display:inline-block; font:inherit; background:none; padding:9px 8px; border:0;
+    text-decoration:underline; color:var(--accent); min-height:44px; }
+  .telegram-phone { border:0; border-radius:14px; box-shadow:none; max-width:100%; }
+  .chat-messages { height:auto; overflow:visible; }
+  .telegram-phone .chat-open { padding-bottom:13px; }
+  .chat-open::after { display:none; }
+}
+
+.telegram-phone button { padding:0; border:0; background:none; color:inherit; font:inherit; min-height:44px; }
+.telegram-phone button:focus-visible { outline:3px solid #1480bb; outline-offset:-3px; }
+.chat-bar .chat-avatar { display:grid; place-items:center; border-radius:50%; }
+.chat-avatar img { width:38px; height:38px; border-radius:50%; object-fit:cover; }
+.telegram-phone .chat-retry { display:block; color:var(--chat-link); background:white; margin:10px auto;
+  padding:6px 14px; border-radius:20px; font-size:.9rem; }
+.chat-message:has(.chat-preview) { width:100%; }
+.telegram-phone .chat-preview { position:relative; display:grid; place-items:center; border-radius:11px;
+  overflow:hidden; width:calc(100% + 16px); margin:0 -8px 6px; min-height:124px; color:white; background:#314754; }
+.chat-preview img { display:block; width:100%; max-height:360px; object-fit:cover; }
+.chat-preview .play,.chat-preview .duration { position:absolute; display:grid; place-items:center;
+  background:#10191cc9; color:white; border-radius:50%; width:48px; height:48px; }
+.chat-preview .duration { top:7px; left:7px; width:auto; height:24px; padding-inline:9px; border-radius:15px; font:600 13px Arial; }
+.chat-preview:hover .play { background:#0f2530; }
+.chat-viewer { display:grid; grid-template-rows:auto minmax(0,1fr) auto; color:white; background:#141619;
+  height:calc(clamp(410px,min(74dvh,650px),680px) + 115px); }
+.viewer-top,.viewer-nav { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px; }
+.chat-viewer a { display:grid; place-items:center; color:white; min-height:44px; }
+.viewer-nav a { margin:auto; font-size:.92rem; }
+.viewer-top button,.viewer-nav button,.viewer-top a { width:44px; flex:none; border-radius:50%; background:#303236; font-size:1.55rem; }
+.viewer-nav button { font-size:2rem; }
+.chat-viewer button:disabled { opacity:.45; }
+.chat-viewer :is(a,button):focus-visible { outline:3px solid #8bd5ff; outline-offset:-3px; }
+.viewer-stage { min-width:0; min-height:0; position:relative; display:grid; place-items:center; overflow:hidden; }
+.viewer-stage>span { position:absolute; pointer-events:none; }
+.viewer-stage video,.viewer-stage button,.viewer-stage img { display:block; width:100%; height:100%; min-height:0;
+  object-fit:contain; position:absolute; inset:0; }
+.viewer-stage button { cursor:zoom-in; overflow:auto; border-radius:0; }
+.viewer-stage button.magnified { cursor:zoom-out; }
+.viewer-stage .magnified img { width:200%; height:200%; max-width:none; }
+.viewer-stage .magnified img.landscape { height:100%; }
+.viewer-error { align-self:center; text-align:center; padding:14px; }
+.viewer-error button { display:block; margin:10px auto; text-decoration:underline; }
+@media(max-width:929px){ .chat-viewer { height:min(78dvh,680px); } }
+
+.chat-forward img { width:28px; height:28px; border-radius:50%; object-fit:cover; flex:none; }
+.chat-forward small { display:block; font-size:.78rem; font-weight:400; }
