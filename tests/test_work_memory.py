@@ -1,6 +1,8 @@
 import asyncio
 from uuid import uuid4
 
+import pytest
+
 from second_brain.codex_context import Workspace, history, overview
 
 
@@ -379,6 +381,53 @@ def test_in_progress_requires_evidence_of_live_work():
     for kind in ("progress", "request", "agent", "active"):
         facts = [Observation(pid, kind, "Turn", "Checking totals.")]
         assert work_snapshot(state, pid, facts)["stage"] == ("in_progress" if kind == "active" else "unknown")
+
+
+@pytest.mark.parametrize("revoke", ["queued", "sample", "latest", "active"])
+def test_research_discards_revoked_work_signals(tmp_path, monkeypatch, codex_memory, revoke):
+    from second_brain import work_memory
+    from second_brain.codex_context import probe_rows
+
+    tid, pid = str(uuid4()), uuid4()
+    codex_memory(tid, tmp_path)
+    monkeypatch.setattr(work_memory, "PROBE_SECONDS", 0)
+    monkeypatch.setattr("time.time", lambda: 2000)
+    turn = {"id": "current", "status": "inProgress" if revoke == "active" else "interrupted",
+            "startedAt": 1900, "completedAt": None,
+            "items": [{"type": "userMessage", "content": [{"type": "text", "text": "Check totals now."}]}]}
+    calls = []
+
+    async def rpc(method, params, _):
+        if method == "thread/list":
+            return {"data": [] if params["archived"] else [
+                {"id": tid, "cwd": str(tmp_path), "source": "vscode", "updatedAt": 1999},
+            ]}
+        calls.append(method)
+        if method == "thread/turns/list":
+            if params["limit"] == 1 and revoke == "latest":
+                codex_memory(tid, tmp_path, mode="disabled")
+            return {"data": [turn]}
+        count = calls.count("thread/items/list")
+        if revoke == "active" or (revoke == "sample" and count == 2):
+            codex_memory(tid, tmp_path, mode="disabled")
+        return {"data": [{"turnId": "current", "completedAtMs": 1997000 + count * 1000,
+                          "item": {"type": "agentMessage", "phase": "commentary", "text": "Check totals."}}]}
+
+    probes = []
+    assert not asyncio.run(history(rpc, tmp_path, pid, "bound", probes=probes))
+    if revoke == "active":
+        assert not probes
+    else:
+        [probe] = probes
+        if revoke == "queued":
+            codex_memory(tid, tmp_path, mode="disabled")
+        assert not asyncio.run(probe_rows(rpc, probe))
+    expected = ["thread/turns/list", "thread/items/list"]
+    if revoke in {"sample", "latest"}:
+        expected.append("thread/items/list")
+    if revoke == "latest":
+        expected.append("thread/turns/list")
+    assert calls == expected
 
 
 def test_interrupted_desktop_requires_forward_motion_in_same_unfinished_turn(tmp_path, monkeypatch, codex_memory):

@@ -12,6 +12,7 @@ from second_brain.analysis.redaction import PRIVATE_TEXT
 from second_brain.codex_projects import Request
 from second_brain.project_materials import DENY, SKIP, STORE, Observation, shareable, visible
 from second_brain.project_research import ranked, safe_excerpt
+from second_brain.thread_consent import ResearchConsent
 
 LINK = re.compile(r"\[([^\]\r\n]{1,100})\]\(<?([^<>\r\n)]{1,750})>?\)")
 WORK_KINDS = {"deliverable", "active", "progress"}
@@ -85,19 +86,21 @@ def deliverables(root: Path, excluded: frozenset[Path], tid: str, project: UUID,
     return output
 
 
-async def sample(rpc: Request, tid: str, turn: dict) -> tuple[int, list[dict]]:
+async def sample(rpc: Request, consent: ResearchConsent, turn: dict) -> tuple[int, list[dict]]:
     """Only commentary from the specified turn. Discard calls, commands and their output."""
-    if not turn.get("id"):
+    if not turn.get("id") or not consent.allowed():
         return 0, []
     try:
         page = await rpc("thread/items/list", {
-            "threadId": tid, "turnId": turn["id"], "limit": 18, "deferImages": True,
+            "threadId": consent.tid, "turnId": turn["id"], "limit": 18, "deferImages": True,
             "deferOutput": {"commandExecution": True, "mcpToolCall": True},
             "sortDirection": "asc" if turn.get("status") == "completed" else "desc",
         }, 151)
     except ValueError as error:
         if "did not accept thread/items/list" not in str(error):
             raise
+        return 0, []
+    if not consent.allowed():
         return 0, []
     rows = [r for r in page["data"] if r.get("turnId") == turn["id"]]
     stamp_ms = max((r["completedAtMs"] for r in rows if isinstance(r.get("completedAtMs"), int)
@@ -110,37 +113,42 @@ async def sample(rpc: Request, tid: str, turn: dict) -> tuple[int, list[dict]]:
 @dataclass(frozen=True)
 class Probe:
     project: UUID
-    tid: str
+    consent: ResearchConsent
     turn: dict
     before: int
     ready_at: float
 
 
-async def start_probe(rpc: Request, thread: dict, turn: dict, project: UUID) -> Probe | None:
+async def start_probe(
+    rpc: Request, thread: dict, turn: dict, project: UUID, consent: ResearchConsent,
+) -> Probe | None:
     """Another Desktop process can present its live turn as interrupted to this reader."""
     updated = thread.get("updatedAt")
     if (turn.get("status") != "interrupted" or not turn.get("id") or turn.get("error")
             or turn.get("completedAt") is not None or not isinstance(updated, int)
             or not 0 <= time.time() - updated < 90):
         return None
-    tid = thread["id"]
-    before, _ = await sample(rpc, tid, turn)
-    if not 0 <= time.time() - before / 1000 < 90:
+    before, _ = await sample(rpc, consent, turn)
+    if not before or not 0 <= time.time() - before / 1000 < 90:
         return None
-    return Probe(project, tid, turn, before, time.monotonic() + PROBE_SECONDS)
+    return Probe(project, consent, turn, before, time.monotonic() + PROBE_SECONDS)
 
 
 async def moving_turn(rpc: Request, probe: Probe) -> list[dict]:
     """Share the waiting window across the portfolio. Return only the still-moving request."""
     await asyncio.sleep(max(0.0, probe.ready_at - time.monotonic()))
-    tid, turn = probe.tid, probe.turn
-    after, comments = await sample(rpc, tid, turn)
+    consent, turn = probe.consent, probe.turn
+    after, comments = await sample(rpc, consent, turn)
     if not probe.before < after <= time.time() * 1000 or time.time() - after / 1000 > 90:
         return []
+    if not consent.allowed():
+        return []
     latest = await rpc("thread/turns/list", {
-        "threadId": tid, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
+        "threadId": consent.tid, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
         "deferImages": True,
     }, 152)
+    if not consent.allowed():
+        return []
     current: dict = next(iter(latest["data"]), {})
     if (current.get("id") != turn["id"] or current.get("error") or current.get("completedAt") is not None
             or current.get("status") not in ("interrupted", "inProgress")

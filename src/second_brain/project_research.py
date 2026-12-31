@@ -80,12 +80,13 @@ async def recent_requests(
     for index, thread in enumerate(page["data"][:4]):
         if not isinstance(thread, dict):
             continue
-        if thread.get("archived") or not (thread_id := research_thread(thread, root, identifier)):
+        if thread.get("archived") or not (consent := research_thread(thread, root, identifier)):
             continue
+        thread_id = consent.tid
         turns = await rpc("thread/turns/list", {
             "threadId": thread_id, "limit": 6, "sortDirection": "desc", "itemsView": "summary",
         }, 101 + index)
-        if not research_thread(thread, root, identifier):
+        if not consent.allowed():
             continue
         for turn in turns["data"][:6]:
             if not isinstance(turn, dict):

@@ -1,7 +1,9 @@
+import json
 import os
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -103,12 +105,42 @@ def test_image_is_decoded_by_format_and_orientation_and_stripped_of_metadata():
 
 
 @pytest.mark.parametrize("profile", ["brain.ocr", "brain.offline"])
-def test_unregistered_local_model_cannot_start(profile, monkeypatch):
+@pytest.mark.parametrize("registration", ["absent", "foreign", "invalid"])
+def test_unregistered_local_model_cannot_start(profile, registration, tmp_path, monkeypatch):
     from second_brain import mlhub_link
 
-    monkeypatch.setattr(mlhub_link, "configured", lambda project: None)
+    monkeypatch.setattr(mlhub_link, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(mlhub_link, "request", lambda *args: pytest.fail("Unexpected ML Hub request"))
+    if registration != "absent":
+        marker = tmp_path / ".ml-hub" / "brain.json"
+        marker.parent.mkdir()
+        settings = {"workspace": str(tmp_path / "other"), "home": str(tmp_path)}
+        marker.write_text(json.dumps(settings) if registration == "foreign" else "{", encoding="utf8")
     with pytest.raises(mlhub_link.Deferred), mlhub_link.gate(profile, wait=False):
         pytest.fail("A local model would have started without admission")
+
+
+def test_registered_local_model_requires_an_actual_grant(tmp_path, monkeypatch):
+    from second_brain import mlhub_link
+
+    monkeypatch.setattr(mlhub_link, "configured", lambda project: tmp_path)
+    calls = []
+
+    def request(home, project, path, body):
+        calls.append((path, body.get("phase")))
+        if path == "claim":
+            return {"attempt_id": "fixture"}
+        return {"stop": False}
+
+    monkeypatch.setattr(mlhub_link, "request", request)
+    with mlhub_link.gate("brain.ocr", "ocr", wait=False) as permit:
+        assert permit.attempt == "fixture"
+    assert calls == [
+        ("claim", None),
+        ("attempts/fixture/report", "heartbeat"),
+        ("attempts/fixture/report", "finished"),
+    ]
 
 
 def test_native_ocr_on_synthetic_bilingual_screenshot(monkeypatch):

@@ -81,7 +81,7 @@ async def probe_rows(rpc: Request, probe: Probe) -> list[Observation]:
         label = "Подтверждена активность" if request else "Промежуточный отчёт"
         for line in fragments(dict(item, phase=None)):
             facts.append(Observation(probe.project, "active" if request else "progress",
-                                     f"{label} · {turn_label(probe.tid, probe.turn)}", line, probe.turn.get("startedAt")))
+                                     f"{label} · {turn_label(probe.consent.tid, probe.turn)}", line, probe.turn.get("startedAt")))
     return facts
 
 
@@ -111,21 +111,23 @@ async def history(rpc: Request, root: Path, project: UUID, identifier: str,
                 or location not in roots):
             continue
         require_binding = archived or location != root
-        tid = research_thread(thread, location, identifier, require_binding=require_binding)
-        if tid is None or tid in seen:
+        consent = research_thread(thread, location, identifier, require_binding=require_binding)
+        if consent is None or consent.tid in seen:
             continue
+        tid = consent.tid
         seen.add(tid)
         result = await rpc("thread/turns/list", {
             "threadId": tid, "limit": 24, "sortDirection": "desc", "itemsView": "summary",
             "deferImages": True,
         }, 102 + sum(count.values()))
-        if not research_thread(thread, location, identifier, require_binding=require_binding):
+        if not consent.allowed():
             continue
+        thread_rows: list[Observation] = []
         inspected = 0
         for position, turn in enumerate(result["data"]):
-            if not archived and position == 0 and (probe := await start_probe(rpc, thread, turn, project)):
+            if not archived and position == 0 and (probe := await start_probe(rpc, thread, turn, project, consent)):
                 if probes is None:
-                    rows.extend(await probe_rows(rpc, probe))
+                    thread_rows.extend(await probe_rows(rpc, probe))
                 else:
                     probes.append(probe)
             updated = thread.get("updatedAt", turn.get("startedAt"))
@@ -137,10 +139,10 @@ async def history(rpc: Request, root: Path, project: UUID, identifier: str,
                 continue
             outputs = [fact for item in turn.get("items", []) if not active and location == root
                        for fact in deliverables(root, excluded, tid, project, turn, item)]
-            rows.extend(outputs)
+            thread_rows.extend(outputs)
             items = list(turn.get("items", []))
             if (active or outputs) and inspected < 3:
-                _, comments = await sample(rpc, tid, turn)
+                _, comments = await sample(rpc, consent, turn)
                 items.extend(comments)
                 inspected += 1
             for item in items:
@@ -158,11 +160,13 @@ async def history(rpc: Request, root: Path, project: UUID, identifier: str,
                 completed = outcome_fragments(item) if turn.get("status") == "completed" and not comment else []
                 if completed:
                     for line in completed:
-                        rows.append(Observation(project, "outcome", f"Итог завершённого хода · {turn_label(tid, turn)}",
+                        thread_rows.append(Observation(project, "outcome", f"Итог завершённого хода · {turn_label(tid, turn)}",
                                                 line, turn.get("startedAt")))
                 else:
                     for line in fragments(item):
-                        rows.append(Observation(project, kind, f"{label} · {turn_label(tid, turn)}", line, turn.get("startedAt")))
+                        thread_rows.append(Observation(project, kind, f"{label} · {turn_label(tid, turn)}", line, turn.get("startedAt")))
+        if consent.allowed():
+            rows.extend(thread_rows)
         count[archived] += 1
     return tuple(rows)
 

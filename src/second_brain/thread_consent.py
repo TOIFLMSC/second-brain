@@ -2,6 +2,7 @@
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
@@ -36,9 +37,28 @@ def thread_permission(state: Path, thread: str, root: Path, project: str,
     return isinstance(row[0], str) and in_root(Path(row[0]), root, child=allow_child and row[1] == project)
 
 
+@dataclass(frozen=True)
+class ResearchConsent:
+    tid: str
+    location: Path
+    identifier: str
+    require_binding: bool
+
+    def allowed(self) -> bool:
+        try:
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            return thread_permission(
+                home / "state_5.sqlite", self.tid, self.location, self.identifier,
+                require_binding=self.require_binding,
+            ) is True
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            # Missing, unreadable or incompatible metadata cannot authorize a turn read.
+            return False
+
+
 def research_thread(
     thread: dict, root: Path, identifier: str, *, require_binding: bool = False,
-) -> str | None:
+) -> ResearchConsent | None:
     """An exact root may have legacy unbound threads. Archives and worktrees require a binding."""
     if (thread.get("ephemeral") or thread.get("source") not in ("cli", "vscode", "appServer")
             or thread.get("projectId") not in (None, identifier)
@@ -50,10 +70,7 @@ def research_thread(
         return None
     try:
         tid = str(UUID(thread["id"]))
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        if thread_permission(home / "state_5.sqlite", tid, root, identifier, require_binding=require_binding):
-            return tid
-    except (OSError, RuntimeError, ValueError, sqlite3.Error):
-        # Missing, unreadable or incompatible metadata cannot authorize a turn read.
+    except ValueError:
         return None
-    return None
+    consent = ResearchConsent(tid, root, identifier, require_binding)
+    return consent if consent.allowed() else None
