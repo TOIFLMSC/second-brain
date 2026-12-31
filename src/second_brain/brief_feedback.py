@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -245,6 +246,19 @@ def save_feedback(
         return previous
     idea = lock_idea_project(db, workspace, command.draft.idea_id)
     lock_feedback(db, workspace)
+    def commit(expiry: datetime | None) -> None:
+        with journal.guard_epoch(snapshot.epoch):
+            guard_access(db, identity, expiry)
+            db.commit()
+
+    return record_feedback(command, db, workspace, snapshot, scope, idea, response, commit)
+
+
+def record_feedback(
+    command: FeedbackCommand, db: Session, workspace: UUID, snapshot: JournalSnapshot,
+    scope: set[UUID], idea: Idea, response: Response, commit: Callable[[datetime | None], None],
+) -> FeedbackReceipt:
+    digest = sha256(command.model_dump_json().encode()).hexdigest()
     if previous := replay(db, workspace, command.id, digest, response):
         return previous
     now = datetime.now(UTC)
@@ -252,12 +266,10 @@ def save_feedback(
     if not hmac.compare_digest(preview.fingerprint, command.fingerprint):
         raise HTTPException(409, CHANGED)
     expiry = next_access_expiry(db, workspace, snapshot, scope, now, now)
-    with journal.guard_epoch(snapshot.epoch):
-        guard_access(db, identity, expiry)
-        row = BriefFeedback(workspace_id=workspace, id=command.id, sequence=feedback_sequence(db, workspace) + 1,
-                            action=command.draft.action, request_digest=digest, recorded_at=datetime.now(UTC), **scope_fields)
-        db.add(row)
-        db.commit()
+    row = BriefFeedback(workspace_id=workspace, id=command.id, sequence=feedback_sequence(db, workspace) + 1,
+                        action=command.draft.action, request_digest=digest, recorded_at=datetime.now(UTC), **scope_fields)
+    db.add(row)
+    commit(expiry)
     return FeedbackReceipt.model_validate(row)
 
 
@@ -266,6 +278,12 @@ def undo_feedback(command: UndoCommand, db: Db, identity: MutationIdentity, resp
     workspace = identity.workspace_id
     lock_owner_session(db, identity.token_digest)
     active_owner_session(db, identity.token_digest)
+    return record_undo(command, db, workspace, response, lambda: active_owner_session(db, identity.token_digest))
+
+
+def record_undo(
+    command: UndoCommand, db: Session, workspace: UUID, response: Response, check: Callable[[], object]
+) -> FeedbackReceipt:
     response.headers["Cache-Control"] = "no-store"
     digest = sha256(command.model_dump_json().encode()).hexdigest()
     if previous := replay(db, workspace, command.id, digest, response):
@@ -280,7 +298,7 @@ def undo_feedback(command: UndoCommand, db: Db, identity: MutationIdentity, resp
         return previous
     if db.scalar(receipts(workspace).where(BriefFeedback.undo_id == target.id)) is not None:
         raise HTTPException(409, "Feedback was already undone")
-    active_owner_session(db, identity.token_digest)
+    check()
     row = BriefFeedback(
         workspace_id=workspace, id=command.id, sequence=feedback_sequence(db, workspace) + 1,
         action="undo", request_digest=digest, event_id=target.event_id, idea_id=target.idea_id,

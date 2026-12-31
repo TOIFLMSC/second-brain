@@ -178,7 +178,7 @@ export function Today({ query }: { query: URLSearchParams }) {
   }
 
   return <section aria-labelledby="page-title">
-    <Page title="Сегодня" action={<div className="actions">
+    <Page title="Сегодня" action={<div className="actions overview-links">
       <Link className="source-link" id="brief-feedback-history-link" href={locationFor("feedback-history", filters)}>
         История обратной связи
       </Link>

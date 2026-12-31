@@ -246,6 +246,8 @@ def capture_view(
     ).one_or_none()
     if evidence is None:
         return None
+    if remote := db.info.get("remote_owner"):
+        remote.observe(db, snapshot, ref)
     analyze = (
         evidence.mode == AccessMode.ANALYZE
         and not admit(scope, AccessMode.ANALYZE, grant, now=now).denied

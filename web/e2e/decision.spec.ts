@@ -13,7 +13,10 @@ test("records an owner refusal and blocks a second action from the old edition",
   const projectName = page.getByLabel("Название", { exact: true });
   const addProject = page.getByRole("link", { name: "Добавить проект" });
   await expect(projectName.or(addProject)).toBeVisible();
-  if (await addProject.isVisible()) await addProject.click();
+  if (await addProject.isVisible()) {
+    await addProject.click();
+    await page.getByRole("link", { name: "Создать вручную" }).click();
+  }
   await projectName.fill("Приложение напоминаний");
   await page.getByLabel("Цель", { exact: true }).fill("Сохранить локальное время");
   await page.getByLabel("Вопрос", { exact: true }).fill("Сохранится ли время при переносе?");

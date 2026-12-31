@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_serializer, model_validator
 from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from second_brain.auth import (
     MutationIdentity,
@@ -191,7 +191,10 @@ def restore_day(db: Session, workspace_id: UUID, schedule: BriefSchedule | None)
 def current_pairing(db: Session, workspace: UUID, config: BotConfig | None) -> PersonalBotLink | None:
     if config is None:
         return None
-    return confirmed(db.get(PersonalBotLink, (workspace, config.bot_id)), config)
+    link = db.get(PersonalBotLink, (workspace, config.bot_id), options=[load_only(
+        PersonalBotLink.link_id, PersonalBotLink.expected_user_id, PersonalBotLink.expires_at
+    )])
+    return confirmed(link, config)
 
 
 @router.get("")
@@ -294,6 +297,12 @@ def save_schedule(
     pairing = confirmed(lock_link(db, workspace, config), config) if config is not None else None
     lock_schedule(db, workspace)
     active_owner_session(db, identity.token_digest)
+    return save_change(body, db, workspace, pairing, response)
+
+
+def save_change(
+    body: ScheduleChange, db: Session, workspace: UUID, pairing: PersonalBotLink | None, response: Response,
+) -> ScheduleReceipt:
     response.headers["Cache-Control"] = "no-store"
     excluded = {"expected_due_at"} if body.expected_due_at is None else None
     action_digest = sha256(body.model_dump_json(exclude=excluded).encode()).hexdigest()

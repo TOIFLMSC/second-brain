@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -5,13 +6,14 @@ from json import dumps
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
+from second_brain import codex_projects
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.db import Db, Project, ProjectSnapshot
+from second_brain.db import CodexProjectLink, Db, Project, ProjectSnapshot
 
 router = APIRouter(prefix="/projects")
 Name = Annotated[
@@ -174,5 +176,67 @@ def confirm_project(
     project.confirmed_revision = revision
     project.draft_dirty = False
     result = SnapshotView.model_validate(snapshot)
+    db.commit()
+    return result
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[Annotated[str, StringConstraints(min_length=1, max_length=128)]] = Field(min_length=1, max_length=2000)
+
+
+def available(request: Request) -> list[codex_projects.CodexProject]:
+    config = request.app.state.settings.codex_discovery
+    if not config:
+        raise HTTPException(503, "Codex discovery unavailable")
+    try:
+        items = asyncio.run(codex_projects.read_codex_projects(config))
+        if len({p.id for p in items}) != len(items):
+            raise ValueError("Duplicate identities")
+        return items
+    except (OSError, TimeoutError, ValueError, TypeError, NotImplementedError):
+        raise HTTPException(503, "Codex catalog unavailable") from None
+
+
+@router.get("/codex")
+def catalog(request: Request, db: Db, identity: OwnerIdentity) -> dict:
+    items = available(request)
+    links = {r.codex_id: r.project_id for r in db.scalars(select(CodexProjectLink).where(
+        CodexProjectLink.workspace_id == identity.workspace_id))}
+    projects = {p.id: p for p in db.scalars(select(Project).where(Project.workspace_id == identity.workspace_id))}
+    rows = []
+    for item in items:
+        target = links.get(item.id) or request.app.state.settings.codex_discovery.bindings.get(item.id)
+        project = projects.get(target) if target else None
+        state = ("new" if not project else "excluded" if project.archived_at else
+                 "active" if project.confirmed_revision else "draft")
+        rows.append({"id": item.id, "name": item.name, "state": state,
+                     "description": project.goal if project else item.description,
+                     "project": project.id if project else None,
+                     "folder": item.roots[0].name if item.roots else None})
+    return {"items": rows}
+
+
+@router.post("/codex")
+def include_projects(body: Selection, request: Request, db: Db, identity: MutationIdentity) -> dict:
+    chosen = set(body.ids)
+    items = [i for i in available(request) if i.id in chosen]
+    if len(items) != len(chosen) or len(chosen) != len(body.ids):
+        raise HTTPException(409, "Reload the Codex catalog")
+    try:
+        codex_projects.apply_projects(db, identity.workspace_id, items,
+                                      request.app.state.settings.codex_discovery.bindings,
+                                      activate_new=True, selected=True)
+        db.commit()
+    except ValueError:
+        raise HTTPException(409, "Codex identity conflict") from None
+    return {"included": len(chosen)}
+
+
+@router.post("/{project_id}/restore")
+def restore_project(project_id: UUID, db: Db, identity: MutationIdentity) -> ProjectView:
+    project = lock_project(db, identity.workspace_id, project_id)
+    project.archived_at = None
+    result = ProjectView.model_validate(project)
     db.commit()
     return result

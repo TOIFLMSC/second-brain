@@ -1,5 +1,6 @@
 """Local, bounded screenshot recognition. Recognized text is evidence data."""
 
+import asyncio
 import math
 import os
 import re
@@ -13,6 +14,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from second_brain.analysis.local_process import bounded_stdout, local_environment
+from second_brain.mlhub_link import Deferred, gate
 
 IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG"}
 MAX_IMAGE_BYTES = 5 * 1024**2
@@ -180,6 +182,13 @@ class TesseractEngine:
 
     def _run(self, *args: str, data: bytes = b"") -> bytes:
         try:
+            with gate("brain.ocr", "ocr", wait=False):
+                return self._admitted(*args, data=data)
+        except Deferred as exc:
+            raise OCRUnavailable("Local ML paused") from exc
+
+    def _admitted(self, *args: str, data: bytes = b"") -> bytes:
+        try:
             result = subprocess.run(
                 [str(self.executable), *args], input=data, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=tesseract_environment(), timeout=OCR_SECONDS, check=True,
@@ -211,6 +220,26 @@ class TesseractEngine:
         return Recognition(self._version, read_tsv(tsv, image, allow_empty=True))
 
     async def _run_async(self, *args: str, data: bytes = b"") -> bytes:
+        permit = gate("brain.ocr", "ocr", wait=False)
+        try:
+            pending = asyncio.create_task(asyncio.to_thread(permit.__enter__))
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await pending
+                await asyncio.to_thread(permit.__exit__, None, None, None)
+                raise
+        except Deferred as exc:
+            raise OCRUnavailable("Local ML paused") from exc
+        try:
+            result = await self._native_async(*args, data=data)
+        except BaseException as exc:
+            await asyncio.to_thread(permit.__exit__, type(exc), exc, exc.__traceback__)
+            raise
+        await asyncio.to_thread(permit.__exit__, None, None, None)
+        return result
+
+    async def _native_async(self, *args: str, data: bytes = b"") -> bytes:
         try:
             result = await bounded_stdout(
                 str(self.executable), *args, data=data, env=tesseract_environment(),

@@ -3,7 +3,9 @@
 import asyncio
 import os
 import subprocess
+import sys
 from contextlib import suppress
+from pathlib import Path
 
 
 def local_environment(*extra: str) -> dict[str, str]:
@@ -14,6 +16,10 @@ def local_environment(*extra: str) -> dict[str, str]:
 async def bounded_stdout(
     *command: str, data: bytes, env: dict[str, str], seconds: float, output_limit: int,
 ) -> bytes | None:
+    if os.name == "nt" and command[0] == sys.executable:
+        python = Path(sys.executable)
+        if python.name.lower() == "python.exe":
+            command = (str(python.with_name("pythonw.exe")), *command[1:])
     process = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

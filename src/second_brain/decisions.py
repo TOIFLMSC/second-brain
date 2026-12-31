@@ -115,7 +115,8 @@ def view_decision(
 def read_receipt(
     db: Session, config: JournalConfig | None, receipt: Decision, idea: Idea
 ) -> DecisionView:
-    return view_decision(db, receipt, idea, readable_content(db, config, idea, receipt.version))
+    content = readable_content(db, config, idea, receipt.version)
+    return view_decision(db, receipt, idea, content)
 
 
 def receipt_rows(workspace_id: UUID) -> Select[tuple[Decision, Idea]]:
@@ -257,10 +258,10 @@ def list_decisions(
     # Finish waiting for source locks before checking the validity of any grant.
     for source_id in sorted({idea.source_id for _, idea in rows}):
         lock_source(db, identity.workspace_id, source_id)
-    selected = {
-        receipt.id: read_receipt(db, config, receipt, idea)
-        for receipt, idea in rows
-    }
+    selected = {}
+    for receipt, idea in rows:
+        content = readable_content(db, config, idea, receipt.version)
+        selected[receipt.id] = view_decision(db, receipt, idea, content)
     query = q.strip().casefold()
     response.headers["Cache-Control"] = "no-store"
     return [

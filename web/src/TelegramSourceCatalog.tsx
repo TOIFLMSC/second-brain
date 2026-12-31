@@ -397,7 +397,7 @@ export function TelegramSourceCatalog({ pending }: { pending: RefObject<CatalogS
       {screen.kind === "review" && <section aria-labelledby="telegram-review-title">
         <h2 id="telegram-review-title" tabIndex={-1} ref={review}>Проверка выбранных областей</h2>
         <ul className="telegram-review-list">
-          {screen.rows.map((row) => <li key={scopeKey(row)}>{scopeLabel(row)}{row.topic && ` · ID ${row.topic.id}`} · Нужен допуск</li>)}
+          {screen.rows.map((row) => <li key={scopeKey(row)}>{scopeLabel(row)}{row.topic && ` · ID ${row.topic.id}`}</li>)}
         </ul>
         {(message || phase === "unknown") && <p className="notice" role="status" tabIndex={-1} ref={status}>
           {message || "Ответ о сохранении не получен. Проверьте результат этого добавления."}</p>}
@@ -412,7 +412,7 @@ export function TelegramSourceCatalog({ pending }: { pending: RefObject<CatalogS
         </div>
       </section>}
       {screen.kind === "saved" && <>
-        <p role="status" tabIndex={-1} ref={status}>Источники добавлены ({screen.count}). Для чтения каждой области нужен допуск.</p>
+        <p role="status" tabIndex={-1} ref={status}>Источники добавлены ({screen.count}).</p>
         <Link className="link-button primary" href={locationFor("sources")}>К источникам</Link>
       </>}
     </section>

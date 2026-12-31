@@ -96,7 +96,8 @@ test("registers the reviewed Telegram batch and recovers after the committed res
   await review.click();
   const reviewTitle = page.getByRole("heading", { name: "Проверка выбранных областей" });
   await expect(reviewTitle).toBeFocused();
-  await expect(page.getByText(/Разбор моделей · ID 62 · Нужен допуск/)).toBeVisible();
+  await expect(page.getByText(/Разбор моделей · ID 62/)).toBeVisible();
+  await expect(page.getByText(/Нужен допуск/)).toHaveCount(0);
   await noOverflow(page);
   await page.getByRole("button", { name: "Вернуться к выбору" }).click();
   await expect(review).toBeFocused();
@@ -180,9 +181,9 @@ test("retries the same command after a missing receipt and an in-app return", as
   const choose = page.locator("#choose-telegram");
   await expect(choose).toBeFocused();
   await choose.press("Enter");
-  await expect(page.getByText(/Дальняя лента · Нужен допуск/)).toBeVisible();
+  await expect(page.getByText("Дальняя лента", { exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByText(/Дальняя лента · Нужен допуск/)).toBeVisible();
+  await expect(page.getByText("Дальняя лента", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Проверить результат" }).click();
   await expect(page.getByText(/Результат пока не найден/)).toBeFocused();
   await page.getByRole("button", { name: "Повторить отправку" }).click();

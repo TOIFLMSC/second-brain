@@ -52,7 +52,8 @@ class WebBatchRunner:
         with self._lock:
             return key in self._active
 
-    def run(self, factory: sessionmaker[Session], identity: Identity, source: UUID, batch: UUID, version: int) -> str:
+    def run(self, factory: sessionmaker[Session], identity: Identity, source: UUID, batch: UUID, version: int,
+            *, current: Callable[[], bool] | None = None) -> str:
         workspace = identity.workspace_id
         key = workspace, source, batch, version
         with self._lock:
@@ -62,7 +63,8 @@ class WebBatchRunner:
 
         def authorize(db: Session) -> None:
             lock_owner_session(db, identity.token_digest)
-            if active_owner_session(db, identity.token_digest).workspace_id != workspace:
+            if (active_owner_session(db, identity.token_digest).workspace_id != workspace
+                    or (current is not None and not current())):
                 raise HTTPException(401, "Owner session required")
 
         admitted = False

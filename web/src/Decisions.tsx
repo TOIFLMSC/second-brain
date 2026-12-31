@@ -20,7 +20,7 @@ export function DecisionJournal({ query }: { query: URLSearchParams }) {
     <form className="form inline-form" onSubmit={search}>
       <label>Причина решения или код<input name="q" type="search" defaultValue={filters.q ?? ""} maxLength={200} /></label>
       <label>Дата решения<input name="date" type="date" defaultValue={filters.date ?? ""} /></label>
-      <button className="button secondary">Найти</button>
+      <button className="button primary">Найти</button>
     </form>
     {filters.q && cardCode.test(filters.q) ? <CardResult code={filters.q} /> : <JournalResults filters={filters} />}
   </section></>;
@@ -56,7 +56,7 @@ function JournalResults({ filters }: { filters: { q: string | null; date: string
     {result.state === "ready" && <div data-page-ready>
       {result.data.length > 0 ? <ul className="ledger">
         {result.data.map((decision) => <li key={decision.id}>
-          <span className="meta">{dateLabel(decision.decided_at)} · Отклонено</span>
+          <span className="meta">{dateLabel(decision.decided_at)}{decision.project_name && " · " + decision.project_name} · Отклонено</span>
           {decision.title ? <p><Link className="record-link" id={`decision-${decision.id}`}
             href={locationFor("entry", { id: decision.id, ...filters })}>{decision.title}</Link></p>
             : <p>Основание недоступно</p>}

@@ -13,7 +13,11 @@ from telethon.client.downloads import _CdnRedirect
 from second_brain.analysis.ocr import MAX_IMAGE_BYTES, MAX_PIXELS, MAX_SIDE
 from second_brain.policy import AccessMode
 from second_brain.telegram.directory import DirectoryError, access_reason
-from second_brain.telegram.mtproto_directory import TRANSPORT_COOLDOWN_SECONDS, MtprotoDirectory
+from second_brain.telegram.mtproto_directory import (
+    TRANSPORT_COOLDOWN_SECONDS,
+    MtprotoDirectory,
+    channel_forbidden,
+)
 from second_brain.telegram.mtproto_events import decode_message
 from second_brain.telegram.normalize import (
     Observation,
@@ -46,7 +50,7 @@ class MediaStream(Protocol):
 
 class MediaClient(Protocol):
     def iter_download(
-        self, file: object, *, limit: int, request_size: int, file_size: int, dc_id: int,
+        self, file: object, *, limit: int, request_size: int, file_size: int, dc_id: int, offset: int = 0,
     ) -> MediaStream: ...
 
 
@@ -99,6 +103,8 @@ class MtprotoMedia:
         response = await self.directory.call(functions.channels.GetMessagesRequest(
             self.directory.input_channel(channel), [types.InputMessageID(message_id)],
         ))
+        if channel_forbidden(response, peer.id):
+            raise DirectoryError("not_public")
         if (
             not isinstance(response, (types.messages.ChannelMessages, types.messages.Messages))
             or getattr(response, "inexact", False) or len(response.messages) != 1
@@ -185,7 +191,10 @@ class MtprotoMedia:
 
     async def download_media(
         self, location: object, expected: int, dc_id: int, kind: str, allowed: Callable[[], Awaitable[bool]],
+        *, offset: int = 0, file_size: int | None = None, bounded_avatar: bool = False,
     ) -> bytearray:
+        if offset < 0 or offset % CHUNK_SIZE or expected <= 0 or (file_size and offset + expected > file_size):
+            raise MediaUnavailable("invalid_media_window")
         limit = (expected + CHUNK_SIZE - 1) // CHUNK_SIZE
         data = bytearray()
 
@@ -195,7 +204,8 @@ class MtprotoMedia:
         prior_guard = media_request_guard.set(before_rpc)
         try:
             stream = self.client.iter_download(
-                location, limit=limit, request_size=CHUNK_SIZE, file_size=expected, dc_id=dc_id,
+                location, limit=limit, request_size=CHUNK_SIZE, file_size=file_size or expected, dc_id=dc_id,
+                **({"offset": offset} if offset else {}),
             )
             try:
                 iterator = aiter(stream)
@@ -231,6 +241,8 @@ class MtprotoMedia:
             raise DirectoryError("unavailable") from None
         finally:
             media_request_guard.reset(prior_guard)
-        if len(data) != expected:
+        if bounded_avatar and 0 < len(data) < expected:
+            return data
+        if len(data) != expected or bounded_avatar:
             raise MediaUnavailable(f"{kind}_size_mismatch")
         return data

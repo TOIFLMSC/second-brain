@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { ApiError, withQuery } from "./api";
 import { Link, useNavigation } from "./navigation";
 import { Notice, RequestFailure, useMutation } from "./state";
+import { TelegramBatchHandoff } from "./TelegramBatchHandoff";
 import { BatchBack, BatchPanel, BatchTimeline, batchCaption, firstLine } from "./TelegramBatchPanel";
 import type { BatchRoute } from "./TelegramBatchPanel";
 import type { BatchAnalysisResult, BatchAnalysisStatus, BatchRedirect, BatchView } from "./telegramBatchApi";
@@ -68,6 +69,8 @@ export function TelegramBatchAnalysis({ path, version, step, query, route, home 
   const message = selected && selected.revision_id === query.get("revision")
     ? batch?.messages.find((entry) => entry.message_id === selected.message_id && entry.revision_id === selected.revision_id) : null;
   const messageId = message?.message_id;
+  const handoff = step === "handoff";
+  const handoffFocused = useRef(false);
   const manualCheck = useRef(false);
   const requestedStatus = useRef<BatchAnalysisStatus | null>(null);
   const [checked, setChecked] = useState(false);
@@ -106,6 +109,13 @@ export function TelegramBatchAnalysis({ path, version, step, query, route, home 
     document.getElementById("detail-title")?.focus();
   }, [analysis]);
 
+  useLayoutEffect(() => {
+    if (step === "analysis" && analysis && query.get("focus") === "handoff" && !restoring && !handoffFocused.current) {
+      handoffFocused.current = true;
+      document.getElementById("batch-handoff-open")?.focus({ preventScroll: true });
+    }
+  }, [analysis, query, restoring, step]);
+
   function start() {
     if (sending.has(key) || (state !== "retryable" && (state !== "not_started" || submissionState(key) === "pending"))) return;
     mark(key, "pending");
@@ -133,18 +143,32 @@ export function TelegramBatchAnalysis({ path, version, step, query, route, home 
   if (status.state === "error" || composition.state === "error") {
     const failure = status.state === "error" ? status : composition.state === "error" ? composition : null;
     const denied = failure?.error instanceof ApiError && [401, 403, 404].includes(failure.error.status);
-    return <BatchPanel heading={denied || !batch ? "Пачка недоступна" : "Состояние разбора недоступно"} home={home}>
+    const heading = handoff ? denied ? "Задание недоступно" : "Задание не загрузилось"
+      : denied || !batch ? "Пачка недоступна" : "Состояние разбора недоступно";
+    return <BatchPanel heading={heading} home={home}>
       {failure && <RequestFailure subject="Состояние разбора недоступно" error={failure.error} retry={failure.retry} />}
       {denied || !batch ? <BatchBack href={home} from="inbox">К списку находок</BatchBack> : toComposition}
     </BatchPanel>;
   }
   if (status.state === "loading" || composition.state === "loading") {
-    return <BatchPanel heading="Разбор пачки" home={home} ready={false}><Notice>Проверяем состояние разбора…</Notice></BatchPanel>;
+    return <BatchPanel heading={handoff ? "Задание для Codex" : "Разбор пачки"} home={home} ready={false}>
+      <Notice>{handoff ? "Готовим предпросмотр…" : "Проверяем состояние разбора…"}</Notice>
+    </BatchPanel>;
   }
-  if (!batch) return <BatchPanel heading="Пачка недоступна" home={home}>{toCurrent}</BatchPanel>;
+  if (!batch) return <BatchPanel heading={handoff ? "Задание недоступно" : "Пачка недоступна"} home={home}>{toCurrent}</BatchPanel>;
 
   const caption = batchCaption(batch);
   const versionAndProject = `Редакция ${version} · ${batch.project_name}`;
+  if (handoff) {
+    if (!analysis || !batch.current || !analysis.current) return <BatchPanel heading="Задание недоступно для этой редакции" home={home}>
+      {toCurrent}
+    </BatchPanel>;
+    if (analysis.finding.missing_evidence) return <BatchPanel heading="Для задания не хватает основания" home={home}>
+      <p>Откройте разбор, чтобы проверить, каких сведений не хватает.</p>
+      <BatchBack href={route({ step: "analysis", version })} from="telegram-batch">К разбору</BatchBack>
+    </BatchPanel>;
+    return <TelegramBatchHandoff path={path} batch={batch} analysis={analysis} route={route} home={home} />;
+  }
   if (step === "analysis-quote") return message && analysis ? <BatchPanel heading="Сообщение из разбора" caption={caption} home={home}>
     <p className="meta">{versionAndProject}</p>
     <BatchTimeline rows={[message]} context={[message]} prefix="cited" />
@@ -163,6 +187,10 @@ export function TelegramBatchAnalysis({ path, version, step, query, route, home 
           <dt>Что уточнить</dt><dd>{finding.uncertainty}</dd>
           {finding.missing_evidence && <><dt>Чего не хватает</dt><dd>{finding.missing_evidence}</dd></>}
         </dl></section>
+      {batch.current && analysis.current && !finding.missing_evidence && <div className="actions batch-actions">
+        <Link className="link-button primary" id="batch-handoff-open" href={route({ step: "handoff", version })}>
+          Подготовить задание</Link>
+      </div>}
       <section className="case-block"><h3>Цитаты из этой редакции</h3>
         <ol className="batch-citations">{quoteLinks(batch, analysis, route)}</ol></section>
       <div className="actions batch-actions">{batch.current ? toComposition : toCurrent}</div>

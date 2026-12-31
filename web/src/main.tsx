@@ -6,6 +6,7 @@ import type { Session } from "./api";
 import { Inbox, CaptureForm } from "./Inbox";
 import { Compare, Finding } from "./Idea";
 import { DecisionEntry, DecisionJournal } from "./Decisions";
+import { Research } from "./Research";
 import { Projects } from "./Projects";
 import { PersonalBot } from "./PersonalBot";
 import { TelegramBatch } from "./TelegramBatch";
@@ -24,6 +25,7 @@ import { Link, Navigator, locationFor, useNavigation, usePageFocus } from "./nav
 import { ClientProvider, Notice, Page, RequestFailure } from "./state";
 import type { Draft } from "./state";
 import "./style.css";
+import "./workspace.css";
 
 type Auth = { state: "loading" | "anonymous" | "expired" }
   | { state: "active"; session: Session }
@@ -61,7 +63,8 @@ function Login({ expired, signIn }: { expired: boolean; signIn: (session: Sessio
 }
 
 const tabs = [
-  ["inbox", "Входящие"], ["today", "Сегодня"], ["projects", "Проекты"], ["journal", "Решения"],
+  ["inbox", "Входящие"], ["today", "Сегодня"], ["projects", "Проекты"], ["research", "Исследования"],
+  ["journal", "Решения"],
   ["sources", "Источники"], ["telegram", "Telegram"],
 ] as const;
 
@@ -70,6 +73,7 @@ function App() {
   const query = new URLSearchParams(location);
   const view = query.get("view") ?? "inbox";
   const section = view === "entry" || view === "journal" ? "journal"
+    : view === "research" || view === "research-settings" || view === "research-usage" ? "research"
     : view === "schedule" ? "telegram"
     : view === "feedback-history" || view === "grouping" || view === "brief-comparison" ? "today"
     : ["sources", "source", "source-add", "source-catalog", "source-kind", "rss-add", "rss-source"].includes(view) ? "sources"
@@ -119,7 +123,7 @@ function App() {
   }, [active, section]);
   return <>
     <a className="skip" href="#main">К содержанию</a>
-    <header className="masthead">
+    <header className={active && section !== "research" ? "masthead desk-head" : "masthead"}>
       <div className="masthead-inner">
         <Link className="brand" href={locationFor("inbox")}>Second Brain</Link>
         {active && <nav className="tabs" aria-label="Разделы">
@@ -129,7 +133,7 @@ function App() {
         {active && <Search expire={expire} />}
       </div>
     </header>
-    <main id="main" className="workspace" tabIndex={-1}>
+    <main id="main" data-section={active && section !== "research" ? section : undefined} className="workspace" tabIndex={-1}>
       {auth.state === "loading" && <Notice>Проверяем сеанс…</Notice>}
       {auth.state === "offline" && <RequestFailure subject="Локальный сервис недоступен"
         error={auth.error} retry={() => retry((value) => value + 1)} />}
@@ -145,6 +149,7 @@ function App() {
         {view === "capture" && <CaptureForm key={location} projectId={query.get("project")} />}
         {view === "compare" && <Compare key={location} id={id} query={query} />}
         {view === "projects" && <Projects key={location} projectId={id} />}
+        {section === "research" && <Research query={query} />}
         {view === "journal" && <DecisionJournal key={location} query={query} />}
         {view === "entry" && <DecisionEntry key={location} id={id} query={query} />}
         {view === "today" && <Today key={location} query={query} />}

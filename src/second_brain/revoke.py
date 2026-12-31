@@ -226,7 +226,7 @@ def evidence_available(
         if admit(scope, operation, load_grant(db, scope), now=now).denied:
             return False
         revision = db.execute(
-            select(Revision.mode, Revision.document_id).where(
+            select(Revision.mode, Revision.document_id, Revision.local_only).where(
                 Revision.workspace_id == scope.workspace_id,
                 Revision.source_id == scope.source_id,
                 Revision.id == ref.revision_id,
@@ -239,6 +239,8 @@ def evidence_available(
             return False
         if not evidence_retained(db, snapshot, ref, use, now=now):
             return False
+        if remote := db.info.get("remote_owner"):
+            remote.observe(db, snapshot, ref)
     return True
 
 
@@ -293,6 +295,8 @@ def revoke_source(
         raise HTTPException(404, "Source unavailable")
     binding = db.get(TelegramBinding, (workspace_id, source_id))
     scope_id = telegram_scope_id(workspace_id, binding.peer_kind, binding.peer_id, binding.topic_id) if binding else None
+    if (remote := db.info.get("remote_owner")) and not remote.current():
+        raise HTTPException(401, "Window closed")
     entry = journal.record(source_id, now=datetime.now(UTC), source_scope_id=scope_id)
     result = apply_tombstone(db, journal, entry)
     db.commit()
@@ -322,7 +326,8 @@ def get_evidence(
         Revision.observed_at <= (as_of or datetime.now(UTC)),
     )
     metadata = db.execute(
-        select(Revision.policy_ref, Revision.mode, Revision.observed_at, Revision.document_id).where(*criteria)
+        select(Revision.policy_ref, Revision.mode, Revision.observed_at, Revision.document_id,
+               Revision.local_only).where(*criteria)
     ).one_or_none()
     if metadata is None or (source_id, metadata.document_id) in snapshot.document_denials:
         raise HTTPException(404, "Evidence unavailable")
@@ -334,6 +339,8 @@ def get_evidence(
         raise HTTPException(404, "Evidence unavailable")
     if not evidence_retained(db, snapshot, EvidenceRef(scope, revision_id), "material", now=now):
         raise HTTPException(404, "Evidence unavailable")
+    if remote := db.info.get("remote_owner"):
+        remote.observe(db, snapshot, EvidenceRef(scope, revision_id))
     include_body = (
         mode is AccessMode.ANALYZE and not admit(scope, AccessMode.ANALYZE, grant, now=now).denied
     )

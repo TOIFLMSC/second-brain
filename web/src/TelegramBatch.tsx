@@ -205,8 +205,9 @@ export function TelegramBatch({ query }: { query: URLSearchParams }) {
   const route: BatchRoute = (values) => locationFor("telegram-batch", { source, id, project, ...values });
   const path = `${batchSourcePath(source)}/${encodeURIComponent(id)}`;
   const previewing = step === "split-preview" || step === "merge-preview";
-  const cancel = previewing ? route({ step: step === "split-preview" ? "split" : "merge", version: query.get("version"),
-    before: query.get("before"), other: query.get("other"), otherVersion: query.get("otherVersion") }) : route();
+  const cancel = step === "handoff" ? route({ step: "analysis", version: query.get("version"), focus: "handoff" })
+    : previewing ? route({ step: step === "split-preview" ? "split" : "merge", version: query.get("version"),
+      before: query.get("before"), other: query.get("other"), otherVersion: query.get("otherVersion") }) : route();
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]")) return;
@@ -218,7 +219,7 @@ export function TelegramBatch({ query }: { query: URLSearchParams }) {
     return () => window.removeEventListener("keydown", key);
   }, [back, cancel, home, step]);
   if (!source || !id) return <BatchPanel heading="Пачка недоступна" home={home}><Link href={home}>К списку находок</Link></BatchPanel>;
-  if (step && ["analysis", "analysis-confirm", "analysis-status", "analysis-quote"].includes(step)) {
+  if (step && ["analysis", "analysis-confirm", "analysis-status", "analysis-quote", "handoff"].includes(step)) {
     const version = versionOf(query.get("version"));
     if (version) return <TelegramBatchAnalysis key={`${path}:${version}`} path={path} version={version} step={step} query={query} route={route} home={home} />;
     return <BatchPanel heading="Разбор недоступен" home={home}><Link href={route()}>Открыть актуальный состав</Link></BatchPanel>;

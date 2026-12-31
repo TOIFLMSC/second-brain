@@ -17,6 +17,8 @@ from second_brain.telegram.catalog import (
     CatalogRequest,
     CatalogScope,
     CatalogVerification,
+    PrivateHistory,
+    PrivateHistoryAccess,
     TopicsPage,
     TopicsRequest,
     VerifiedCatalog,
@@ -95,6 +97,9 @@ class RemoteDirectory:
     def verify_catalog(self, body: CatalogVerification) -> VerifiedCatalog:
         return VerifiedCatalog.model_validate(self.catalog_post("/catalog/verify", body.model_dump(), scopes=body.sources))
 
+    def private_history(self, body: PrivateHistoryAccess) -> PrivateHistory:
+        return PrivateHistory.model_validate(self.catalog_post("/catalog/private-history", body.model_dump(mode="json")))
+
     def catalog_post(
         self, endpoint: str, payload: dict[str, object], *, scopes: list[CatalogScope] | None = None,
     ) -> dict[str, Any]:
@@ -110,6 +115,8 @@ class RemoteDirectory:
             if type(retry) is int and retry > 0:
                 raise CatalogError(429, "telegram_rate_limited", retry_after=retry)
         if status == 409 and isinstance(detail, dict):
+            if detail.get("code") in ("telegram_topic_changed", "telegram_topic_unavailable"):
+                raise CatalogError(409, detail["code"])
             if detail.get("code") == "stale_catalog_cursor":
                 raise CatalogError(409, "stale_catalog_cursor")
             if detail.get("code") == "registration_scope_unavailable":
@@ -119,6 +126,10 @@ class RemoteDirectory:
                 raise CatalogError(409, "registration_scope_unavailable", scope=scope)
         if status == 404 and isinstance(detail, dict) and detail.get("code") == "telegram_catalog_source_unavailable":
             raise CatalogError(404, "telegram_catalog_source_unavailable")
+        if status == 404 and isinstance(detail, dict) and detail.get("code") == "telegram_topic_unavailable":
+            raise CatalogError(404, "telegram_topic_unavailable")
+        if status == 404 and isinstance(detail, dict) and detail.get("code") == "telegram_topic_lookup_incomplete":
+            raise CatalogError(404, "telegram_topic_lookup_incomplete")
         if status == 503 and isinstance(detail, dict):
             code = detail.get("code")
             if code in ("telegram_session_unavailable", "telegram_session_missing", "telegram_session_invalid",

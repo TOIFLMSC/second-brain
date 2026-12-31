@@ -1,0 +1,31 @@
+.research-sheet.reading-ticket { width:100%; padding:0 max(4vw, (100vw - 1200px) / 2) 48px; }
+.trial-reader { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(0,1fr); gap:22px 34px; align-items:start; }
+.trial-reader > aside { grid-row:span 2; min-width:0; scroll-margin:12px; }
+.trial-reader > footer { align-self:start; }
+@media(min-width:930px) { .trial-reader { grid-template-rows:auto 1fr auto; } }
+.trial-reader > footer { grid-column:1; }
+.trial-reader > .trial-history { grid-column:1/-1; border-top:1px solid var(--rule); padding-top:20px; }
+.trial-reader h3 { margin:0; font-size:1.08rem; }
+.trial-reader p { margin:0; }
+.trial-reader .case-title { font-size:clamp(1.65rem,2.55vw,2.25rem); }
+.original .original-entry { display:grid; gap:12px; margin-top:12px; }
+.original .original-entry + .original-entry { border-top:1px solid var(--rule); padding-top:16px; margin-top:20px; }
+.original-entry p { white-space:pre-wrap; }
+.trial { container-type:inline-size; margin-block:6px; display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
+.trial-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.trial-version { background:var(--paper); padding:16px; }
+.trial-version + .trial-version { background:var(--selected); }
+.trial-row { padding:10px 12px; background:var(--surface); border-bottom:1px solid var(--rule); }
+.trial-row:first-of-type { margin-top:12px; }
+.trial-row small { display:block; color:var(--muted); }
+.trial-track { margin:12px 0 6px; background:#d7dacd; }
+.trial-track div { background:var(--accent); height:10px; }
+.trial pre { white-space:pre-wrap; font-size:.91rem; margin-bottom:0; }
+.trial-history section { display:grid; gap:7px; max-width:80ch; }
+.trial-history section + section { padding-top:16px; border-top:1px solid var(--rule); }
+@container (max-width:500px) { .trial-pair { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:929px) {
+  .trial-reader { grid-template-columns:minmax(0,1fr); }
+  .trial-reader > aside { grid-row:auto; padding:16px 0 0; border:0; border-top:1px solid var(--rule); }
+  .research-sheet.reading-ticket { padding-inline:16px; }
+}

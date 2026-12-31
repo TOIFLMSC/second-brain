@@ -181,6 +181,8 @@ def readable_content(
     if not evidence_available(db, snapshot, [reference], AccessMode.ANALYZE, now=now):
         return None
     content = db.get(ProposalContent, key)
+    if content is not None and (remote := db.info.get("remote_owner")):
+        remote.observe(db, snapshot, reference, content)
     return content if content is not None and proposal_retained(db, snapshot, content, now=now) else None
 
 

@@ -63,9 +63,23 @@ class ProjectSnapshot(Base):
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class CodexProjectLink(Base):
+    __tablename__ = "codex_project_links"
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "project_id"], ["projects.workspace_id", "projects.id"]),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    codex_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    project_id: Mapped[UUID]
+
+
 def get_db(request: Request) -> Iterator[Session]:
     factory = cast(sessionmaker[Session], request.app.state.session_factory)
     with factory() as db:
+        remote = getattr(request.state, "remote_owner", None)
+        if remote is not None:
+            remote.bind(db)
         yield db
 
 
@@ -86,6 +100,7 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "draft_dirty, archived_at)"
         ),
         "project_snapshots": "SELECT, INSERT",
+        "codex_project_links": "SELECT, INSERT",
         "capture_sources": "SELECT",
         "capture_grants": "SELECT",
         "pilot_source_grants": "SELECT",
@@ -140,6 +155,19 @@ def grant_runtime_privileges(connection: Connection, role: str, schema: str = "p
             "original_peer_id, original_message_id, original_linked_at)"
         ),
         "telegram_verified_windows": "SELECT, INSERT, UPDATE (covered_from, covered_until, confirmed_pts)",
+        "telegram_topic_watches": (
+            "SELECT, INSERT, UPDATE (through_id, pending_upper, page_before, history_ready, analyzed_through, "
+            "checked_at, analysis_state, budget_day, requests_today, retry_after, research_progress)"
+        ),
+        "telegram_topic_watch_messages": "SELECT, INSERT",
+        "telegram_topic_watch_findings": "SELECT, INSERT, UPDATE (reviewed_at, feedback)",
+        "telegram_topic_rechecks": "SELECT, INSERT",
+        "codex_research_turns": "SELECT, INSERT, UPDATE (usage, return_progress)",
+        "manual_research_findings": "SELECT, INSERT",
+        "research_steps": "SELECT, INSERT",
+        "research_preferences": "SELECT, INSERT",
+        "research_decisions": "SELECT, INSERT",
+        "dot_reviews": "SELECT, INSERT",
         "brief_event_links": "SELECT, INSERT",
         "brief_schedules": "SELECT, INSERT, UPDATE (version, local_time, state, bot_id, link_id, next_due_at, last_run_day)",
         "brief_schedule_actions": "SELECT, INSERT",

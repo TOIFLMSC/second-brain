@@ -7,13 +7,10 @@ if (api.protocol !== "http:" || api.hostname !== "127.0.0.1" || api.origin !== a
 
 const proxy = {
   "^/api/ideas/": { target: api.origin, changeOrigin: true, rewrite: (path: string) => path.slice(4) },
-  "^/(session|owner|projects|inbox|decisions|handoffs|evidence|testing|sources|captures|brief|rss|telegram-batches)(/|\\?|$)": {
+  "^/(session|owner|projects|inbox|decisions|handoffs|evidence|testing|sources|captures|brief|rss|telegram-batches|telegram-topic-watch|research)(/|\\?|$)": {
     target: api.origin,
     changeOrigin: true,
   },
 };
 
-export default defineConfig({
-  server: { proxy },
-  preview: { proxy },
-});
+export default defineConfig({ server: { proxy }, preview: { proxy } });

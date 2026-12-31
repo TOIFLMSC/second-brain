@@ -78,7 +78,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
       <h1 id="page-title" tabIndex={-1}>Входящие</h1>
       <Link className="link-button primary" href={locationFor("capture", { project })}>Добавить находку</Link>
     </header>
-    <div className={`split${reading ? " reading" : ""}${analysisReading ? " analysis-reading" : ""}`}>
+    <div className={`split${!children && !first ? " empty-desk" : ""}${reading ? " reading" : ""}${analysisReading ? " analysis-reading" : ""}`}>
       <aside className="inbox-list" aria-label="Находки">
         <div className="list-controls">
           <label htmlFor="project-filter">Проект</label>
@@ -120,7 +120,7 @@ export function Inbox({ query, children }: PropsWithChildren<{ query: URLSearchP
               </Link></li>;
             })}
           </ol> : page.state === "ready" && batches.state === "ready" && <section className="state-box"><h2>Входящие пусты</h2>
-            <p>{project ? "Для этого проекта пока нет находок." : "Здесь появятся добавленные материалы."}</p>
+            <p>{project ? "Для этого проекта пока нет находок." : "Сохраните первую ссылку или заметку. Здесь появятся материалы для разбора."}</p>
             {project && <Link href={locationFor("inbox")}>Все проекты</Link>}
           </section>}
           {nextError && <p className="meta pagination-action" role="status">Следующая страница не загрузилась.</p>}

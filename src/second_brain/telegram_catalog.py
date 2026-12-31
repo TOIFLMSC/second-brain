@@ -18,14 +18,17 @@ from second_brain.auth import (
     lock_owner_session,
 )
 from second_brain.db import Db
-from second_brain.revocation_journal import JournalSnapshot
-from second_brain.revoke import checked_journal
+from second_brain.revocation_journal import Journal, JournalSnapshot
+from second_brain.revoke import checked_journal, publication_deleted
+from second_brain.settings import Settings
 from second_brain.source_access import lock_source, lock_telegram_peer, telegram_scope_id
 from second_brain.sources import (
+    Action,
     SourceView,
     config,
     insert_source,
     scope_overlaps,
+    source_view,
     source_views,
     telegram_scope_revoked,
 )
@@ -35,6 +38,9 @@ from second_brain.telegram.catalog import (
     CatalogRequest,
     CatalogScope,
     CatalogVerification,
+    PrivateHistory,
+    PrivateHistoryAccess,
+    PrivateHistoryRequest,
     TopicsPage,
     TopicsRequest,
     VerifiedCatalog,
@@ -58,6 +64,11 @@ class RegistrationDirectory(Protocol):
     def verify_catalog(self, body: CatalogVerification) -> VerifiedCatalog: ...
 
 
+@runtime_checkable
+class PrivateHistoryDirectory(Protocol):
+    def private_history(self, body: PrivateHistoryAccess) -> PrivateHistory: ...
+
+
 class CatalogRegistration(CatalogVerification):
     request_id: UUID
 
@@ -74,7 +85,9 @@ def directory(request: Request) -> CatalogDirectory:
     return adapter
 
 
-def catalog_result[Page: (CatalogPage, TopicsPage, RegistrationResult)](fetch: Callable[[], Page], response: Response) -> Page:
+def catalog_result[Page: (CatalogPage, TopicsPage, RegistrationResult, PrivateHistory)](
+    fetch: Callable[[], Page], response: Response,
+) -> Page:
     response.headers["Cache-Control"] = "no-store"
     try:
         return fetch()
@@ -96,6 +109,69 @@ def list_catalog(body: CatalogRequest, _: MutationIdentity, request: Request, re
 @router.post("/topics")
 def list_topics(body: TopicsRequest, _: MutationIdentity, request: Request, response: Response) -> TopicsPage:
     return catalog_result(lambda: directory(request).catalog_topics(body), response)
+
+
+def private_history_context(
+    db: Session, settings: Settings, access: PrivateHistoryAccess,
+    *, previous: PrivateHistoryRequest | None = None,
+) -> tuple[PrivateHistoryRequest, Journal, JournalSnapshot]:
+    workspace = access.workspace_id
+    if previous is not None:
+        lock_owner_session(db, access.session_digest)
+        lock_telegram_peer(db, workspace, "supergroup", int(previous.peer_id))
+        lock_source(db, workspace, access.source_id)
+    if active_owner_session(db, access.session_digest).workspace_id != workspace:
+        raise HTTPException(401, "Owner session required")
+    journal, snapshot = checked_journal(db, settings.revocations, workspace)
+    source = source_view(db, workspace, snapshot, access.source_id)
+    if source.generation != access.generation:
+        raise CatalogError(409, "telegram_topic_changed")
+    if not source.private_history or source.topic_id is None or telegram_scope_revoked(
+        snapshot, workspace, source.peer_kind, int(source.peer_id), int(source.topic_id),
+    ):
+        raise CatalogError(409, "telegram_topic_unavailable")
+    selected = PrivateHistoryRequest(peer_id=source.peer_id, topic_id=int(source.topic_id))
+    if previous is not None and selected != previous:
+        raise CatalogError(409, "telegram_topic_changed")
+    return selected, journal, snapshot
+
+
+def visible_history(
+    history: PrivateHistory, selected: PrivateHistoryRequest, snapshot: JournalSnapshot,
+) -> PrivateHistory:
+    peer_id = int(selected.peer_id)
+    items = []
+    for item in history.items:
+        if publication_deleted(snapshot, "supergroup", peer_id, item.id, item.grouped_id):
+            continue
+        if item.reply_to is not None and publication_deleted(snapshot, "supergroup", peer_id, item.reply_to):
+            item = item.model_copy(update={"reply_to": None, "reply_origin": None})
+        items.append(item)
+    return PrivateHistory(items=items)
+
+
+@router.post("/private-history/{source_id}")
+def read_private_history(
+    source_id: UUID, body: Action, db: Db, identity: MutationIdentity, request: Request, response: Response,
+) -> PrivateHistory:
+    settings = config(request)
+    access = PrivateHistoryAccess(
+        workspace_id=identity.workspace_id, source_id=source_id, generation=body.generation,
+        session_digest=identity.token_digest,
+    )
+
+    def fetch() -> PrivateHistory:
+        adapter = request.app.state.source_directory
+        if not isinstance(adapter, PrivateHistoryDirectory):
+            raise CatalogError(503, "telegram_reader_unavailable")
+        selected, _, _ = private_history_context(db, settings, access)
+        db.rollback()
+        history = adapter.private_history(access)
+        _, journal, snapshot = private_history_context(db, settings, access, previous=selected)
+        with journal.guard_epoch(snapshot.epoch):
+            return visible_history(history, selected, snapshot)
+
+    return catalog_result(fetch, response)
 
 
 def verify_selection(selection: list[CatalogScope]) -> None:

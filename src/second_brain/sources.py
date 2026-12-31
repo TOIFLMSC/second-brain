@@ -15,7 +15,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from second_brain.auth import MutationIdentity, OwnerIdentity
-from second_brain.capture_models import AlbumAttempt, Capture, Cursor, Grant, Revision, Source
+from second_brain.capture_models import (
+    AlbumAttempt,
+    Capture,
+    Cursor,
+    Grant,
+    PilotSourceGrant,
+    Revision,
+    Source,
+)
 from second_brain.db import Db
 from second_brain.policy import AccessMode, CaptureScope, SourceGrant, admit
 from second_brain.retention_access import positions_after, retention_observed, retention_visible
@@ -144,6 +152,7 @@ class SourceView(BaseModel):
     generation: int
     coverage: CoverageView | None
     last_received_at: datetime | None
+    private_history: bool = False
 
 
 class PreviewItem(BaseModel):
@@ -238,7 +247,12 @@ def source_views(
         Capture.policy_ref == binding.policy_ref, Capture.observed_at >= binding.since,
         tuple_(Capture.source_id, Capture.document_id).not_in(snapshot.document_denials),
     ).correlate(binding).scalar_subquery()
-    stmt = select(binding, Cursor, Source, Grant, latest).join(Source, and_(
+    pilot = select(PilotSourceGrant.source_id).where(
+        PilotSourceGrant.workspace_id == binding.workspace_id,
+        (PilotSourceGrant.source_id == binding.source_id)
+        | ((PilotSourceGrant.peer_kind == binding.peer_kind) & (PilotSourceGrant.peer_id == binding.peer_id)),
+    ).correlate(binding).exists()
+    stmt = select(binding, Cursor, Source, Grant, latest, pilot).join(Source, and_(
         Source.workspace_id == binding.workspace_id, Source.id == binding.source_id,
     )).join(Grant, and_(
         Grant.workspace_id == binding.workspace_id, Grant.source_id == binding.source_id,
@@ -254,7 +268,7 @@ def source_views(
     revoked = {entry.source_id for entry in snapshot.entries} | snapshot.scope_denials
     now = datetime.now(UTC)
     views = []
-    for row, cursor, source, grant, last_received in db.execute(stmt):
+    for row, cursor, source, grant, last_received, has_pilot in db.execute(stmt):
         scope = CaptureScope(workspace_id, row.source_id, row.policy_ref)
         active = row.source_id not in revoked and row.blocked_reason is None
         mode = permitted_mode(scope, SourceGrant(
@@ -270,6 +284,12 @@ def source_views(
             blocked_reason=row.blocked_reason, mode=mode, revoked=row.source_id in revoked,
             generation=row.generation, coverage=period(cursor),
             last_received_at=last_received.astimezone(UTC) if last_received and mode is not AccessMode.DENY else None,
+            private_history=(
+                active and source.enabled and not source.is_public and not row.paused and not has_pilot
+                and grant.revoked_at is None and row.username is None and row.forum and row.topic_id is not None
+                and row.peer_kind == PeerKind.SUPERGROUP and row.role == Role.COLLECTION
+                and not telegram_scope_revoked(snapshot, workspace_id, row.peer_kind, row.peer_id, row.topic_id)
+            ),
         ))
     return views
 

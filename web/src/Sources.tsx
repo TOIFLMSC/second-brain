@@ -2,8 +2,10 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError } from "./api";
 import { Link, locationFor, useNavigation } from "./navigation";
+import { PrivateTopicHistory } from "./PrivateTopicHistory";
 import { RssDetail, rssName, rssReception } from "./RssSources";
 import type { RssSource } from "./RssSources";
+import { TopicArchiveReview } from "./TopicArchiveReview";
 import { Notice, Page, RequestFailure, useLoad, useMutation } from "./state";
 
 type Role = "collection" | "editorial" | "feed";
@@ -19,6 +21,7 @@ type Source = Scope & {
   id: string; name: string; username: string | null; peer_id: string; peer_kind: Kind; forum: boolean;
   role: Role; mode: Mode; blocked_reason: string | null; since: string; paused: boolean;
   revoked: boolean; generation: number; last_received_at: string | null;
+  private_history?: boolean;
   coverage: { through: string; highest_seen: string; gap_after: string | null; gap_through: string | null;
     checked_at: string | null } | null;
 };
@@ -49,7 +52,12 @@ function dateTime(value: string) {
 }
 
 function reception(source: Source) {
-  if (source.username === null) return source.revoked ? "Подключение отозвано" : "Нужен допуск";
+  if (source.username === null) {
+    if (source.revoked) return "Подключение отозвано";
+    if (source.paused) return "На паузе";
+    if (source.blocked_reason) return "Тема недоступна";
+    return source.private_history ? "Чтение по запросу" : "Чтение всей темы недоступно";
+  }
   if (source.revoked) return "Допуск отозван";
   if (source.blocked_reason) return "Приём остановлен";
   if (source.paused) return "На паузе";
@@ -323,11 +331,14 @@ function SourceCard({ initial, reading, update, reload }: {
     <p className="meta origin">{privateTopic ? "Закрытый форум" : `@${source.username} · ID ${source.peer_id}`}</p>
     {privateTopic ? <dl className="source-facts">
       <div><dt>Тема</dt><dd>ID {source.topic_id}</dd></div>
-      <div><dt>Обработка</dt><dd role="status" tabIndex={-1} ref={topicStatus}>{reception(source)}</dd></div>
+      <div><dt>Чтение</dt><dd role="status" tabIndex={-1} ref={topicStatus}>{reception(source)}</dd></div>
     </dl> : <dl className="source-facts">{facts.map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
     </div>)}</dl>}
-    {privateTopic && !source.revoked && <p>Чтение начнётся после подтверждения темы и авторов.</p>}
+    {privateTopic && source.private_history && !source.revoked && !revoking && <TopicArchiveReview id={source.id} />}
+    {privateTopic && source.private_history && !source.revoked && !stale && pending !== "revoke"
+      && !(revoking && message) && <PrivateTopicHistory
+        id={source.id} key={source.generation} generation={source.generation} managing={revoking} reload={reload} />}
     {source.blocked_reason === "address_reassigned" && <Notice>Сохранён прежний ID. Новый канал не подключён.</Notice>}
     {publicAccess && source.mode === "deny" && <Notice action={<Link href={locationFor("capture")}>
       Добавить личную заметку</Link>}>Для материала нет допуска к разбору.</Notice>}
@@ -418,6 +429,7 @@ export function Sources({ id, kind, addFocus, beginAdd, invalidateRss }: {
     </header>
     <div className={`split${id ? " reading" : ""}`}>
       <aside className="inbox-list" aria-label="Источники">
+        <p className="source-list-title">Подключённые источники</p>
         {(read.state === "loading" || rss.state === "loading") && <Notice>Загружаем источники…</Notice>}
         {read.state === "error" && <RequestFailure subject="Не удалось загрузить источники Telegram"
           error={read.error} retry={read.retry} />}

@@ -60,6 +60,12 @@ def quote_input(value: str) -> str:
     return "\n".join(f"> {line}" for line in value.splitlines())
 
 
+def draft_text_and_hash(versions: BaseModel, sections: list[DraftSection]) -> tuple[str, str]:
+    markdown = "\n\n".join(f"## {section.title}\n\n{section.body}" for section in sections)
+    payload = dumps([versions.model_dump(mode="json"), markdown], ensure_ascii=False, separators=(",", ":"))
+    return markdown, sha256(payload.encode()).hexdigest()
+
+
 def render_draft(versions: DraftVersions, project: str, reason: str, condition: str) -> DraftView:
     _, project_revision = versions.snapshot_id.rsplit(":", 1)
     sections = [
@@ -85,9 +91,8 @@ def render_draft(versions: DraftVersions, project: str, reason: str, condition: 
             "выполнении условия. Если проверки или учебных данных не хватает, укажи пробел."
         )),
     ]
-    markdown = "\n\n".join(f"## {section.title}\n\n{section.body}" for section in sections)
-    payload = dumps([versions.model_dump(mode="json"), markdown], ensure_ascii=False, separators=(",", ":"))
-    return DraftView(markdown=markdown, sections=sections, versions=versions, hash=sha256(payload.encode()).hexdigest())
+    markdown, fingerprint = draft_text_and_hash(versions, sections)
+    return DraftView(markdown=markdown, sections=sections, versions=versions, hash=fingerprint)
 
 
 @router.post("")

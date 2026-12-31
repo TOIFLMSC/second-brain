@@ -72,6 +72,8 @@ def session_identity(
 ) -> Identity:
     if not session_token:
         raise HTTPException(401, "Owner session required")
+    if session_token.startswith("window-") and not db.info.get("remote_owner"):
+        raise HTTPException(401, "Owner session required")
     token_digest = digest(session_token)
     owner_session = active_owner_session(db, token_digest)
     return Identity(owner_session.workspace_id, token_digest, csrf_for(session_token))
@@ -92,14 +94,19 @@ def check_csrf(
 MutationIdentity = Annotated[Identity, Depends(check_csrf)]
 
 
-def new_session(db: Db, response: Response, request: Request, workspace_id: UUID) -> dict[str, str]:
-    settings = cast(Settings, request.app.state.settings)
-    session_key = secrets.token_urlsafe(32)
+def issue_session(db: Session, workspace_id: UUID, *, remote: bool = False) -> str:
+    session_key = ("window-" if remote else "") + secrets.token_urlsafe(32)
     db.add(OwnerSession(
         token_digest=digest(session_key), workspace_id=workspace_id,
         expires_at=datetime.now(UTC) + timedelta(seconds=SESSION_SECONDS),
     ))
     db.commit()
+    return session_key
+
+
+def new_session(db: Db, response: Response, request: Request, workspace_id: UUID) -> dict[str, str]:
+    settings = cast(Settings, request.app.state.settings)
+    session_key = issue_session(db, workspace_id)
     response.set_cookie(
         COOKIE, session_key, max_age=SESSION_SECONDS, httponly=True,
         samesite="strict", secure=settings.secure_cookies,

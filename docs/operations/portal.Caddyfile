@@ -1,0 +1,50 @@
+{$SB_PORTAL_HOST} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		Cache-Control "private, no-store"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	@get {
+		method GET
+		path / /favicon.ico /portal.js /portal.css /workspace.js /workspace.css /access/state /ideas/*
+	}
+	@post {
+		method POST
+		path /access/step /access/sleep /access/resume /access/check /access/active /access/lock /access/devices /access/revoke /access/logout /read/inbox /read/projects /read/decisions /workspace
+	}
+	@upgrade header Upgrade *
+	route {
+		respond @upgrade 400
+		request_header -Forwarded
+		request_header -X-Forwarded-*
+		request_header -X-Real-IP
+		request_header -Authorization
+		request_header -Proxy-Authorization
+		request_header -X-Sb-Client-Ip
+		request_header X-Sb-Client-Ip {http.request.remote.host}
+		request_header X-Forwarded-Proto https
+		request_header X-Forwarded-Host {host}
+		request_header Host {host}
+		@small not path /workspace
+		request_body /workspace {
+			max_size 320000
+		}
+		request_body @small {
+			max_size 4096
+		}
+		reverse_proxy @get {$SB_PORTAL_UPSTREAM}
+		reverse_proxy @post {$SB_PORTAL_UPSTREAM}
+		respond 404
+	}
+	handle_errors {
+		@down expression {err.status_code} in [502, 503, 504]
+		handle @down {
+			header Content-Type "text/plain; charset=utf-8"
+			header Cache-Control "no-store"
+			respond "Second Brain временно недоступен. Проверьте подключение домашнего ПК и повторите попытку." 503
+		}
+		respond "Запрос отклонён." {err.status_code}
+	}
+}

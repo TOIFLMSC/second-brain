@@ -34,6 +34,9 @@ from second_brain.telegram.catalog import (
     CatalogPage,
     CatalogRequest,
     CatalogVerification,
+    PrivateHistory,
+    PrivateHistoryAccess,
+    PrivateHistoryRequest,
     TelegramCatalog,
     TopicsPage,
     TopicsRequest,
@@ -46,7 +49,7 @@ from second_brain.telegram.directory import (
     SourceDirectory,
 )
 from second_brain.telegram.mtproto_directory import TRANSPORT_COOLDOWN_SECONDS, MtprotoDirectory
-from second_brain.telegram.mtproto_media import MtprotoMedia
+from second_brain.telegram.mtproto_media import MediaUnavailable, MtprotoMedia
 from second_brain.telegram.normalize import Peer, SourceRule, Update, public_handle
 from second_brain.telegram.passive import PassiveReader
 from second_brain.telegram.pdf_reader import TelegramPdfReader
@@ -60,8 +63,13 @@ from second_brain.telegram.qr_types import (
     QrStatus,
 )
 from second_brain.telegram.reader import ReadBatch
+from second_brain.telegram.research_media import AttachmentRequest, serve
 from second_brain.telegram.scoped_client import ScopedTelegramClient
 from second_brain.telegram.session_file import SessionFile, telegram_api
+from second_brain.telegram.topic_assets import read_assets
+from second_brain.telegram.topic_photos import PhotoRequest, read_photos
+from second_brain.telegram.topic_watch import configured_watch, watch_topic
+from second_brain.telegram_catalog import private_history_context, visible_history
 
 logger = logging.getLogger(__name__)
 RECONNECT_SECONDS = 10
@@ -193,7 +201,8 @@ async def run_connected(
     app: FastAPI, settings: Settings, factory: sessionmaker[Session], session: str,
     api: tuple[int, str], *, passive: bool,
 ) -> None:
-    background = PassiveReader(factory, settings) if passive else None
+    source_id = configured_watch()
+    background = PassiveReader(factory, settings) if passive and source_id is None else None
     client = ScopedTelegramClient(
         StringSession(session), *api, on_envelope=background.accept if background is not None else None,
         on_reconnect=background.recover if background is not None else None,
@@ -207,15 +216,19 @@ async def run_connected(
         mtproto = MtprotoDirectory(rpc, user.id)
         adapter = LoopDirectory(mtproto, asyncio.get_running_loop())
         app.state.directory = adapter
-        app.state.catalog = TelegramCatalog(mtproto)
+        catalog = TelegramCatalog(mtproto)
+        app.state.catalog = catalog
         app.state.reader_state = "ready"
         background_task = asyncio.create_task(background.run(adapter)) if background is not None else None
         media = MtprotoMedia(mtproto, client)
+        app.state.topic_media = media
         media_tasks = []
-        if settings.telegram_photo_sources and settings.ocr_executable is not None:
+        if source_id is not None:
+            media_tasks.append(asyncio.create_task(watch_topic(factory, settings, catalog, source_id, user.id)))
+        if source_id is None and settings.telegram_photo_sources and settings.ocr_executable is not None:
             photos = TelegramPhotoReader(factory, settings, media, TesseractEngine(settings.ocr_executable))
             media_tasks.append(asyncio.create_task(photos.run(lambda: app.state.directory is adapter)))
-        if settings.telegram_pdf_sources:
+        if source_id is None and settings.telegram_pdf_sources:
             pdfs = TelegramPdfReader(factory, settings, media)
             media_tasks.append(asyncio.create_task(pdfs.run(lambda: app.state.directory is adapter)))
         monitor = asyncio.create_task(keep_connected(app, client, adapter, user.id, background))
@@ -223,6 +236,7 @@ async def run_connected(
             await monitor
         finally:
             app.state.directory, app.state.catalog = None, None
+            app.state.topic_media = None
             if background is not None:
                 background.stop()
             monitor.cancel()
@@ -409,6 +423,52 @@ def build_reader(
     async def verify_catalog(body: CatalogVerification, response: Response) -> VerifiedCatalog:
         response.headers["Cache-Control"] = "no-store"
         return await active_catalog().verify(body)
+
+    @app.post("/catalog/research-media", dependencies=[Depends(authenticate)])
+    async def research_media(body: AttachmentRequest) -> Response:
+        media = getattr(app.state, "topic_media", None)
+        if media is None:
+            raise HTTPException(503, "Reader unavailable")
+        return await serve(factory, settings, body, active_catalog(), media)
+
+    @app.post("/catalog/topic-assets", dependencies=[Depends(authenticate)])
+    async def topic_assets(body: PhotoRequest, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        media = getattr(app.state, "topic_media", None)
+        if media is None:
+            raise HTTPException(503, "Reader unavailable")
+        return await read_assets(factory, settings, body, active_catalog(), media)
+
+    @app.post("/catalog/topic-photos", dependencies=[Depends(authenticate)])
+    async def topic_photos(body: PhotoRequest, response: Response) -> dict[int, str]:
+        response.headers["Cache-Control"] = "no-store"
+        media = getattr(app.state, "topic_media", None)
+        if media is None:
+            raise HTTPException(503, "Reader unavailable")
+        try:
+            return await read_photos(factory, settings, body, active_catalog(), media)
+        except MediaUnavailable:
+            raise HTTPException(503, "Media unavailable") from None
+
+    @app.post("/catalog/private-history", dependencies=[Depends(authenticate)])
+    async def private_history(body: PrivateHistoryAccess, response: Response) -> PrivateHistory:
+        response.headers["Cache-Control"] = "no-store"
+
+        def verify() -> PrivateHistoryRequest:
+            with factory() as db:
+                scope, _, _ = private_history_context(db, settings, body)
+                return scope
+
+        selected = await asyncio.to_thread(verify)
+        history = await active_catalog().private_history(selected)
+
+        def finish() -> PrivateHistory:
+            with factory() as db:
+                _, journal, snapshot = private_history_context(db, settings, body, previous=selected)
+                with journal.guard_epoch(snapshot.epoch):
+                    return visible_history(history, selected, snapshot)
+
+        return await asyncio.to_thread(finish)
 
     @app.post("/auth/qr/start", dependencies=[Depends(authenticate)])
     async def qr_start(body: QrOwner, response: Response) -> QrStatus:

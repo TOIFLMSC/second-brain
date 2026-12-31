@@ -104,7 +104,11 @@ function Pairing({ initial, refresh, changed }: { initial: Connection; refresh: 
         }}>Назад</button>
       </div>
     </> : <>
-      {connection.state === "unconfigured" && <p>Укажите параметры личного бота в локальной конфигурации сервиса.</p>}
+      {connection.state === "unconfigured" && <>
+        <p>Личный бот доставляет обзоры. Укажите параметры личного бота в локальной конфигурации сервиса.</p>
+        <p>Каналы и чаты читаются через отдельную сессию Telegram.</p>
+        <Link className="link-button secondary" href={locationFor("sources")}>К источникам</Link>
+      </>}
       {connection.state === "unlinked" && <>
         <p>Откройте бота и нажмите «Запустить». Затем подтвердите действие здесь.</p>
         <div className="actions"><button className="button primary" disabled={busy}

@@ -35,6 +35,13 @@ def public_usernames(channel: types.Channel) -> tuple[str, ...]:
     return (*primary, *(alias.username for alias in channel.usernames or () if alias.active))
 
 
+def channel_forbidden(response: object, peer_id: int) -> bool:
+    return any(
+        isinstance(chat, types.ChannelForbidden) and chat.id == peer_id
+        for chat in getattr(response, "chats", None) or ()
+    )
+
+
 class MtprotoDirectory:
     def __init__(self, rpc: Rpc, account_id: int) -> None:
         self.rpc = rpc
@@ -45,7 +52,7 @@ class MtprotoDirectory:
         if monotonic() < self.retry_after:
             raise DirectoryError("rate_limited")
         try:
-            return await self.rpc(request)
+            response = await self.rpc(request)
         except errors.FloodWaitError as exc:
             self.retry_after = max(self.retry_after, monotonic() + exc.seconds)
             raise DirectoryError("rate_limited") from None
@@ -68,6 +75,13 @@ class MtprotoDirectory:
             ) from None
         except (errors.RPCError, errors.TypeNotFoundError, ConnectionError, OSError):
             raise DirectoryError("unavailable") from None
+        if (
+            isinstance(request, (functions.messages.GetForumTopicsRequest, functions.messages.GetForumTopicsByIDRequest))
+            and isinstance(request.peer, types.InputPeerChannel)
+            and channel_forbidden(response, request.peer.channel_id)
+        ):
+            raise DirectoryError("not_public")
+        return response
 
     async def channel(self, username: str) -> types.Channel:
         try:
@@ -76,6 +90,8 @@ class MtprotoDirectory:
             raise DirectoryError("not_public") from None
         resolved = await self.call(functions.contacts.ResolveUsernameRequest(canonical))
         if not isinstance(resolved, types.contacts.ResolvedPeer) or not isinstance(resolved.peer, types.PeerChannel):
+            raise DirectoryError("not_public")
+        if channel_forbidden(resolved, resolved.peer.channel_id):
             raise DirectoryError("not_public")
         for channel in resolved.chats:
             if not isinstance(channel, types.Channel) or channel.id != resolved.peer.channel_id or channel.min:
@@ -125,6 +141,8 @@ class MtprotoDirectory:
             if before_rpc is not None:
                 await before_rpc()
             current = await self.call(functions.channels.GetFullChannelRequest(address))
+            if channel_forbidden(current, peer.id):
+                raise DirectoryError("not_public")
             if isinstance(current, types.messages.ChatFull) and isinstance(current.full_chat, types.ChannelFull):
                 if current.full_chat.id != peer.id:
                     raise DirectoryError("unavailable")
@@ -175,6 +193,8 @@ class MtprotoDirectory:
         response = await self.call(functions.channels.GetMessagesRequest(
             self.input_channel(channel), [types.InputMessageID(message) for message in probe.member_ids],
         ))
+        if channel_forbidden(response, peer.id):
+            raise DirectoryError("not_public")
         await self.album_channel(rule, peer)
         if (
             not isinstance(response, types.messages.ChannelMessages) or response.inexact
@@ -253,7 +273,12 @@ class MtprotoDirectory:
                     address, types.ChannelMessagesFilterEmpty(), pts=verified, limit=PAGE_SIZE, force=False,
                 ))
                 received_at = datetime.now(UTC)
-                page = decode_difference(response, peer, verified, mode)
+                denied = channel_forbidden(response, peer.id)
+                page = decode_difference(response, peer, verified, AccessMode.REFERENCE if denied else mode)
+                if denied:
+                    # Preserve explicit removals only. The page cannot certify a new position.
+                    updates.extend(item for item in page.updates if item.kind is EventKind.DELETE)
+                    raise DirectoryError("not_public")
                 if not page.usable:
                     raise DirectoryError("unavailable")
                 updates.extend(page.updates)

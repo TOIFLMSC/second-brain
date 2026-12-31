@@ -261,6 +261,50 @@ def test_web_analysis_discards_response_if_owner_logs_out_during_body(scoped_bat
         assert not db.scalars(select(BatchAnalysisResult.id)).all()
 
 
+@pytest.mark.parametrize("change", ["batch", "project", "uncited_input"])
+def test_batch_handoff_is_pinned_to_the_preview_and_its_inputs(scoped_batch, change):
+    client, headers, local, factory, url, view = scoped_batch
+    ready = run(configured(local, lambda _: httpx.Response(200, content=result_bytes(local.approval))), factory, view)
+    assert ready.state == "ready" and ready.result_id is not None
+    target = f"{url}/{view['batch_id']}/handoff"
+    payload = {
+        "version": view["version"], "result_id": str(ready.result_id),
+        "snapshot_id": f"{local.approval.project_id}:{local.approval.project_revision}", "mode": "draft",
+    }
+    with TestClient(client.app, base_url=str(client.base_url)) as other:
+        assert other.post(target, json=payload).status_code == 401
+    assert client.post(target, json=payload).status_code == 403
+    prepared = client.post(target, json=payload, headers=headers)
+    assert prepared.status_code == 200 and prepared.headers["Cache-Control"] == "no-store"
+    assert prepared.headers["X-Second-Brain-Access-Until"]
+    draft = prepared.json()
+    assert [section["title"] for section in draft["sections"]] == ["Цель", "Что сверить", "Критерий проверки", "Границы"]
+    assert "## Критерий проверки" in draft["markdown"]
+    assert not any(item in draft["markdown"] for item in ("https://", "Synthetic note 101", view["batch_id"], view["source_id"]))
+    copy = {**payload, "expected_hash": draft["hash"]}
+    assert client.post(target, json=copy, headers=headers).json() == draft
+    assert client.post(target, json={**copy, "expected_hash": "0" * 64}, headers=headers).status_code == 409
+
+    if change == "batch":
+        _, command = preview_command(client, headers, url, {"action": "split", "batch": address(view), "before_message_id": 102})
+        assert client.post(f"{url}/operations", headers=headers, json=command).status_code == 201
+    elif change == "project":
+        assert client.put(f"/projects/{local.approval.project_id}", headers=headers, json={
+            "name": "Changed synthetic project", "question": "Can another example be evaluated?",
+        }).status_code == 200
+    else:
+        selection = local.approval.selection
+        journal = local.settings.revocations.open(selection.workspace_id)
+        journal.record_publication("supergroup", selection.peer_id, 106, (), now=datetime.now(UTC))
+
+    rejected = client.post(target, json=copy, headers=headers)
+    assert rejected.status_code == (404 if change == "uncited_input" else 409)
+    assert "markdown" not in rejected.json()
+    with factory() as db:
+        assert db.scalars(select(AnalysisBudget.total)).one() == 30
+        assert not db.scalars(select(ProposalContent.revision_id)).all()
+
+
 def test_joint_analysis_reads_every_message_and_keeps_versioned_citations(scoped_batch, capture_context):
     client, headers, local, factory, url, view = scoped_batch
     calls = []

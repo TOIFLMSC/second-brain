@@ -24,6 +24,10 @@ class AnalysisInvalid(ValueError):
     """The provider made a claim outside the supported evidence or project snapshot."""
 
 
+class ProtectedText(AnalysisInvalid):
+    """A claim or quotation would expose hidden content."""
+
+
 @dataclass(frozen=True)
 class OCRReference:
     image_digest: str
@@ -64,6 +68,9 @@ class AnalysisInput:
     projects: tuple[ProjectContext, ...]
     documents: tuple[DocumentInput, ...] = ()
     ocr_fragments: tuple[Fragment, ...] = ()
+    review_notes: str | None = None
+    previous_notes: tuple[str, ...] = ()
+    focus_from: int | None = None
 
     def with_documents(
         self, snapshots: tuple[FetchedDocument, ...], *, allow_pdf_ocr: bool = False,
@@ -101,7 +108,7 @@ class AnalysisInput:
                 number += len(fragments)
             if fragments:
                 documents.append(DocumentInput(snapshot, tuple(fragments)))
-        return AnalysisInput(self.origin, self.fragments, self.projects, tuple(documents), self.ocr_fragments)
+        return replace(self, documents=tuple(documents))
 
     def source_text(self) -> str:
         parts: list[str] = []
@@ -186,7 +193,7 @@ def exact_fragment(
     if offset < 0 or offset != fragment.text.rfind(quote.quote):
         raise AnalysisInvalid("Quotation must identify one exact span in the fragment")
     if fragment.masked_text is not None and fragment.masked_text[offset:offset+len(quote.quote)] != quote.quote:
-        raise AnalysisInvalid("Quotation overlaps a redacted span")
+        raise ProtectedText("Quotation overlaps a redacted span")
     start = fragment.start + offset
     end = start + len(quote.quote)
     if any(first < start < last or first < end < last for first, last in protected):
@@ -201,11 +208,16 @@ def protected_spans(source: str) -> tuple[tuple[int, int], ...]:
 
 
 def verify_output(request: AnalysisInput, output: AnalysisOutput) -> tuple[GroundedProposal, ...]:
-    inline_spans = protected_spans(request.source_text())
+    source = request.source_text()
+    inline_spans = protected_spans(source)
+    # Generic sources may cite supported URLs. Credentials and local paths are
+    # never evidence, including when only the value of an assignment is quoted.
+    masked: dict[int | None, str] = {None: redacted(source, links=False)}
     fragments: dict[int, tuple[int | None, Fragment, tuple[tuple[int, int], ...]]] = {
         fragment.number: (None, fragment, inline_spans) for fragment in request.fragments
     }
     for ordinal, document in enumerate(request.documents, 1):
+        masked[ordinal] = redacted(document.snapshot.text, links=False)
         document_spans = protected_spans(document.snapshot.text)
         fragments.update({
             fragment.number: (ordinal, fragment, document_spans) for fragment in document.fragments
@@ -223,6 +235,9 @@ def verify_output(request: AnalysisInput, output: AnalysisOutput) -> tuple[Groun
             raise AnalysisInvalid("Unknown or duplicate confirmed project snapshot")
         seen.add(target)
         evidence = tuple(exact_fragment(item, fragments) for item in proposal.evidence)
+        if any((redacted(item.quote, links=False) if item.ocr else masked[item.document][item.start:item.end])
+               != item.quote for item in evidence):
+            raise ProtectedText("Quotation overlaps a redacted span")
         if len(set(evidence)) != len(evidence):
             raise AnalysisInvalid("Duplicate source fragment")
         supported = "\n".join(item.quote for item in evidence)
@@ -232,6 +247,8 @@ def verify_output(request: AnalysisInput, output: AnalysisOutput) -> tuple[Groun
         ))
         if "\0" in drafted:
             raise AnalysisInvalid("Invalid proposal text")
+        if redacted(drafted, links=False) != drafted:
+            raise ProtectedText("Protected proposal text")
         # Links and quantities in the proposal must come from its own evidence.
         stated_links = {link.rstrip(".,;:!?") for link in LINKS.findall(drafted)}
         supported_links = {link.rstrip(".,;:!?") for link in LINKS.findall(supported)} | {request.origin}

@@ -1,0 +1,98 @@
+.workspace:has(.kanban) { max-width:1600px; padding:22px clamp(15px,3.28vw,52px) 40px; }
+.kanban .page { margin-bottom:16px; }
+.kanban .page h1 { font-size:2.12rem; }
+.kanban .button,.kanban .bare { gap:7px; border-radius:5px; min-height:44px; font-size:.92rem; }
+.kanban svg { flex:none; }
+.project-rail,.project-tabs,.all-projects,.board-tools,.board-search,.sheet-top,.board-lane h2,
+.research-ticket small,.filter-note { display:flex; align-items:center; gap:8px; min-width:0; }
+.project-rail { border-bottom:1px solid var(--rule); }
+.project-tabs { flex:1; position:relative; overflow:auto; gap:4px; scrollbar-width:thin; }
+.project-tabs button { flex:none; background:none; border:none; color:var(--muted); border-bottom:3px solid transparent;
+  white-space:nowrap; min-height:48px; padding:8px 16px; font-size:.93rem; font-weight:500; }
+.project-tabs button:focus-visible { outline-offset:-3px; }
+.project-tabs button:hover { background:#eaebe2; }
+.project-tabs button[aria-selected=true] { background:var(--selected); color:var(--accent); border-color:var(--accent);
+  border-radius:5px 5px 0 0; font-weight:650; }
+.project-badges { display:inline-flex; align-items:center; gap:5px; margin-left:7px; vertical-align:middle; }
+.project-badge { display:inline-flex; gap:4px; align-items:center; border-radius:24px; min-height:24px;
+  padding:2px 7px; font-size:.8rem; font-variant-numeric:tabular-nums; }
+.project-badge.review { background:var(--accent); color:white; }
+.project-badge.prospective { background:#f8e7af; color:#715006; }
+.project-badge svg { width:15px; height:15px; }
+.all-projects { position:relative; min-height:44px; min-width:44px; justify-content:center; color:var(--accent);
+  font-size:.9rem; font-weight:600; }
+.all-projects select { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
+.all-projects:focus-within { outline:3px solid var(--focus); }
+.board-tools,.filter-note,.sheet-top { justify-content:space-between; flex-wrap:wrap; margin:14px 0 18px; }
+.board-tools .bare { display:inline-flex; align-items:center; text-align:left; text-decoration:none; }
+.board-tools .bare:hover { text-decoration:underline; }
+.board-search input,.board-stage select { min-width:0; height:44px; background:var(--surface); color:var(--ink);
+  border:1px solid var(--rule); border-radius:5px; padding:7px 11px; }
+.board-search input { width:14rem; font-size:.92rem; }
+.board-search input::placeholder { color:var(--muted); }
+.board-columns { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:14px; }
+.board-lane { min-width:0; min-height:23rem; background:#ebece5; border-radius:9px; padding:12px 9px; }
+.board-lane[data-lane=open] { background:#e0ebdc; }
+.board-lane[data-lane=prospective] { background:#ebe8dc; }
+.board-lane h2 svg { flex-shrink:0; }
+.board-lane.over { outline:2px dashed var(--accent); outline-offset:-3px; }
+.board-lane h2 { font-size:.96rem; margin:2px 4px 15px; font-weight:650; }
+.board-lane h2 small { margin-left:auto; font-weight:500; font-size:.86rem; color:var(--muted); }
+.research-ticket,.kanban .research-ticket.item {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:14px; width:100%; padding:14px;
+  text-align:left; text-decoration:none; background:var(--surface); color:var(--ink); overflow-wrap:anywhere;
+  font-size:1rem; line-height:1.36; font-weight:600; margin-bottom:10px; border:1px solid #d5d8cd;
+  border-radius:7px; box-shadow:0 1px 2px #2539200c;
+}
+.research-ticket[draggable=true] { cursor:grab; }
+.kanban .research-ticket:is(:hover,:focus-visible) { border-color:var(--accent); }
+.research-ticket small { font-size:.82rem; font-weight:400; color:var(--muted); flex-wrap:wrap; gap:5px; }
+.lane-empty { min-height:68px; border:1px dashed #b6beb1; border-radius:6px; display:grid;
+  place-items:center; color:var(--muted); font-size:.9rem; }
+.board-stage { display:none; }
+.board-archive { margin-top:16px; }
+.board-archive .research-ticket { max-width:28rem; }
+.board-empty { padding-block:24px; }
+.saved { color:var(--accent); margin-bottom:12px; }
+body:has(.research-sheet[open]) { overflow:hidden; }
+.research-sheet { position:fixed; inset:0 0 0 auto; width:min(40rem,100%); max-width:100%; height:100dvh;
+  max-height:none; margin:0; padding:0 clamp(16px,3vw,32px) 28px; overflow:auto; overscroll-behavior:contain;
+  background:var(--surface); border:0; color:inherit; overflow-wrap:anywhere; }
+.research-sheet::backdrop { background:#1b2e2366; }
+.research-sheet .case { padding:0; border:0; }
+.research-sheet .case-title { font-size:1.86rem; line-height:1.18; }
+.research-sheet .case-title:focus-visible { outline:0; box-shadow:inset 3px 0 var(--accent); padding-left:12px; }
+.sheet-top { border-bottom:1px solid var(--rule); padding-bottom:10px; }
+.sheet-top .bare { margin-right:auto; }
+.sheet-top button:last-child { min-width:44px; font-size:1.25rem; }
+.research-sheet .form textarea { width:100%; }
+.research-sheet .research-controls { gap:8px; }
+.research-sheet .research-controls>* { min-width:0; max-width:100%; }
+.research-sheet .research-flow { gap:13px; }
+@media(max-width:1250px) {
+  .board-columns { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .board-lane { min-height:12rem; }
+  .all-projects span { display:none; }
+}
+@media(max-width:730px) {
+  .workspace:has(.kanban) { padding:16px 15px 30px; }
+  .kanban .page { gap:6px; margin-bottom:9px; }
+  .kanban .page h1 { font-size:1.72rem; }
+  .board-columns { display:block; }
+  .board-lane:not(.current),.board-lane h2 { display:none; }
+  .board-lane { min-height:0; }
+  .board-stage { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  .board-stage select { flex:1; font-weight:600; }
+  .board-search { width:100%; gap:5px; }
+  .board-search input { flex:1; width:0; padding:8px; }
+  .board-search .button { padding-inline:9px; }
+  .board-tools { margin:8px 0 12px; }
+  .board-tools .bare { font-size:.86rem; }
+  .research-sheet .case-title { font-size:1.6rem; }
+  .research-sheet .research-controls button { flex:auto; }
+}
+@media(max-width:360px) {
+  .board-search { flex-wrap:wrap; }
+  .board-search input { flex-basis:100%; }
+  .project-tabs button { padding-inline:9px; }
+}

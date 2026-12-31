@@ -300,6 +300,9 @@ h3 { font-size: 1rem; }
 .source-operations summary { cursor: pointer; }
 .source-preview { list-style: none; padding: 0; }
 .source-preview li + li { margin-top: 12px; }
+.archive-originals a, .archive-project a { display: inline-block; min-height: 24px; overflow-wrap: anywhere; }
+.archive-codex { display: inline-block; padding: .65em 0; overflow-wrap: anywhere; max-width: 100%; }
+.archive-originals li + li { border-top: 1px solid var(--rule); padding-top: 12px; }
 .telegram-catalog { max-width: 62rem; overflow-wrap: anywhere; }
 .telegram-catalog-page .page { flex-wrap: wrap; }
 .telegram-catalog-page .page h1 { min-width: 0; overflow-wrap: anywhere; font-size: clamp(1.6rem, 3.2vw, 2.4rem); }
@@ -356,6 +359,8 @@ h3 { font-size: 1rem; }
 .codex-draft-text { border-block: 1px solid var(--rule); padding-block: 1rem; }
 .codex-draft-text section + section { margin-top: 1rem; }
 .codex-draft-text h4 { margin: 0 0 .25rem; }
+.codex-draft-text h3 { margin: 0 0 .25rem; font-size: 1rem; }
+.batch-copy-status:empty { margin: 0; }
 .pilot-comparison { max-width: 62rem; overflow-wrap: anywhere; }
 .comparison-date { max-width: 20rem; }
 .pilot-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }

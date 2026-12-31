@@ -41,6 +41,9 @@ from second_brain.telegram.catalog import (
     CatalogError,
     CatalogItem,
     CatalogPage,
+    PrivateHistory,
+    PrivateHistoryMessage,
+    PrivateHistoryPage,
     TopicItem,
     TopicsPage,
     VerifiedCatalog,
@@ -54,6 +57,8 @@ from second_brain.telegram.personal_photo_transport import PhotoSize, download_p
 from second_brain.telegram.qr_login import qr_png
 from second_brain.telegram.qr_types import QrError, QrStatus
 from second_brain.telegram.reader import ReadBatch
+from second_brain.telegram.topic_watch import commit_page, watch_target
+from second_brain.telegram.topic_watch_models import ResearchTurn, TopicFinding
 
 SOURCE = UUID("81a8b326-2d60-477d-9998-1c9a8d7fbe01")
 GRANT = UUID("38c4e493-d1be-42a4-9cb6-7a54187fe002")
@@ -185,10 +190,14 @@ class BrowserSourceDirectory:
     def verify_catalog(self, body):
         sources = []
         for scope in body.sources:
-            if (scope.peer_id, scope.peer_kind, scope.username, scope.topic_id) == ("525", "supergroup", None, "22"):
+            # The archive remains active after the source-removal scenario revokes its own peer.
+            if scope.peer_id in {"525", "8529", "8530", "8540"} and (
+                scope.peer_kind, scope.username, scope.topic_id
+            ) == ("supergroup", None, "22"):
                 sources.append(ResolvedSource(
-                    Peer(525, "", PeerKind.SUPERGROUP, public=False, forum=True),
-                    "Учебный закрытый форум", (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
+                    Peer(int(scope.peer_id), "", PeerKind.SUPERGROUP, public=False, forum=True),
+                    "Форум исследований" if scope.peer_id in {"8530", "8540"} else "Учебный закрытый форум",
+                    (Role.COLLECTION,), topics=(Choice(22, "Инструменты"),),
                 ))
                 continue
             entry = next((entry for entry in self.catalog_entries if (
@@ -551,6 +560,68 @@ def main() -> None:
                         mode="analyze", starts_at=now - timedelta(days=1), expires_at=now + timedelta(days=30),
                     ))
                 return {"source_id": source_id, "policy_ref": grant_id}
+
+            @app.post("/testing/research/{source}/{project}", include_in_schema=False)
+            def seed_research(source: UUID, project: UUID, identity: MutationIdentity, prospective: bool = False) -> None:
+                messages = [PrivateHistoryMessage(
+                    id=key, occurred_at=datetime.now(UTC), body="Замерить задержку при первом запросе.",
+                    origin=f"https://t.me/c/{8540 if prospective else 8530}/22/{key}", forwarded=False, reply_to=None, reply_origin=None,
+                ) for key in (18, 12)]
+                with app.state.session_factory() as db:
+                    target = watch_target(db, settings, source)
+                    commit_page(db, settings, target, 998, None, PrivateHistoryPage(
+                        history=PrivateHistory(items=messages), newest=18, oldest=12,
+                    ))
+                with app.state.session_factory.begin() as db:
+                    rev = db.scalar(select(ProjectSnapshot.revision).where(
+                        ProjectSnapshot.workspace_id == identity.workspace_id, ProjectSnapshot.project_id == project))
+                    if prospective:
+                        db.add(ResearchTurn(
+                            thread_id=uuid4(), workspace_id=identity.workspace_id, source_id=source,
+                            generation=target.generation, anchor_id=18, edition=0, project_id=project,
+                            attempt=0, budget_day=datetime.now(UTC).date(),
+                            usage={"tokens": {"total": 200, "input": 180, "cached": 60, "output": 20, "reasoning": 7},
+                                   "stage": "deep", "model": "gpt-6.2-sol", "effort": "high", "status": "completed",
+                                   "started": datetime.now(UTC).isoformat(), "ended": datetime.now(UTC).isoformat()},
+                        ))
+                        result = {"project_id": str(project), "project_revision": rev, "project": "Линия",
+                                  "title": "Проверить перезапуск", "benefit": "Сохранить ответ.",
+                                  "check": "Повторить запуск.", "uncertainty": "", "citations": []}
+                        db.add(TopicFinding(
+                            workspace_id=identity.workspace_id, source_id=source, anchor_id=18,
+                            body={"message_ids": [18], "conclusion": "Есть идея.", "results": [], "ideas": [{
+                                "project_id": str(project), "idea_id": "example", "result": result,
+                                "info": {"verdict": "applicable", "prospective": True,
+                                         "brief": {"context": "При повторном запуске задача ищет сохранённый ответ.",
+                                                   "change": "Проверить повторный запуск.", "effect": "Ответ не теряется.",
+                                                   "trial": None},
+                                         "relevance": {
+                                    "level": "investigate", "title": result["title"],
+                                    "reason": "Неизвестна частота сбоев.", "trigger": "При следующем сбое.",
+                                }},
+                            }]},
+                        ))
+                        return
+                    for message in messages:
+                        db.add(TopicFinding(
+                            workspace_id=identity.workspace_id, source_id=source, anchor_id=message.id,
+                            body={
+                                "message_ids": [message.id], "conclusion": "Тест использует прогретый кеш.",
+                                "research_threads": {str(project): str(uuid4())},
+                                "profiles": {"selection": "astra-medium", "investigation": "sol-high"},
+                                "investigations": {str(project): {"kind": "unexpected", **({"relevance": {
+                                    "level": "review", "title": "Сравнить холодный запуск",
+                                    "reason": "Повторный запрос уже измерен, первый ещё нет.",
+                                    "trigger": "До следующего замера",
+                                }} if message.id == 18 else {})}},
+                                "results": [{
+                                    "project_id": str(project), "project_revision": rev, "project": "Атлас",
+                                    "title": "Сравнить холодный запуск", "benefit": "Измерить задержку до прогрева.",
+                                    "check": "Сравнить первый запрос с повторным.", "uncertainty": "Нужна одна карта.",
+                                    "citations": [{"message_id": message.id, "quote": message.body}],
+                                }],
+                            },
+                        ))
 
             uvicorn.run(app, host="127.0.0.1", port=8737, access_log=False)
         finally:

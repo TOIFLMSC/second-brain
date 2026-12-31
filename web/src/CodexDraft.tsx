@@ -11,6 +11,14 @@ type Handoff = {
 
 let clipboardQueue = Promise.resolve();
 
+export async function acquireClipboardTurn() {
+  const previous = clipboardQueue;
+  let release = () => {};
+  clipboardQueue = new Promise((resolve) => { release = resolve; });
+  await previous;
+  return release;
+}
+
 function availabilityMessage(error: unknown) {
   if (!(error instanceof ApiError)) return "Связь прервалась. Повторите проверку черновика.";
   if ([403, 404].includes(error.status)) return "Доступ к основанию отозван или материал недоступен.";
@@ -62,9 +70,7 @@ export function CodexDraft({ idea, decisionId }: { idea: Idea; decisionId: strin
     try {
       if (action === "copy") {
         // A write already accepted by the browser cannot be aborted on navigation.
-        const previousCopy = clipboardQueue;
-        clipboardQueue = new Promise((resolve) => { releaseClipboard = resolve; });
-        await previousCopy;
+        releaseClipboard = await acquireClipboardTurn();
         if (controller.signal.aborted) return;
       }
       const current = await getDraft(controller.signal, hash);

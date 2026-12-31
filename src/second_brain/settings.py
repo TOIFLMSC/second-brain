@@ -2,12 +2,16 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy.engine import URL, make_url
 
 from second_brain.revocation_journal import JournalConfig
 from second_brain.telegram.bot_config import BotConfig
+
+if TYPE_CHECKING:
+    from second_brain.codex_projects import CodexDiscovery
 
 
 def local_database_url(value: str) -> URL:
@@ -54,11 +58,16 @@ class Settings:
     personal_bot: BotConfig | None = None
     pilot_web_directory: Path | None = None
     pilot_web_backup_key: Path | None = None
+    codex_discovery: "CodexDiscovery | None" = None
+    dot_token_digest: str | None = None
 
     def __post_init__(self) -> None:
         local_database_url(self.database_url)
         if self.bootstrap_token is not None and not 32 <= len(self.bootstrap_token) <= 256:
             raise ValueError("The optional bootstrap token must have 32 to 256 characters")
+        if self.dot_token_digest is not None and (len(self.dot_token_digest) != 64
+                or any(c not in "0123456789abcdef" for c in self.dot_token_digest)):
+            raise ValueError("Dot access requires a SHA-256 token digest")
         if not self.telegram_pdf_ocr_sources <= self.telegram_pdf_sources:
             raise ValueError("Native PDF OCR sources require local PDF access")
         if self.telegram_pdf_ocr_sources and self.ocr_executable is None:
@@ -88,4 +97,5 @@ class Settings:
             frozenset(UUID(value.strip()) for value in raw_pdf_ocr_sources.split(",") if value.strip()),
             pilot_web_directory=Path(pilot_directory) if pilot_directory else None,
             pilot_web_backup_key=Path(pilot_backup_key) if pilot_backup_key else None,
+            dot_token_digest=os.environ.get("SECOND_BRAIN_DOT_TOKEN_DIGEST") or None,
         )

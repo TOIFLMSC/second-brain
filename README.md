@@ -87,6 +87,8 @@ pnpm --dir web dev
 
 Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner's passphrase. The development server proxies API requests to `http://127.0.0.1:8000`. Set `SECOND_BRAIN_WEB_API_ORIGIN` in the Web terminal before starting it if the API uses another loopback port.
 
+For a local Codex installation, you can [discover new projects automatically](docs/operations/codex-discovery.md) and review their drafts in Projects.
+
 ### Enable manual captures
 
 After initializing the owner and journal, use the local maintenance shell to authorize the manual source for material you select and have permission to process. The PowerShell example uses a 30-day grant. Choose an expiry with a UTC offset.
