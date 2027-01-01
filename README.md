@@ -22,11 +22,12 @@ Source adapters read selected public sources under the owner's confirmed process
 Use Git and Python 3.12. Run from the repository root.
 
 ```shell
-python -m unittest discover -s tests -p test_public.py
-python tools/check_public.py
-python tools/check_public.py --history
+python -m unittest discover -s tests -p "test_public[._]*py"
+python tools/check_public.py --release
 python tools/check_cases.py fixtures/demo.jsonl
 ```
+
+Use a full clone for release. For [daily checks](CONTRIBUTING.md) against a confirmed published ancestor, run `python -m tools.check_daily origin/main` from the repository root.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the UI workflow and [SECURITY.md](SECURITY.md) for reporting a security issue.
 The [evaluation rubric](docs/evaluation/rubric.md) describes the cases and how they are scored.

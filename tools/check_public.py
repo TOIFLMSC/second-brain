@@ -4,7 +4,7 @@ import argparse
 import posixpath
 import re
 import subprocess
-from functools import lru_cache
+from contextlib import contextmanager
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -37,34 +37,55 @@ MARKDOWN_LINKS = re.compile(
 
 def git(*args):
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True,
+        ["git", "--no-replace-objects", *args], check=True, capture_output=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
 
 
-@lru_cache(maxsize=512)
-def read_blob(oid):
-    # The same immutable blob occurs in many trees. Check each path and link separately.
-    return git("cat-file", "blob", oid)
+@contextmanager
+def batch():
+    with subprocess.Popen(
+        ["git", "--no-replace-objects", "cat-file", "--batch"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        yield process
+        process.stdin.close()
+        if process.stdout.read(1) or process.wait():
+            raise ValueError("invalid Git batch completion")
+
+
+def read_object(process, oid, kind):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        raise ValueError("invalid Git object ID")
+    request = oid.encode("ascii")
+    process.stdin.write(request + b"\n")
+    process.stdin.flush()
+    header = process.stdout.readline(128)
+    prefix = request + b" " + kind + b" "
+    size = header.removeprefix(prefix)
+    if not header.startswith(prefix) or not re.fullmatch(rb"[0-9]+\n", size):
+        raise ValueError("invalid Git batch header")
+    length = int(size)
+    data = process.stdout.read(length)
+    if len(data) != length or process.stdout.read(1) != b"\n":
+        raise ValueError("invalid Git batch body")
+    return data
 
 
 def possible_secret(data):
     return any(pattern.search(data) for pattern in SECRET_PATTERNS)
 
 
-def entries(commit=None):
-    if commit:
-        raw = git("ls-tree", "-rz", commit)
-    else:
-        raw = git("ls-files", "--stage", "-z")
+def entries(raw, *, index):
     for row in raw.split(b"\0"):
         if not row:
             continue
         meta, name = row.split(b"\t", 1)
         parts = meta.decode("ascii").split()
         mode = parts[0]
-        oid = parts[-1] if commit else parts[1]
-        if not commit and parts[2] != "0":
+        oid = parts[1] if index else parts[-1]
+        if index and parts[2] != "0":
             raise ValueError("unmerged Git index")
         yield name.decode("utf-8"), mode, oid
 
@@ -96,8 +117,8 @@ def bad_link(path, link, names):
     )
 
 
-def check_tree(commit=None, *, check_links=True):
-    files = list(entries(commit))
+def check_tree(process, secrets, links, raw, *, index, check_links=True):
+    files = list(entries(raw, index=index))
     names = {path for path, _, _ in files}
     for path, mode, oid in files:
         # A suspicious filename can itself contain a secret.
@@ -107,44 +128,58 @@ def check_tree(commit=None, *, check_links=True):
         if forbidden(path, mode):
             yield f"forbidden path {path!r}"
             continue
-        data = read_blob(oid)
-        if possible_secret(data):
+        markdown = check_links and path.lower().endswith(".md")
+        # Cache only the verdict and link targets. Their meaning depends on the tree.
+        if oid not in secrets or (markdown and oid not in links):
+            data = read_object(process, oid, b"blob")
+            if oid not in secrets:
+                secrets[oid] = possible_secret(data)
+            if markdown:
+                links[oid] = [
+                    match.group(1) or match.group(2)
+                    for match in MARKDOWN_LINKS.finditer(data.decode("utf-8"))
+                ]
+            del data
+        if secrets[oid]:
             yield f"possible secret in {path!r}"
-        if check_links and path.lower().endswith(".md"):
-            for match in MARKDOWN_LINKS.finditer(data.decode("utf-8")):
-                if bad_link(path, match.group(1) or match.group(2), names):
+        if markdown:
+            for link in links[oid]:
+                if bad_link(path, link, names):
                     yield f"invalid relative link in {path!r}"
 
 
-def outgoing_commits(since):
+def outgoing_commits(tip, since):
     if since:
         base = git("rev-parse", "--verify", "--end-of-options", since + "^{commit}")
-        git("merge-base", "--is-ancestor", base.decode().strip(), "HEAD")
-        return git("rev-list", "HEAD", "^" + base.decode().strip()).decode().split()
-    return git("rev-list", "HEAD").decode().split()
+        git("merge-base", "--is-ancestor", base.decode().strip(), tip)
+        return git("rev-list", tip, "^" + base.decode().strip()).decode().split()
+    return git("rev-list", tip).decode().split()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--history", action="store_true", help="check commits on HEAD")
-    parser.add_argument("--since", help="exclude a published ancestor from history")
-    args = parser.parse_args()
-    if args.since and not args.history:
-        parser.error("--since requires --history")
+def scan(tip: str | None, commits: list[str], index: bytes | None, *, verify=False) -> int:
+    """Check the supplied snapshot. Callers managing their own snapshot verify it separately."""
     try:
-        if args.history:
-            tip = git("rev-parse", "HEAD").decode().strip()
-            problems = []
-            for commit in outgoing_commits(args.since):
-                if possible_secret(git("cat-file", "commit", commit)):
+        problems = []
+        secrets, links = {}, {}
+        with batch() as process:
+            if index is not None:
+                problems.extend(check_tree(process, secrets, links, index, index=True))
+            for commit in commits:
+                if possible_secret(read_object(process, commit, b"commit")):
                     problems.append(f"{commit[:12]} possible secret in commit metadata")
+                tree = git("ls-tree", "-rz", commit)
                 problems.extend(
                     f"{commit[:12]} {problem}"
-                    for problem in check_tree(commit, check_links=commit == tip)
+                    for problem in check_tree(
+                        process, secrets, links, tree, index=False, check_links=commit == tip
+                    )
                 )
-        else:
-            problems = list(check_tree())
-    except (subprocess.CalledProcessError, ValueError):
+        if verify:
+            if index is not None and git("ls-files", "--stage", "-z") != index:
+                raise ValueError("Git index changed during check")
+            if tip is not None and git("rev-parse", "--verify", "HEAD").decode().strip() != tip:
+                raise ValueError("HEAD changed during check")
+    except (subprocess.CalledProcessError, OSError, OverflowError, ValueError):
         print("Public check could not read the Git index or requested history.")
         return 2
     if problems:
@@ -152,6 +187,34 @@ def main():
         return 1
     print("Public check passed.")
     return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--history", action="store_true", help="check commits on HEAD")
+    modes.add_argument("--release", action="store_true", help="check index and full history")
+    modes.add_argument("--daily", metavar="PUBLISHED_ANCESTOR",
+                       help="check index and history since a published ancestor")
+    parser.add_argument("--since", help="exclude a published ancestor from history")
+    args = parser.parse_args(argv)
+    if args.since is not None and not args.history:
+        parser.error("--since requires --history")
+    if args.daily == "":
+        parser.error("--daily requires a published ancestor")
+    try:
+        tip = None
+        commits = []
+        if args.history or args.release or args.daily:
+            tip = git("rev-parse", "--verify", "HEAD").decode().strip()
+            if args.release and git("rev-parse", "--is-shallow-repository").strip() != b"false":
+                raise ValueError("incomplete Git history")
+            commits = outgoing_commits(tip, args.daily or args.since)
+        index = None if args.history else git("ls-files", "--stage", "-z")
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        print("Public check could not read the Git index or requested history.")
+        return 2
+    return scan(tip, commits, index, verify=True)
 
 
 if __name__ == "__main__":
