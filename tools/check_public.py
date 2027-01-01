@@ -4,6 +4,7 @@ import argparse
 import posixpath
 import re
 import subprocess
+from functools import lru_cache
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -35,8 +36,15 @@ MARKDOWN_LINKS = re.compile(
 
 def git(*args):
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True
+        ["git", *args], check=True, capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
+
+
+@lru_cache(maxsize=512)
+def read_blob(oid):
+    # The same immutable blob occurs in many trees. Check each path and link separately.
+    return git("cat-file", "blob", oid)
 
 
 def possible_secret(data):
@@ -98,7 +106,7 @@ def check_tree(commit=None, *, check_links=True):
         if forbidden(path, mode):
             yield f"forbidden path {path!r}"
             continue
-        data = git("cat-file", "blob", oid)
+        data = read_blob(oid)
         if possible_secret(data):
             yield f"possible secret in {path!r}"
         if check_links and path.lower().endswith(".md"):

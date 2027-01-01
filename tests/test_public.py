@@ -3,9 +3,23 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from tools import check_public
 
 CHECKER = Path(__file__).resolve().parents[1] / "tools" / "check_public.py"
 MARKER = "SECOND_BRAIN_" + "FAKE_SECRET"
+
+
+class GitProcessTest(unittest.TestCase):
+    def test_git_is_windowless_and_keeps_captured_output(self):
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b"fixture"
+            self.assertEqual(check_public.git("rev-list", "HEAD"), b"fixture")
+            run.assert_called_once_with(
+                ["git", "rev-list", "HEAD"], check=True, capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
 
 
 class PublicCheckTest(unittest.TestCase):
