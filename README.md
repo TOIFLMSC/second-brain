@@ -89,6 +89,8 @@ Open [the local Web interface](http://127.0.0.1:5173) and sign in with the owner
 
 For a local Codex installation, you can [discover new projects automatically](docs/operations/codex-discovery.md) and review their drafts in Projects.
 
+For already enrolled projects, [shared memory on Windows](docs/operations/shared-memory.md) explains the optional local MCP service, private client profiles and stdio rollback.
+
 ### Enable manual captures
 
 After initializing the owner and journal, use the local maintenance shell to authorize the manual source for material you select and have permission to process. The PowerShell example uses a 30-day grant. Choose an expiry with a UTC offset.

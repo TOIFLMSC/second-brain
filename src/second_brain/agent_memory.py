@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -97,15 +98,67 @@ class Episode:
 
 @contextmanager
 def connection(db: Path, *, create: bool = False) -> Iterator[sqlite3.Connection]:
+    with closing(open_connection(db, create=create)) as conn, conn:
+        yield conn
+
+
+def open_connection(db: Path, *, create: bool = False, shared: bool = False) -> sqlite3.Connection:
     uri = db.absolute().as_uri() + ("?mode=rwc" if create else "?mode=rw")
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+    conn = sqlite3.connect(uri, uri=True, timeout=5, check_same_thread=not shared)
+    try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA secure_delete=ON")
         if create:
             conn.executescript(SCHEMA)
-        with conn:
-            yield conn
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+class ConnectionPool:
+    """One idle connection per memory database. Never share a live transaction."""
+
+    def __init__(self, db: Path):
+        self.db = db
+        self.lock = threading.Lock()
+        self.idle: tuple[sqlite3.Connection, tuple[int, int, int], float] | None = None
+
+    def identity(self) -> tuple[int, int, int]:
+        stat = self.db.stat()
+        return stat.st_dev, stat.st_ino, stat.st_birthtime_ns if hasattr(stat, "st_birthtime_ns") else 0
+
+    def expire(self, *, close: bool = False) -> None:
+        with self.lock:
+            if self.idle and (close or time.monotonic() >= self.idle[2]):
+                self.idle[0].close()
+                self.idle = None
+
+    @contextmanager
+    def checkout(self) -> Iterator[sqlite3.Connection]:
+        identity = self.identity()
+        with self.lock:
+            idle, self.idle = self.idle, None
+        if idle and (idle[1] != identity or idle[2] <= time.monotonic()):
+            idle[0].close()
+            idle = None
+        conn = idle[0] if idle else open_connection(self.db, shared=True)
+        try:
+            with conn:
+                if self.identity() != identity:
+                    raise ValueError("Changed database")
+                yield conn
+                if self.identity() != identity:
+                    raise ValueError("Changed database")
+        except BaseException:
+            conn.close()
+            raise
+        with self.lock:
+            if self.idle is None and identity[1]:
+                self.idle = conn, identity, time.monotonic() + 30
+            else:
+                conn.close()
 
 
 def bind(db: Path, project: str, root: Path, account: str) -> None:
@@ -130,7 +183,10 @@ def bind(db: Path, project: str, root: Path, account: str) -> None:
 
 
 class Memory:
-    def __init__(self, db: Path, root: Path):
+    def __init__(self, db: Path, root: Path, *, pool: ConnectionPool | None = None):
+        if pool is not None and pool.db != db:
+            raise ValueError("Wrong database pool")
+        self.pool = pool
         self.db, self.root = db, canonical(root)
         with connection(db) as c:
             row = c.execute("SELECT * FROM scope WHERE root=?", (str(root),)).fetchone()
@@ -139,14 +195,17 @@ class Memory:
             self.project, self.account, self.grant = row["id"], row["account"], row["grant_id"]
 
     @contextmanager
-    def access(self, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def access(self, write: bool = False, *,
+               before_commit: Callable[[], None] | None = None) -> Iterator[sqlite3.Connection]:
         canonical(self.root)
-        with connection(self.db) as c:
+        with (self.pool.checkout() if self.pool else connection(self.db)) as c:
             c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             if not c.execute("SELECT 1 FROM scope WHERE id=? AND root=? AND account=? AND grant_id=?",
                              (self.project, str(self.root), self.account, self.grant)).fetchone():
                 raise ValueError("Revoked scope")
             yield c
+            if before_commit:
+                before_commit()
 
     def purge(self) -> None:
         with self.access(True) as c:
@@ -197,9 +256,10 @@ class Memory:
             synced = c.execute("SELECT synced FROM scope WHERE id=?", (self.project,)).fetchone()[0]
             return not 0 <= time.time() - synced < seconds
 
-    def replace_history(self, episodes: list[Episode], base: int, *, began: int | None = None) -> None:
+    def replace_history(self, episodes: list[Episode], base: int, *, began: int | None = None,
+                        before_commit: Callable[[], None] | None = None) -> None:
         """Commit only a complete, account-checked snapshot. Do not resurrect a withdrawal."""
-        with self.access(True) as c:
+        with self.access(True, before_commit=before_commit) as c:
             now = int(time.time())
             if "scan_started" not in {row["name"] for row in c.execute("PRAGMA table_info(scope)")}:
                 c.execute("ALTER TABLE scope ADD COLUMN scan_started INTEGER NOT NULL DEFAULT 0")
@@ -238,11 +298,12 @@ class Memory:
             return False
 
     def checkpoint(self, task: str, text: str, ref: str, revision: int, base: int,
-                   thread: str, turn: str | None) -> int:
+                   thread: str, turn: str | None, *,
+                   before_commit: Callable[[], None] | None = None) -> int:
         if not KEY.fullmatch(task) or not ref.startswith("note-"):
             raise ValueError("Invalid task or evidence")
         provenance = str(UUID(thread)) + (f"/{UUID(turn)}" if turn is not None else "")
-        with self.access(True) as c:
+        with self.access(True, before_commit=before_commit) as c:
             target = self._row(c, ref)
             if (not target or target["rev"] != revision
                     or not self._valid(c, target, int(time.time()))):

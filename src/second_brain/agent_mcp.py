@@ -6,12 +6,14 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import EllipsisType
 from typing import Any
 
 from second_brain.agent_memory import Memory
 from second_brain.agent_sync import identity, permitted, snapshot, writer_thread
-from second_brain.codex_projects import CodexDiscovery, catalog, codex_session
+from second_brain.codex_projects import CodexDiscovery, Request, catalog, codex_session
 
 
 def tool(name: str, description: str, fields: dict[str, dict], *, write: bool = False) -> dict:
@@ -55,7 +57,8 @@ class Server:
                              self.memory.root, self.memory.project, allow_child=allow_child)
         return True
 
-    def call(self, name: str, args: dict, writer: tuple[str, str | None] | None = None) -> Any:
+    @staticmethod
+    def validate(name: str, args: dict) -> None:
         schema = next((t["inputSchema"]["properties"] for t in TOOLS if t["name"] == name), None)
         if not schema or not isinstance(args, dict) or schema.keys() != args.keys():
             raise ValueError("Invalid tool or fields")
@@ -64,8 +67,14 @@ class Server:
             if spec["type"] == "string":
                 if not isinstance(v, str) or not 1 <= len(v) <= 300:
                     raise ValueError("Invalid string")
+                if "enum" in spec and v not in spec["enum"]:
+                    raise ValueError("Invalid option")
             elif type(v) is not int or v < spec["minimum"]:
                 raise ValueError("Invalid revision")
+
+    def call(self, name: str, args: dict, writer: tuple[str, str | None] | None = None, *,
+             before_commit: Callable[[], None] | None = None) -> Any:
+        self.validate(name, args)
         if name == "memory_search":
             return self.memory.search(args["query"], mode=args["mode"], allowed=self.allowed)
         if name == "memory_get":
@@ -74,10 +83,12 @@ class Server:
         if not writer or not permitted(self.state, writer[0], self.memory.root, self.memory.project):
             raise ValueError("Invalid writer")
         return {"ref": "task-"+args["task"],
-                "rev": self.memory.checkpoint(**args, thread=writer[0], turn=writer[1])}
+                "rev": self.memory.checkpoint(**args, thread=writer[0], turn=writer[1],
+                                              before_commit=before_commit)}
 
     def dispatch(self, frame: dict, *, account: str | None = None,
-                 writer: tuple[str, str | None] | None = None) -> dict | None:
+                 writer: tuple[str, str | None] | None = None,
+                 before_commit: Callable[[], None] | None = None) -> dict | None:
         if "id" not in frame:
             return None
         response: dict = {"jsonrpc": "2.0", "id": frame["id"]}
@@ -102,7 +113,8 @@ class Server:
             try:
                 if not account or account != self.memory.account:
                     raise ValueError("Unverified account")
-                value = self.call(params["name"], params["arguments"], writer)
+                value = self.call(params["name"], params["arguments"], writer,
+                                  before_commit=before_commit)
                 result = json.dumps(value, ensure_ascii=False)
                 failed = False
             except (KeyError, OSError, ValueError, TypeError, sqlite3.Error, RuntimeError):
@@ -114,46 +126,67 @@ class Server:
         return response
 
 
-async def live(server: Server, frame: dict, executable: Path) -> dict | None:
+async def live(server: Server, frame: dict, executable: Path, *, tid: str | None | EllipsisType = ...,
+               rpc: Request | None = None, check: Callable[[], None] | None = None) -> dict | None:
     """Never let tool input choose the account, origin thread or origin turn."""
-    if frame.get("method") == "tools/call" and server.ready:
-        config = CodexDiscovery(executable, server.memory.root.parent, {})
-        try:
-            async with codex_session(config, timeout=110) as rpc:
-                account = await identity(rpc)
-                if account != server.memory.account:
-                    raise ValueError("Changed account")
-                projects = await catalog(rpc, config)
-                project, = [p for p in projects if server.memory.root in p.roots]
-                if project.id != server.memory.project or len(project.roots) != 1:
-                    raise ValueError("Changed project")
-                params = frame.get("params") or {}
-                tid = os.environ.get("CODEX_THREAD_ID")
-                writer = None
-                if tid:
-                    if not permitted(server.state, tid, server.memory.root, server.memory.project):
-                        raise ValueError("Unavailable thread")
-                    # A sibling app-server sees a running Desktop turn as interrupted.
-                    # Attribute only to the verified thread, never infer a turn from recency.
-                    if (params.get("name") == "memory_checkpoint"
-                            and await writer_thread(rpc, server.memory, tid)
-                            and await identity(rpc) == account):
-                        writer = (tid, None)
-                args = params.get("arguments") or {}
-                history = ((params.get("name") == "memory_search" and args.get("mode") == "history")
-                           or (params.get("name") == "memory_get"
-                               and str(args.get("ref")).startswith("turn-")))
-                if history and server.memory.refresh_due():
-                    base = server.memory.generation()
-                    began = int(time.time())
-                    rows, _ = await snapshot(rpc, server.memory, server.state)
-                    if await identity(rpc) != account:
-                        raise ValueError("Account changed")
-                    server.memory.replace_history(rows, base, began=began)
-                return server.dispatch(frame, account=account, writer=writer)
-        except (OSError, TimeoutError, TypeError, ValueError, KeyError, sqlite3.Error, AttributeError):
-            pass
-    return server.dispatch(frame)
+    if frame.get("method") != "tools/call" or not server.ready or "id" not in frame:
+        return server.dispatch(frame)
+    config = CodexDiscovery(executable, server.memory.root.parent, {})
+    if tid is ...:
+        tid = os.environ.get("CODEX_THREAD_ID")
+    if rpc is not None:
+        return await _verified(server, frame, config, rpc, tid, check)
+    try:
+        async with codex_session(config, timeout=110) as connection:
+            return await _verified(server, frame, config, connection, tid, check)
+    except (OSError, TimeoutError, TypeError, ValueError, KeyError, sqlite3.Error, AttributeError):
+        return server.dispatch(frame)
+
+
+async def _verified(server: Server, frame: dict, config: CodexDiscovery, rpc: Request,
+                    tid: str | None, check: Callable[[], None] | None) -> dict | None:
+    memory = server.memory
+    params = frame["params"]
+    name, args = params["name"], params["arguments"]
+    server.validate(name, args)
+
+    def verify_thread() -> None:
+        if tid and not permitted(server.state, tid, memory.root, memory.project):
+            raise ValueError("Unavailable thread")
+        if check:
+            check()
+
+    account = await identity(rpc)
+    if account != memory.account:
+        raise ValueError("Changed account")
+    projects = await catalog(rpc, config)
+    project, = [p for p in projects if memory.root in p.roots]
+    if project.id != memory.project or len(project.roots) != 1:
+        raise ValueError("Changed project")
+    await asyncio.to_thread(verify_thread)
+    writer = None
+    # A sibling app-server sees a running Desktop turn as interrupted.
+    # Attribute only to the verified thread, never infer a turn from recency.
+    if (name == "memory_checkpoint" and tid and await writer_thread(rpc, memory, tid)
+            and await identity(rpc) == account):
+        writer = (tid, None)
+    if needs_history(name, args) and await asyncio.to_thread(memory.refresh_due):
+        base = await asyncio.to_thread(memory.generation)
+        began = int(time.time())
+        rows, _ = await snapshot(rpc, memory, server.state)
+        if await identity(rpc) != account:
+            raise ValueError("Account changed")
+        await asyncio.to_thread(memory.replace_history, rows, base, began=began,
+                                before_commit=verify_thread)
+    result = await asyncio.to_thread(server.dispatch, frame, account=account, writer=writer,
+                                     before_commit=verify_thread)
+    await asyncio.to_thread(verify_thread)
+    return result
+
+
+def needs_history(name: str, args: dict) -> bool:
+    return ((name == "memory_search" and args["mode"] == "history")
+            or (name == "memory_get" and args["ref"].startswith("turn-")))
 
 
 def main() -> None:
