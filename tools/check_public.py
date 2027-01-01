@@ -4,6 +4,7 @@ import argparse
 import posixpath
 import re
 import subprocess
+from functools import lru_cache
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -18,6 +19,7 @@ SECRET_PATTERNS = (
     re.compile(rb"second-brain/telegram-session/v1\x00"),
     re.compile(rb"second-brain/restore-proof/v1\x00"),
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(rb'(?i)"token"\s*:\s*"[a-f0-9]{64}"'),
     re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(rb"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"),
     re.compile(rb"(?<!\d)\d{7,15}:[A-Za-z0-9_-]{32,}(?![\w-])"),
@@ -35,8 +37,15 @@ MARKDOWN_LINKS = re.compile(
 
 def git(*args):
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True
+        ["git", *args], check=True, capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
+
+
+@lru_cache(maxsize=512)
+def read_blob(oid):
+    # The same immutable blob occurs in many trees. Check each path and link separately.
+    return git("cat-file", "blob", oid)
 
 
 def possible_secret(data):
@@ -98,7 +107,7 @@ def check_tree(commit=None, *, check_links=True):
         if forbidden(path, mode):
             yield f"forbidden path {path!r}"
             continue
-        data = git("cat-file", "blob", oid)
+        data = read_blob(oid)
         if possible_secret(data):
             yield f"possible secret in {path!r}"
         if check_links and path.lower().endswith(".md"):

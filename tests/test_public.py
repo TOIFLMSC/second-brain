@@ -1,11 +1,26 @@
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from tools import check_public
 
 CHECKER = Path(__file__).resolve().parents[1] / "tools" / "check_public.py"
 MARKER = "SECOND_BRAIN_" + "FAKE_SECRET"
+
+
+class GitProcessTest(unittest.TestCase):
+    def test_git_is_windowless_and_keeps_captured_output(self):
+        with patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b"fixture"
+            self.assertEqual(check_public.git("rev-list", "HEAD"), b"fixture")
+            run.assert_called_once_with(
+                ["git", "rev-list", "HEAD"], check=True, capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
 
 
 class PublicCheckTest(unittest.TestCase):
@@ -18,7 +33,9 @@ class PublicCheckTest(unittest.TestCase):
         self.git("config", "user.email", "fixture@users.noreply.github.com")
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root)
+        return subprocess.check_output(
+            ["git", *args], cwd=self.root, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
 
     def stage(self, path, body="sample\n"):
         file = self.root / path
@@ -33,7 +50,28 @@ class PublicCheckTest(unittest.TestCase):
             check=False,
             capture_output=True,
             encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+
+    def test_renamed_memory_profiles_block_index_and_outgoing_history(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        client = {"token": "db" * 32, "port": 18443, "root": "/example", "write": False}
+        for i, profile in enumerate((client, {"bindings": [client]})):
+            path = f"example-{i}.txt"
+            self.stage(path, json.dumps(profile, indent=2))
+            result = self.check()
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(client["token"], result.stdout + result.stderr)
+            self.git("commit", "-qm", "Add test fixture")
+            self.git("rm", "--quiet", path)
+            self.git("commit", "-qm", "Remove test fixture")
+        self.assertEqual(self.check().returncode, 0)
+        result = self.check("--history", "--since", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("possible secret in 'example-"), 2)
+        self.assertNotIn(client["token"], result.stdout + result.stderr)
 
     def test_public_example_is_allowed(self):
         self.stage(".env.example", "BOT_TOKEN=\nPASSWORD=\nPUBLIC=true\n")
