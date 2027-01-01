@@ -127,7 +127,7 @@ class ConnectionPool:
 
     def identity(self) -> tuple[int, int, int]:
         stat = self.db.stat()
-        return stat.st_dev, stat.st_ino, stat.st_birthtime_ns if hasattr(stat, "st_birthtime_ns") else 0
+        return stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", 0)
 
     def expire(self, *, close: bool = False) -> None:
         with self.lock:
