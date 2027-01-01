@@ -43,7 +43,7 @@ def local(tmp_path):
     tls.load_cert_chain(cert, key)
     state = SimpleNamespace(events=[], session=None, config=tmp_path / "client.json",
                             thread=THREAD, results=[], ready_status=202, started=threading.Event(),
-                            cancelled=threading.Event(), errors=[])
+                            cancelled=threading.Event(), cancel_id=2, errors=[])
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -89,7 +89,7 @@ def local(tmp_path):
                 status = state.ready_status
                 state.ready_status = 202
             elif method == "notifications/cancelled":
-                if frame["params"]["requestId"] != 2:
+                if frame["params"]["requestId"] != state.cancel_id:
                     state.errors.append("wrong cancellation ID")
                 state.cancelled.set()
                 status = 202
@@ -175,7 +175,7 @@ def pipes(local, thread=THREAD):
 @pytest.mark.parametrize(("write", "thread"), [(True, THREAD), (True, ""), (False, THREAD)])
 def test_stdio(local, write, thread):
     local.cfg["write"] = write
-    local.thread = thread if write and thread else None
+    local.thread = thread or None
     local.config.write_text(json.dumps(local.cfg), encoding="utf8")
     with pipes(local, thread) as process:
         for data in (b"invalid\n", b"x" * (bridge.MAX_BODY + 1) + b"\n"):
@@ -197,6 +197,18 @@ def test_expired_session_and_uncertain_write(local):
     start = ["initialize", "notifications/initialized"]
     assert local.events == (start + ["tools/call"] + start + ["tools/call", "tools/call"]
                             + start + ["tools/call", "DELETE"] + start + ["ping", "DELETE"])
+
+
+def test_read_only_context_rejection_is_not_retried(local):
+    local.cfg["write"] = False
+    local.config.write_text(json.dumps(local.cfg), encoding="utf8")
+    local.results = [403]
+    args = {**GET["params"]["arguments"], "thread": "fake", "account": "other", "root": "other"}
+    spoof = {**GET, "params": {**GET["params"], "arguments": args}}
+    with pipes(local) as process:
+        assert "error" in exchange(process, spoof)
+    # The fixture also verifies the original thread header on all four requests.
+    assert local.events == ["initialize", "notifications/initialized", "tools/call", "DELETE"]
 
 
 @pytest.mark.parametrize("status", [404, 503])
@@ -251,6 +263,61 @@ def test_deadline(local, monkeypatch):
     assert "result" in client.handle(bridge.Call({"jsonrpc": "2.0", **PING}))
     client.close()
     assert local.events.count("tools/call") == 1
+
+
+def test_deadline_includes_queue_wait(local, monkeypatch):
+    monkeypatch.chdir(local.cfg["root"])
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    client = bridge.Bridge(str(local.config))
+    for frame in (INIT, READY):
+        client.handle(bridge.Call({"jsonrpc": "2.0", **frame}))
+    monkeypatch.setattr(bridge, "CALL_TIMEOUT", 0.25)
+    now = 0.0
+    monkeypatch.setattr(bridge, "monotonic", lambda: now)
+    local.cancel_id = PING["id"]
+    calls = [bridge.Call({"jsonrpc": "2.0", **frame}) for frame in (GET, PING, WRITE)]
+    send = client.send
+
+    def slow_read(frame, call=None):
+        nonlocal now
+        reply = send(frame, call)
+        now += 0.17
+        return reply
+
+    monkeypatch.setattr(client, "send", slow_read)
+    assert "result" in client.handle(calls[0])
+    assert "error" in client.handle(calls[1])
+    assert "error" in client.handle(calls[2])
+    assert calls[2].timed_out
+    client.close()
+    assert local.events == ["initialize", "notifications/initialized", "tools/call", "ping", "DELETE"]
+
+
+@pytest.mark.parametrize("stop", ["cancel", "eof"])
+def test_interrupt_with_full_queue(local, stop):
+    local.results = ["block"]
+    with pipes(local) as process:
+        process.stdin.write(encode(WRITE))
+        process.stdin.flush()
+        assert local.started.wait(3)
+        for rid in range(100, 140):
+            process.stdin.write(encode({**PING, "id": rid}))
+        if stop == "cancel":
+            process.stdin.write(encode({"method": "notifications/cancelled",
+                                        "params": {"requestId": WRITE["id"]}}))
+            process.stdin.flush()
+        else:
+            process.stdin.close()
+        assert local.cancelled.wait(2)
+        if stop == "cancel":
+            replies = [json.loads(process.stdout.readline()) for _ in range(40)]
+            assert sorted(reply["id"] for reply in replies) == list(range(100, 140))
+            assert any("error" in reply for reply in replies)
+        else:
+            assert all("error" in json.loads(line) for line in process.stdout)
+            assert process.wait(timeout=3) == 0
+    assert local.events.count("tools/call") == 1
+    assert "notifications/cancelled" in local.events
 
 
 def test_refuses_invalid_config(local, tmp_path):

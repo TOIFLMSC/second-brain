@@ -8,6 +8,7 @@ import secrets
 import socket
 import ssl
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -32,6 +33,7 @@ MAX_CONNECTIONS = 64
 MAX_SESSIONS = 256
 MAX_CALLS = 32
 MAX_SESSION_CALLS = 8
+MAX_PIPE_CALLS = 8
 SESSION_TTL = 1800
 CALL_TIMEOUT = 110
 IO_TIMEOUT = 5
@@ -112,10 +114,12 @@ class Job:
     frame: dict
     tid: str | None
     done: asyncio.Future[dict | None]
+    deadline: float
+    stopped: threading.Event = field(default_factory=threading.Event)
     worker: asyncio.Task | None = None
 
     def check(self) -> None:
-        if self.done.cancelled():
+        if self.stopped.is_set() or time.monotonic() >= self.deadline:
             raise ValueError("Cancelled")
 
 
@@ -134,12 +138,14 @@ class Batch:
             self.workers.add(asyncio.create_task(self.run()))
 
     async def submit(self, server: Server, frame: dict, tid: str | None) -> dict | None:
-        job = Job(server, frame, tid, asyncio.get_running_loop().create_future())
+        job = Job(server, frame, tid, asyncio.get_running_loop().create_future(),
+                  time.monotonic() + CALL_TIMEOUT)
         self.pending.append(job)
         self.start()
         try:
             return await job.done
         except asyncio.CancelledError:
+            job.stopped.set()
             if job.worker:
                 job.worker.cancel()
             elif job in self.pending:
@@ -155,20 +161,28 @@ class Batch:
                 job.worker = worker
                 config = CodexDiscovery(self.executable, job.server.memory.root.parent, {})
                 try:
-                    async with codex_session(config, timeout=CALL_TIMEOUT) as rpc:
-                        for index in range(8):
+                    # The outer timeout bounds the pipe. Each call has its own deadline,
+                    # including time spent in the queue, enforced by handle and Job.check.
+                    async with codex_session(config, timeout=MAX_PIPE_CALLS * CALL_TIMEOUT) as rpc:
+                        for index in range(MAX_PIPE_CALLS):
                             if not job.done.cancelled():
-                                result = await live(job.server, job.frame, self.executable,
-                                                    tid=job.tid, rpc=rpc, check=job.check)
+                                try:
+                                    result = await live(job.server, job.frame, self.executable,
+                                                        tid=job.tid, rpc=rpc, check=job.check)
+                                except BaseException:
+                                    # A cancelled to_thread can still be inside a SQLite transaction.
+                                    job.stopped.set()
+                                    raise
                                 if not job.done.done():
                                     job.done.set_result(result)
                             job.worker = None
-                            if index == 7 or not self.pending:
+                            if index == MAX_PIPE_CALLS - 1 or not self.pending:
                                 break
                             job = self.pending.popleft()
                             job.worker = worker
                 except Exception:  # noqa: BLE001 - never forward child errors or tool data
                     # A failed exchange may leave unread replies. Discard the whole pipe.
+                    job.stopped.set()
                     if not job.done.done():
                         job.done.set_result(job.server.dispatch(job.frame))
                 finally:
@@ -240,7 +254,7 @@ class Service:
         if not binding:
             raise Invalid(401)
         tid = headers.get(THREAD)
-        if tid is not None and (not binding.write or str(UUID(tid)) != tid):
+        if tid is not None and str(UUID(tid)) != tid:
             raise Invalid(403)
         return binding, tid
 
@@ -317,7 +331,7 @@ class Service:
             session.server.validate(name, args)
         except (KeyError, TypeError, ValueError):
             return 200, session.server.dispatch(frame), None
-        if name == "memory_checkpoint" and tid is None:
+        if name == "memory_checkpoint" and (not binding.write or tid is None):
             return 200, session.server.dispatch(frame), None
         if self.calls >= MAX_CALLS or len(session.active) >= MAX_SESSION_CALLS:
             raise Invalid(429)

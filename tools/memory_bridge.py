@@ -8,6 +8,8 @@ import socket
 import ssl
 import sys
 import threading
+from functools import partial
+from time import monotonic
 
 HOST = "127.0.0.1"
 MAX_BODY = 256 * 1024
@@ -55,13 +57,22 @@ def safe_to_repeat(frame):
             and frame.get("params", {}).get("name") in ("memory_get", "memory_search"))
 
 
+def failure(frame):
+    if "id" in frame:
+        return {"jsonrpc": "2.0", "id": frame["id"], "error": {
+            "code": -32000, "message": "Memory request failed. Check service and session."}}
+
+
 class Call:
     """The reader or deadline may interrupt a blocked TLS read on the worker."""
 
     def __init__(self, frame):
         self.frame = frame
+        self.deadline = monotonic() + CALL_TIMEOUT
         self.lock = threading.Lock()
         self.socket = None
+        self.notify = None
+        self.notification = None
         self.cancelled = self.timed_out = False
 
     def interrupt(self, timeout=False):
@@ -71,20 +82,31 @@ class Call:
             else:
                 self.cancelled = True
             if self.socket is not None:
+                # On Windows shutdown alone may not wake an SSL read in select().
+                if self.notify is not None and self.notification is None:
+                    self.notification = threading.Thread(target=self.notify, daemon=True)
+                    self.notification.start()
                 try:
                     self.socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
-    def attach(self, sock):
+    def attach(self, sock, notify=None):
         with self.lock:
             if self.cancelled or self.timed_out:
                 raise OSError
+            remaining = self.deadline - monotonic()
+            if remaining <= 0:
+                self.timed_out = True
+                raise TimeoutError
+            sock.settimeout(remaining)
             self.socket = sock
+            self.notify = notify
 
     def detach(self):
         with self.lock:
             self.socket = None
+            self.notify = None
 
 
 class Bridge:
@@ -102,7 +124,7 @@ class Bridge:
         self.headers = {"Authorization": "Bearer " + cfg["token"],
                         "Accept": "application/json, text/event-stream",
                         "Content-Type": "application/json", "Connection": "close"}
-        tid = os.environ.get("CODEX_THREAD_ID") if cfg["write"] else None
+        tid = os.environ.get("CODEX_THREAD_ID")
         if tid:
             if not re.fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tid):
                 raise ValueError
@@ -133,16 +155,19 @@ class Bridge:
             cert = sock.getpeercert()
             if not cert or cert["issuer"] != cert["subject"]:
                 raise ValueError
-            if call is not None:
-                call.attach(sock)
-                sock.settimeout(CALL_TIMEOUT)
             body = json.dumps(frame, ensure_ascii=False).encode() if frame is not None else None
             if body and len(body) > MAX_BODY:
                 raise ValueError
+            if call is not None:
+                notify = None
+                if self.session and "id" in frame:
+                    notify = partial(self.notify_cancel, frame["id"])
+                call.attach(sock, notify)
             conn.request("POST" if frame is not None else "DELETE", "/mcp", body, headers)
             with conn.getresponse() as response:
                 if response.status == 404 and self.session:
-                    self.session = None
+                    if frame is None or frame["method"] != "notifications/cancelled":
+                        self.session = None
                     return None
                 if frame is None or "id" not in frame:
                     if response.status != (204 if frame is None else 202):
@@ -168,10 +193,21 @@ class Bridge:
                         raise ValueError
                     self.version = version
                 return reply
+        except TimeoutError:
+            if call is not None:
+                call.interrupt(timeout=True)
+            raise
         finally:
             if call is not None:
                 call.detach()
             conn.close()
+
+    def notify_cancel(self, rid):
+        try:
+            self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                       "params": {"requestId": rid}})
+        except FAILURES:
+            pass
 
     def close(self):
         if self.session:
@@ -217,25 +253,26 @@ class Bridge:
 
     def handle(self, call):
         frame = call.frame
-        timer = threading.Timer(CALL_TIMEOUT, call.interrupt, kwargs={"timeout": True})
+        remaining = call.deadline - monotonic()
+        if remaining <= 0:
+            call.timed_out = True
+            return failure(frame)
+        timer = threading.Timer(remaining, call.interrupt, kwargs={"timeout": True})
         timer.daemon = True
         timer.start()
         try:
             reply = self.dispatch(call)
-            if call.timed_out:
+            if call.cancelled:
+                raise OSError
+            if call.timed_out or monotonic() >= call.deadline:
+                call.timed_out = True
                 raise TimeoutError
             return reply
         except FAILURES:
-            if self.session and "id" in frame and (call.cancelled or call.timed_out):
-                try:
-                    self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                               "params": {"requestId": frame["id"]}})
-                except FAILURES:
-                    pass
+            if call.notification is not None:
+                call.notification.join(IO_TIMEOUT)
             self.close()
-            if "id" in frame:
-                return {"jsonrpc": "2.0", "id": frame["id"], "error": {
-                    "code": -32000, "message": "Memory request failed. Check service and session."}}
+            return failure(frame)
         finally:
             timer.cancel()
 
@@ -261,7 +298,7 @@ def read_frame(stream):
         return {}
 
 
-def read_requests(stream, pending, active, lock):
+def read_requests(stream, pending, active, lock, slots):
     try:
         while (frame := read_frame(stream)) is not None:
             if frame and "id" not in frame:
@@ -274,12 +311,20 @@ def read_requests(stream, pending, active, lock):
                 if frame["method"] != "notifications/initialized":
                     continue
             call = Call(frame)
-            if "id" in frame and frame["method"] != "initialize":
-                with lock:
-                    if frame["id"] in active:
-                        continue
-                    active[frame["id"]] = call
-            pending.put(call)
+            with lock:
+                if "id" in frame and frame["id"] in active:
+                    continue
+                if slots.acquire(blocking=False):
+                    if "id" in frame and frame["method"] != "initialize":
+                        active[frame["id"]] = call
+                    pending.put_nowait(call)
+                elif "id" in frame:
+                    # Only queue the error, never write to a potentially blocked pipe here.
+                    pending.put_nowait({"jsonrpc": "2.0", "id": frame["id"], "error": {
+                        "code": -32000, "message": "Memory request queue is full."}})
+    except queue.Full:
+        # Even the reserve for error replies is exhausted. Stop accepting work.
+        return
     finally:
         with lock:
             for call in active.values():
@@ -288,25 +333,31 @@ def read_requests(stream, pending, active, lock):
 
 
 def serve(bridge, stream, output):
-    pending: queue.Queue[Call | None] = queue.Queue(maxsize=32)
+    slots = threading.BoundedSemaphore(32)
+    pending: queue.Queue[Call | dict | None] = queue.Queue(maxsize=64)
     active: dict[int | str, Call] = {}
     lock = threading.Lock()
-    reader = threading.Thread(target=read_requests, args=(stream, pending, active, lock), daemon=True)
+    reader = threading.Thread(target=read_requests, args=(stream, pending, active, lock, slots),
+                              daemon=True)
     reader.start()
     try:
-        while (call := pending.get()) is not None:
-            if call.cancelled:
-                reply = None
-            elif not call.frame:
-                reply = {"jsonrpc": "2.0", "id": None, "error": {
-                    "code": -32700, "message": "Invalid JSON-RPC"}}
+        while (item := pending.get()) is not None:
+            if isinstance(item, dict):
+                reply = item
             else:
-                reply = bridge.handle(call)
-            with lock:
-                if "id" in call.frame and call.frame["method"] != "initialize":
-                    active.pop(call.frame["id"])
-                if call.cancelled or reply is None:
-                    continue
+                slots.release()
+                if item.cancelled:
+                    reply = None
+                elif not item.frame:
+                    reply = {"jsonrpc": "2.0", "id": None, "error": {
+                        "code": -32700, "message": "Invalid JSON-RPC"}}
+                else:
+                    reply = bridge.handle(item)
+                with lock:
+                    if "id" in item.frame and item.frame["method"] != "initialize":
+                        active.pop(item.frame["id"])
+                    if item.cancelled or reply is None:
+                        continue
             output.write(json.dumps(reply).encode() + b"\n")
             output.flush()
     finally:

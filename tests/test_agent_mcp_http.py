@@ -14,10 +14,10 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from second_brain import agent_mcp
+from second_brain import agent_mcp, agent_sync
 from second_brain import agent_mcp_http as http
 from second_brain.agent_memory import Memory, bind
-from second_brain.codex_projects import CodexProject
+from second_brain.codex_projects import CodexProject, codex_session
 from tools.prepare_memory_mcp import certificate
 
 INIT = {"method": "initialize", "id": 0, "params": {"protocolVersion": "2025-11-25"}}
@@ -79,6 +79,8 @@ def pilot(tmp_path, monkeypatch):
         fake.open += 1
 
         async def rpc(method, params, _):
+            if method == "thread/turns/list":
+                return {"data": []}
             assert method == "thread/list" and params["currentAccountOnly"]
             return {"data": threads}
 
@@ -146,8 +148,8 @@ def test_sessions_and_grants(pilot):
             with pytest.raises(http.Invalid) as exc:
                 await invoke(pilot, headers, call(4))
             assert exc.value.status == 404
-        with pytest.raises(http.Invalid):
-            await start(pilot, "blue", tid)
+        foreign = await start(pilot, "blue", tid)
+        assert (await invoke(pilot, foreign, call(4)))["isError"]
         with closing(sqlite3.connect(pilot.state)) as c, c:
             c.execute("UPDATE threads SET memory_mode='disabled' WHERE id=?", (tid,))
         assert (await invoke(pilot, red, call(4)))["isError"]
@@ -159,6 +161,24 @@ def test_sessions_and_grants(pilot):
         assert (await invoke(pilot, anonymous, call(5)))["isError"]
         with pytest.raises(ValueError):
             http.load(pilot.config)
+
+    asyncio.run(run())
+
+
+def test_read_only_binding_checks_thread_consent(pilot):
+    async def run():
+        tid = pilot.threads[2]["id"]
+        blue = await start(pilot, "blue", tid)
+        assert not (await invoke(pilot, blue, call(1)))["isError"]
+        assert (await invoke(pilot, blue, call(2, WRITE)))["isError"]
+        with closing(sqlite3.connect(pilot.state)) as c, c:
+            c.execute("UPDATE threads SET memory_mode='disabled' WHERE id=?", (tid,))
+        assert (await invoke(pilot, blue, call(3)))["isError"]
+        assert (await invoke(pilot, blue, call(4, WRITE)))["isError"]
+        memory = pilot.service.sessions[blue[http.SESSION]].binding.memory
+        assert memory.get("task-audit", 1) is None
+        with pytest.raises(http.Invalid):
+            await invoke(pilot, pilot.headers["blue"] | {http.SESSION: blue[http.SESSION]}, call(5))
 
     asyncio.run(run())
 
@@ -219,6 +239,44 @@ def test_history_does_not_stall_30_clients(pilot, monkeypatch):
         release.set()
         assert not (await task)["isError"]
         assert pilot.fake.open == 0
+
+    asyncio.run(run())
+
+
+def test_history_checks_consent_off_event_loop(pilot, monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        gates = [threading.Event(), threading.Event()]
+        entered = [asyncio.Event(), asyncio.Event()]
+        permitted = agent_sync.permitted
+        calls = []
+
+        def slow_consent(*args, **kwargs):
+            index = len(calls)
+            calls.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered[index].set)
+            assert gates[index].wait(1)
+            return permitted(*args, **kwargs)
+
+        # The real snapshot performs one check before reading turns and one before publishing.
+        pilot.threads[:] = pilot.threads[:1]
+        monkeypatch.setattr(agent_sync, "permitted", slow_consent)
+        red = await start(pilot)
+        blue = await start(pilot, "blue")
+        history = {"id": 1, "method": "tools/call", "params": {
+            "name": "memory_search", "arguments": {"mode": "history", "query": "audit"}}}
+        task = asyncio.create_task(invoke(pilot, red, history))
+        try:
+            for index, gate in enumerate(gates):
+                await asyncio.wait_for(entered[index].wait(), 2)
+                assert calls[index] != threading.get_ident()
+                assert await invoke(pilot, blue, {"method": "ping", "id": index+1}) == {}
+                gate.set()
+            assert not (await task)["isError"]
+        finally:
+            for gate in gates:
+                gate.set()
+            await task
 
     asyncio.run(run())
 
@@ -323,7 +381,8 @@ def test_pool_reuse_and_file_replacement(pilot):
         first.execute("SELECT 1")
 
 
-def test_cancel_before_commit_rolls_back(pilot, monkeypatch):
+@pytest.mark.parametrize("stop", ["delete", "session_timeout"])
+def test_cancel_before_commit_rolls_back(pilot, monkeypatch, stop):
     async def run():
         tid = pilot.threads[0]["id"]
         headers = await start(pilot, tid=tid)
@@ -345,16 +404,84 @@ def test_cancel_before_commit_rolls_back(pilot, monkeypatch):
         original_checkpoint = Memory.checkpoint
         monkeypatch.setattr(Memory, "_put", pause)
         monkeypatch.setattr(Memory, "checkpoint", checkpoint)
+        if stop == "session_timeout":
+            # Simulate a pipe that expires earlier than the request deadline.
+            monkeypatch.setattr(http, "codex_session", synthetic_pipe(pilot, monkeypatch, 0.4))
         request = asyncio.create_task(invoke(pilot, headers, call(1, WRITE)))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
-            assert await pilot.service.handle("DELETE", headers, b"") == (204, None, None)
-            assert (await request)["isError"]
+            if stop == "delete":
+                assert await pilot.service.handle("DELETE", headers, b"") == (204, None, None)
+            assert (await asyncio.wait_for(request, 2))["isError"]
         finally:
             release.set()
         assert await asyncio.to_thread(finished.wait, 2)
         memory = next(iter(pilot.service.bindings.values())).memory
         assert memory.get("task-audit", 1) is None
+
+    asyncio.run(run())
+
+
+def synthetic_pipe(pilot, monkeypatch, forced_timeout=None):
+    """Use codex_session's real timeout, replacing only its subprocess and streams."""
+    class Pipe:
+        def write(self, raw):
+            self.frame = json.loads(raw)
+
+        async def drain(self):
+            pass
+
+        async def readline(self):
+            result = {"data": pilot.threads} if self.frame["method"] == "thread/list" else {}
+            return frame({"id": self.frame["id"], "result": result})
+
+        def close(self):
+            pass
+
+    async def spawn(*_, **kwargs):
+        pipe = Pipe()
+        pilot.fake.starts += 1
+        return SimpleNamespace(stdin=pipe, stdout=pipe, wait=pipe.drain)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    def session(config, timeout):
+        return codex_session(config, timeout=forced_timeout or timeout)
+
+    return session
+
+
+def test_batch_timeout_per_call(pilot, monkeypatch):
+    async def run():
+        headers = await start(pilot, tid=pilot.threads[0]["id"])
+        monkeypatch.setattr(http, "CALL_TIMEOUT", 1)
+        monkeypatch.setattr(http, "codex_session", synthetic_pipe(pilot, monkeypatch))
+        identity = agent_mcp.identity
+        started = asyncio.Event()
+
+        async def slow_first(rpc):
+            if not started.is_set():
+                started.set()
+                await asyncio.sleep(0.6)
+            return await identity(rpc)
+
+        original = Memory._put
+
+        def slow_commit(*args, **kwargs):
+            revision = original(*args, **kwargs)
+            threading.Event().wait(0.5)
+            return revision
+
+        monkeypatch.setattr(agent_mcp, "identity", slow_first)
+        monkeypatch.setattr(Memory, "_put", slow_commit)
+        first = asyncio.create_task(invoke(pilot, headers, call(1)))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.sleep(0.4)
+        second = await invoke(pilot, headers, call(2, WRITE))
+        assert not (await first)["isError"]
+        assert not second["isError"] and pilot.fake.starts == 1
+        memory = pilot.service.sessions[headers[http.SESSION]].binding.memory
+        assert memory.get("task-audit", 1)["origin"] == pilot.threads[0]["id"]
 
     asyncio.run(run())
 

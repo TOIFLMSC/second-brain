@@ -19,6 +19,7 @@ SECRET_PATTERNS = (
     re.compile(rb"second-brain/telegram-session/v1\x00"),
     re.compile(rb"second-brain/restore-proof/v1\x00"),
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(rb'(?i)"token"\s*:\s*"[a-f0-9]{64}"'),
     re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(rb"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"),
     re.compile(rb"(?<!\d)\d{7,15}:[A-Za-z0-9_-]{32,}(?![\w-])"),

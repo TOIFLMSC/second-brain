@@ -1,4 +1,5 @@
 """Explicitly refresh selected local projects through Codex. Never read raw rollouts."""
+import asyncio
 import re
 import time
 from collections import Counter
@@ -124,8 +125,8 @@ async def snapshot(rpc: Request, memory: Memory, state: Path,
                 if tid in seen:
                     continue
                 seen.add(tid)
-                if not permitted(state, tid, memory.root, memory.project,
-                                 allow_child=include_project_children):
+                if not await asyncio.to_thread(permitted, state, tid, memory.root, memory.project,
+                                               allow_child=include_project_children):
                     counts["denied"] += 1
                     continue
                 counts["archive" if archived else "regular"] += 1
@@ -138,8 +139,12 @@ async def snapshot(rpc: Request, memory: Memory, state: Path,
                     if item:
                         found[item.ref] = item
                 counts["with_pairs"] += int(len(found) > before)
-    allowed = {tid for tid in seen if permitted(state, tid, memory.root, memory.project,
-                                                allow_child=include_project_children)}
+
+    def still_allowed() -> set[str]:
+        return {tid for tid in seen if permitted(state, tid, memory.root, memory.project,
+                                                 allow_child=include_project_children)}
+
+    allowed = await asyncio.to_thread(still_allowed)
     items = [e for e in found.values() if e.thread in allowed]
     return items, dict(counts, pairs=len(items))
 
