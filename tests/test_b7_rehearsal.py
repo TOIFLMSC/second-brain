@@ -62,6 +62,9 @@ def test_scheduled_b7_from_verified_reads_to_fourteen_day_report(decision_contex
     try:
         with admin.begin() as connection:
             connection.execute(update(Grant).where(Grant.id.in_([feed[2] for feed in feeds])).values(expires_at=start + 30 * DAY))
+            # The out-of-scope control is read at noon on the first simulated day.
+            # A grant lasting 24 hours from collection can expire before that read.
+            connection.execute(update(Grant).where(Grant.id == outside[2]).values(expires_at=start + DAY))
     finally:
         admin.dispose()
     period_seconds = int((30 * DAY).total_seconds())
