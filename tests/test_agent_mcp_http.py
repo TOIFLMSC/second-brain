@@ -71,12 +71,13 @@ def pilot(tmp_path, monkeypatch):
     port, tls, bindings = http.load(config)
     service = http.Service(port, bindings)
     fake = SimpleNamespace(account="account", projects=projects, starts=0, checks=0,
-                           gate=None, entered=None, fail=False, open=0)
+                           gate=None, entered=None, fail=False, open=0, peak=0, uses={})
 
     @asynccontextmanager
     async def session(*_, **kwargs):
         fake.starts += 1
         fake.open += 1
+        fake.peak = max(fake.peak, fake.open)
 
         async def rpc(method, params, _):
             if method == "thread/turns/list":
@@ -89,8 +90,9 @@ def pilot(tmp_path, monkeypatch):
         finally:
             fake.open -= 1
 
-    async def account(_):
+    async def account(rpc):
         fake.checks += 1
+        fake.uses[rpc] = fake.uses.get(rpc, 0) + 1
         if fake.gate:
             fake.entered.set()
             await fake.gate.wait()
@@ -183,15 +185,33 @@ def test_read_only_binding_checks_thread_consent(pilot):
     asyncio.run(run())
 
 
-def test_batch_rechecks_permissions_and_recovers(pilot, monkeypatch):
+@pytest.mark.parametrize("skew", [False, True])
+def test_batch_rechecks_permissions_and_recovers(pilot, monkeypatch, skew):
     async def run():
         red, blue = await start(pilot), await start(pilot, "blue")
         fake = pilot.fake
-        results = await asyncio.gather(*(invoke(pilot, h, call(i)) for i, h in enumerate(
-            [red, blue] * 5, start=1)))
-        assert fake.starts == 2 and fake.checks == 10
-        assert all(("blue" if i % 2 else "red") in str(result) for i, result in enumerate(results))
         identity = agent_mcp.identity
+        release = asyncio.Event()
+
+        async def stagger(rpc):
+            account = await identity(rpc)
+            if fake.checks == 1:
+                await release.wait()
+            elif fake.checks == 10:
+                release.set()
+            return account
+
+        if skew:
+            monkeypatch.setattr(agent_mcp, "identity", stagger)
+        results = await asyncio.wait_for(asyncio.gather(*(invoke(pilot, h, call(i))
+            for i, h in enumerate([red, blue] * 5, start=1))), 5)
+        assert fake.peak == 2 and fake.checks == 10
+        assert all(1 <= n <= http.MAX_PIPE_CALLS for n in fake.uses.values())
+        if skew:
+            # The first worker is held while the other handles eight calls and opens a new pipe.
+            assert sorted(fake.uses.values()) == [1, 1, 8]
+        assert all(("blue" if i % 2 else "red") in str(result) for i, result in enumerate(results))
+        starts = fake.starts
 
         async def switch_account(rpc):
             account = await identity(rpc)
@@ -202,7 +222,7 @@ def test_batch_rechecks_permissions_and_recovers(pilot, monkeypatch):
         first, second = await asyncio.gather(invoke(pilot, red, call(11)),
                                              invoke(pilot, red, call(12)))
         assert not first["isError"] and second["isError"]
-        assert fake.starts == 3 and fake.checks == 12
+        assert fake.starts == starts + 1 and fake.checks == 12
         monkeypatch.setattr(agent_mcp, "identity", identity)
         fake.account = "account"
         fake.projects = fake.projects[1:]
@@ -235,7 +255,8 @@ def test_history_does_not_stall_30_clients(pilot, monkeypatch):
         results = await asyncio.wait_for(asyncio.gather(
             *(invoke(pilot, h, call(1)) for h in clients)), 5)
         assert all("Decision for blue" in str(r) for r in results)
-        assert pilot.fake.starts == 5 and pilot.fake.open == 1
+        assert pilot.fake.peak == 3 and pilot.fake.open == 1
+        assert pilot.fake.checks == 31 and max(pilot.fake.uses.values()) == http.MAX_PIPE_CALLS
         release.set()
         assert not (await task)["isError"]
         assert pilot.fake.open == 0
