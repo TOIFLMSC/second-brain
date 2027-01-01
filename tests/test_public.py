@@ -1,10 +1,12 @@
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from tools import check_public
 
@@ -21,6 +23,39 @@ class GitProcessTest(unittest.TestCase):
                 ["git", "rev-list", "HEAD"], check=True, capture_output=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+
+    def test_batch_fails_closed_on_protocol_errors_and_bad_exit(self):
+        oid = "a" * 40
+        header = oid.encode() + b" blob 3\n"
+        valid = header + b"abc\n"
+        failures = [
+            (b"", 0),
+            (oid.encode() + b" missing\n", 0),
+            (b"b" * 40 + b" blob 3\nabc\n", 0),
+            (valid.replace(b"blob", b"commit"), 0),
+            (valid.replace(b" 3\n", b" -1\n"), 0),
+            (header + b"ab", 0),
+            (header + b"abc", 0),
+            (valid + b"extra", 0),
+            (valid, 1),
+        ]
+        for response, status in failures:
+            with (
+                self.subTest(response=response, status=status),
+                patch.object(subprocess, "Popen") as popen,
+                patch.object(check_public, "entries", return_value=[("a.txt", "100644", oid)]),
+                redirect_stdout(io.StringIO()),
+            ):
+                process = popen.return_value.__enter__.return_value
+                process.stdin = io.BytesIO()
+                process.stdout = io.BytesIO(response)
+                process.wait.return_value = status
+                self.assertEqual(check_public.main([]), 2)
+                popen.assert_called_once_with(
+                    ["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
 
 
 class PublicCheckTest(unittest.TestCase):
@@ -147,3 +182,98 @@ class PublicCheckTest(unittest.TestCase):
         self.stage("guide.md")
         self.git("commit", "-qm", "Add guide")
         self.assertEqual(self.check("--history").returncode, 0)
+
+    def test_release_checks_each_blob_once_and_every_path_in_each_tree(self):
+        self.stage("a.txt", MARKER)
+        self.stage("b.txt", MARKER)
+        self.git("commit", "-qm", "Base")
+        oid = self.git("rev-parse", "HEAD:a.txt").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "120000", oid, "link")
+        self.git("commit", "-qm", "Another mode")
+        self.stage("private.db", MARKER)
+        with (
+            chdir(self.root),
+            patch.object(check_public, "possible_secret", wraps=check_public.possible_secret) as scan,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(check_public.main(["--release"]), 1)
+        self.assertEqual(scan.call_args_list.count(call(MARKER.encode())), 1)
+        batches = [item for item in popen.call_args_list if "--batch" in item.args[0]]
+        self.assertEqual(len(batches), 1)
+        for path in ("a.txt", "b.txt"):
+            self.assertEqual(output.getvalue().count(f"possible secret in {path!r}"), 3)
+        self.assertEqual(output.getvalue().count("forbidden path 'link'"), 2)
+        self.assertEqual(output.getvalue().count("forbidden path 'private.db'"), 1)
+        self.assertNotIn(MARKER, output.getvalue())
+
+    def test_release_resolves_shared_markdown_per_path_and_tree(self):
+        self.stage("one/guide.md", "[Page](page.txt)\n")
+        self.stage("two/guide.md", "[Page](page.txt)\n")
+        self.stage("one/page.txt")
+        self.git("commit", "-qm", "Base")
+        self.git("mv", "one/page.txt", "two/page.txt")
+        result = self.check("--release")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("invalid relative link"), 2)
+        self.assertIn("invalid relative link in 'one/guide.md'", result.stdout)
+        self.assertIn("invalid relative link in 'two/guide.md'", result.stdout)
+
+    def test_daily_checks_index_and_only_outgoing_history(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", MARKER)
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("commit", "--allow-empty", "-qm", "Outgoing")
+        self.assertEqual(self.check("--daily", base).returncode, 0)
+        self.assertEqual(self.check("--release").returncode, 1)
+        self.git("commit", "--allow-empty", "-qm", MARKER)
+        self.stage("new.txt", MARKER)
+        result = self.check("--daily", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("commit metadata"), 1)
+        self.assertIn("possible secret in 'new.txt'", result.stdout)
+        self.assertNotIn(MARKER, result.stdout + result.stderr)
+
+    def test_daily_rejects_missing_or_non_ancestor_base(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        self.git("branch", "published")
+        self.git("switch", "-q", "published")
+        self.git("commit", "--allow-empty", "-qm", "Diverged")
+        self.git("switch", "-q", "-")
+        for base in ("", "missing-ref", "published"):
+            with self.subTest(base=base):
+                self.assertEqual(self.check("--daily", base).returncode, 2)
+
+    def test_daily_pins_tip_and_fails_if_head_changes_during_scan(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("commit", "--allow-empty", "-qm", "Outgoing")
+        tip = self.git("rev-parse", "HEAD").decode().strip()
+
+        def move_head(*args):
+            result = self.git(*args)
+            if args[0] == "rev-list":
+                self.git("commit", "--allow-empty", "-qm", "New tip")
+            return result
+
+        with (
+            chdir(self.root),
+            patch.object(check_public, "git", side_effect=move_head) as git,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(check_public.main(["--daily", base]), 2)
+        git.assert_any_call("merge-base", "--is-ancestor", base, tip)
+        git.assert_any_call("rev-list", tip, "^" + base)
+
+    def test_release_rejects_shallow_clone(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        self.git("commit", "--allow-empty", "-qm", "Tip")
+        # Mark the tip as the shallow boundary without starting a Git transport.
+        (self.root / ".git" / "shallow").write_bytes(self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), b"1")
+        with chdir(self.root), redirect_stdout(io.StringIO()):
+            self.assertEqual(check_public.main(["--history"]), 0)
+            self.assertEqual(check_public.main(["--release"]), 2)
