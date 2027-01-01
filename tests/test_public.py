@@ -20,7 +20,8 @@ class GitProcessTest(unittest.TestCase):
             run.return_value.stdout = b"fixture"
             self.assertEqual(check_public.git("rev-list", "HEAD"), b"fixture")
             run.assert_called_once_with(
-                ["git", "rev-list", "HEAD"], check=True, capture_output=True,
+                ["git", "--no-replace-objects", "rev-list", "HEAD"],
+                check=True, capture_output=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
 
@@ -50,9 +51,9 @@ class GitProcessTest(unittest.TestCase):
                 process.stdin = io.BytesIO()
                 process.stdout = io.BytesIO(response)
                 process.wait.return_value = status
-                self.assertEqual(check_public.main([]), 2)
+                self.assertEqual(check_public.scan(None, [], b""), 2)
                 popen.assert_called_once_with(
-                    ["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                    ["git", "--no-replace-objects", "cat-file", "--batch"], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -277,3 +278,63 @@ class PublicCheckTest(unittest.TestCase):
         with chdir(self.root), redirect_stdout(io.StringIO()):
             self.assertEqual(check_public.main(["--history"]), 0)
             self.assertEqual(check_public.main(["--release"]), 2)
+
+    def test_combined_modes_reject_index_changes_before_reporting_success(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("commit", "--allow-empty", "-qm", "Outgoing")
+        for args in (["--release"], ["--daily", base]):
+            self.git("reset", "-q", "HEAD")
+
+            def change_index(*command):
+                result = self.git(*command)
+                if command[0] == "ls-tree":
+                    self.stage("new.txt", MARKER)
+                return result
+
+            with (
+                self.subTest(args=args),
+                chdir(self.root),
+                patch.object(check_public, "git", side_effect=change_index) as git,
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(check_public.main(args), 2)
+            self.assertNotIn("passed", output.getvalue())
+            self.assertEqual(git.call_args_list.count(call("ls-files", "--stage", "-z")), 2)
+
+    def test_scan_uses_only_supplied_snapshot(self):
+        self.stage("README.md")
+        self.git("commit", "-qm", "Base")
+        self.git("commit", "--allow-empty", "-qm", MARKER)
+        tip = self.git("rev-parse", "HEAD").decode().strip()
+        self.stage("new.txt", MARKER)
+        index = self.git("ls-files", "--stage", "-z")
+        self.git("reset", "-q", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "Later")
+        with (
+            chdir(self.root),
+            patch.object(check_public, "git", wraps=check_public.git) as git,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(check_public.scan(tip, [tip], index), 1)
+        git.assert_called_once_with("ls-tree", "-rz", tip)
+        self.assertIn("possible secret in 'new.txt'", output.getvalue())
+        self.assertIn("commit metadata", output.getvalue())
+
+    def test_replace_refs_cannot_hide_blob_or_commit(self):
+        self.stage("clean.txt")
+        self.git("commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.stage("unsafe.txt", MARKER)
+        self.git("commit", "-qm", MARKER)
+        unsafe = self.git("rev-parse", "HEAD:unsafe.txt").decode().strip()
+        self.git("replace", unsafe, "HEAD:clean.txt")
+        self.git("replace", "HEAD", base)
+        self.assertEqual(self.git("cat-file", "blob", unsafe), b"sample\n")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), b"1")
+        result = self.check("--daily", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("possible secret in 'unsafe.txt'"), 2)
+        self.assertIn("commit metadata", result.stdout)
+        self.assertNotIn(MARKER, result.stdout + result.stderr)

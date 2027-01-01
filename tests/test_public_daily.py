@@ -21,7 +21,7 @@ class DailyCheckTest(unittest.TestCase):
         check_public.git(*args)
 
     def test_reuse_only_success_for_same_tip_index_base_and_checker(self):
-        with patch.object(check_public, "main", wraps=check_public.main) as scan:
+        with patch.object(check_public, "scan", wraps=check_public.scan) as scan:
             def run(expected_calls, status=0, base="published"):
                 self.assertEqual(check_daily.main([base]), status)
                 self.assertEqual(scan.call_count, expected_calls)
@@ -44,15 +44,32 @@ class DailyCheckTest(unittest.TestCase):
             run(7, 1)
 
     def test_changed_inputs_and_errors_are_never_cached(self):
-        with patch.object(check_public, "main", return_value=2):
+        with patch.object(check_public, "scan", return_value=2):
             self.assertEqual(check_daily.main(["published"]), 2)
-        with patch.object(check_public, "main", side_effect=self.change_index):
+        with patch.object(check_public, "scan", side_effect=self.change_index):
             self.assertEqual(check_daily.main(["published"]), 2)
-        with patch.object(check_public, "main", return_value=0) as scan:
+        with patch.object(check_public, "scan", return_value=0) as scan:
             self.assertEqual(check_daily.main(["published"]), 0)
             scan.assert_called_once()
 
-    def change_index(self, args):
+    def test_transient_clean_index_cannot_approve_dirty_snapshot(self):
+        target = Path("sample.txt")
+        target.write_text("SECOND_BRAIN_" + "FAKE_SECRET")
+        self.git("add", target.name)
+        original_scan = check_public.scan
+
+        def scan_with_clean_index(tip, commits, index):
+            self.git("rm", "--cached", "-q", target.name)
+            try:
+                return original_scan(tip, commits, index)
+            finally:
+                self.git("add", target.name)
+
+        with patch.object(check_public, "scan", side_effect=scan_with_clean_index):
+            self.assertEqual(check_daily.main(["published"]), 1)
+        self.assertEqual(check_daily.main(["published"]), 1)
+
+    def change_index(self, *args):
         Path("change").write_text("changed while checking")
         self.git("add", "change")
         return 0

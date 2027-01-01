@@ -2,10 +2,11 @@
 
 import argparse
 import hashlib
+import io
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 from tools import check_public
@@ -33,21 +34,18 @@ def locked_stamp(path):
 
 def snapshot(base):
     git = check_public.git
-    tip = git("rev-parse", "--verify", "HEAD").strip()
-    ancestor = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").strip()
-    git("merge-base", "--is-ancestor", ancestor.decode(), tip.decode())
+    tip = git("rev-parse", "--verify", "HEAD").decode().strip()
+    ancestor = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+    commits = check_public.outgoing_commits(tip, ancestor)
+    index = git("ls-files", "--stage", "-z")
     digest = hashlib.sha256()
     for data in (
         Path(__file__).read_bytes(), Path(check_public.__file__).read_bytes(),
-        sys.version.encode(), tip, ancestor,
-        git("rev-list", tip.decode(), "^" + ancestor.decode()),
-        git("ls-files", "--stage", "-z"),
-        git("for-each-ref", "--format=%(refname) %(objectname)", "refs/replace/"),
-        repr(os.getenv("GIT_NO_REPLACE_OBJECTS")).encode(),
+        sys.version.encode(), tip.encode(), ancestor.encode(), " ".join(commits).encode(), index,
     ):
         digest.update(len(data).to_bytes(8))
         digest.update(data)
-    return ancestor.decode(), digest.digest()
+    return digest.digest(), tip, commits, index
 
 
 def main(argv=None):
@@ -55,23 +53,27 @@ def main(argv=None):
     parser.add_argument("base", help="confirmed published ancestor")
     args = parser.parse_args(argv)
     try:
-        if not args.base or "GIT_REPLACE_REF_BASE" in os.environ:
+        if not args.base:
             raise ValueError("unsupported daily cache inputs")
         directory = Path(os.fsdecode(check_public.git("rev-parse", "--absolute-git-dir").rstrip(b"\n")))
         with locked_stamp(directory / "public-daily-v1") as stamp:
-            ancestor, key = snapshot(args.base)
+            key, tip, commits, index = snapshot(args.base)
             if stamp.read(33) == key:
                 print("Reused successful daily check for unchanged index and history.")
                 return 0
             stamp.seek(0)
             stamp.truncate()
-            status = check_public.main(["--daily", ancestor])
+            # Scan precisely the inputs that produced the key, even if Git changes mid-run.
+            with redirect_stdout(io.StringIO()) as report:
+                status = check_public.scan(tip, commits, index)
             if status:
+                print(report.getvalue(), end="")
                 return status
-            if snapshot(args.base)[1] != key:
+            if snapshot(args.base)[0] != key:
                 print("Inputs changed during check. Run again.")
                 return 2
             stamp.write(key)
+            print(report.getvalue(), end="")
             return 0
     except (OSError, subprocess.CalledProcessError, ValueError):
         print("Cannot verify daily inputs or acquire lock. Run check_public.py --daily directly.")
